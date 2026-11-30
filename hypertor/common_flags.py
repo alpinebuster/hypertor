@@ -1,4 +1,4 @@
-"""Hyper-Tor flags."""
+"""HyperTor flags."""
 
 from absl import flags
 
@@ -331,9 +331,4 @@ flags.DEFINE_bool(
     "use_darkflow",
     True,
     "If enabled, utilizes DarkFlow features."
-)
-flags.DEFINE_float(
-    "darknet_ratio",
-    0.001,
-    "The darknet (tor) traffic ratio (1, 0.001 and 0.00001) in all flows.",
 )

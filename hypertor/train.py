@@ -170,7 +170,6 @@ def make_dataset_config(dataset_spec=""):
         dataset_name=dataset,
         use_label_subset=label_set,
         ds_split="train",
-        darknet_ratio=FLAGS.darknet_ratio,
         tcp_aug_config=tor.make_tcp_augmentation_config(),
         smooth_probability=FLAGS.smooth_probability,
         negate_probability=FLAGS.negate_probability,
@@ -196,7 +195,6 @@ def make_test_dataset_config(dataset_spec=""):
         dataset_name=dataset,
         use_label_subset=label_set,
         ds_split=FLAGS.test_split,
-        darknet_ratio=FLAGS.darknet_ratio,
         tcp_aug_config=tor.make_tcp_augmentation_config(),
         smooth_probability=_default(
             FLAGS.test_smooth_probability, FLAGS.smooth_probability

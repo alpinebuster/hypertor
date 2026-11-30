@@ -27,8 +27,7 @@ class DatasetConfig:
 
     # Dataset information
     dataset_name: str
-    
-    darknet_ratio: float = 0.001
+
     tcp_aug_config: Optional["tor.TCPAugmentationConfig"] = None
     use_label_subset: Optional[list[int]] = None
     ds_split: str = "train"

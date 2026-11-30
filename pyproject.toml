@@ -1,7 +1,7 @@
 [tool.poetry]
 name = "hypertor"
-version = "1.5.52"
-description = "Imbalanced darknet (Tor) traffic classification."
+version = "1.6.0"
+description = "Transformer-Generated CNNs with Unlabeled Multi-Flow Context and Variable Prototypes for Few-Shot Tor Traffic Classification."
 authors = ["__z__ <imzqqq@hotmail.com>"]
 license = "AGPL-3.0-or-later"
 readme = "README.md"

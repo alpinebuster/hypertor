@@ -1,4 +1,4 @@
-"""Hyper-Tor flags."""
+"""HyperTor flags."""
 
 from absl import flags
 

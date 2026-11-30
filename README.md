@@ -2,31 +2,56 @@
 
 In this project, we propose a comprehensive framework that integrates multiple components for few-shot darknet (Tor) traffic classification.
 
-**1. Handshake-fingerprint-based multi-flow grouping**
-We develop a lightweight method to group potentially related flows using observable handshake characteristics. Rather than requiring precise access-session reconstruction, the method provides auxiliary unlabeled traffic for semi-supervised learning without training additional flow association models.
-
-**2. TCP-Sequence-Driven Data Augmentation**
-To alleviate the limitations imposed by scarce training data, we introduce a TCP-sequence-driven data augmentation strategy. This approach leverages intrinsic TCP sequence characteristics to generate meaningful augmented samples while preserving semantic consistency.
-
-**3. Variable-Prototype Learning for Class Imbalance**
-To handle class imbalance, we propose a variable-prototype learning paradigm that:
-
-- Adaptively determines the number of prototypes for each class
-- Simultaneously learns data-driven class centers
-
-This design produces more discriminative decision boundaries and improves classification robustness, particularly for minority classes.
-
-**4. Transformer-Based Layerwise Hypernetwork**
-We employ a Transformer-based layerwise hypernetwork, in which:
-
-- A Transformer architecture generates the parameters of Convolutional Neural Networks (CNNs) & Variable Prototypes
-- Only hypernetwork weights are shared across participants
-
 <p align="center" style="background-color:white;">
   <img src="./img-hypertor.png" alt="Main Diagram" width="100%">
 </p>
 
+**1. Handshake-fingerprint-guided context retrieval.**
+We develop a lightweight, training-free method for selecting candidate auxiliary connections using observable handshake characteristics. The retrieved flows provide unlabeled contextual tokens for task-conditioned weight generation without requiring precise session reconstruction or additional flow association models.
+
+**2. TCP sequence driven data augmentation.**
+We perform data augmentation by operating on TCP level sequential characteristics of network traffic. Specifically, we emulate the behavior of the [Nagle](https://www.rfc-editor.org/rfc/rfc896) algorithm to synthesize packet coalescence, duplication, and length perturbations. In addition, we simulate the effects of Retransmission Timeout (RTO) and Fast Retransmit (FR), introducing controlled packet shift and loss within flow to generate diversified yet protocol consistent augmented samples.
+
+**3. Variable prototypes.**
+We integrate adaptive prototype allocation with Transformer-based weight generation to accommodate differences in intra-class feature variability. This enables task-conditioned representations with class-dependent prototype capacity under limited labeled supervision.
+
+**4. Transformer-Based Layerwise Hypernetwork.**
+We design a hypernetwork that generates task-conditioned CNN parameters from a small labeled support set. Class-specific query tokens aggregate relevant support features through attention to generate class-specific weights, emulating the feature aggregation effect of a single MAML gradient step. The high-capacity Transformer handles much of the task-adaptation complexity, allowing the generated classifier to remain lightweight. The attention mechanism further supports the incorporation of unlabeled traffic into weight generation.
+
 ## Getting Started
+
+The model is trained end-to-end:
+
+```txt
+   ┌───────────────────────────┐
+   │ (a) Generate a batch of   │
+   │     samples for a new     │<─┐
+   │         episode           │  │
+   └─────────────┬─────────────┘  │
+                 │                │
+                 ▼                │
+   ┌───────────────────────────┐  │
+   │ (b) Pass support samples  │  │
+   │      to Transformer →     │  │
+   │   Transformer generates   │  │
+   │      `CNN + VP + PL`      │  │
+   └─────────────┬─────────────┘  │
+                 │                │
+                 ▼                │
+   ┌───────────────────────────┐  │
+   │ (c) Pass query samples    │  │
+   │    through **generated    |  |    Update Variable Prototypes
+   |       target model**      │  │ (VP & its associated Transformer)
+   │     and compute loss →    │──┘
+   │      Backprop to train    │
+   │        Transformer        |
+   │             ↓             |
+   | Small-batch updates to PL |
+   |   within the push cycle   |
+   └───────────────────────────┘
+                 │
+                 ▼
+```
 
 ### Python Poetry
 
@@ -65,7 +90,7 @@ NOTE: The **evaluation** script `evaluate.py` can be executed **in parallel** to
 evaluate produced checkpoints while the model is being trained.
 The evaluation script accepts the same parameters as the training script.
 
-> DDP (DistributedDataParallel) Supports
+DDP Supports:
 
 ```sh
 # `nproc_per_node` -> Number of GPUs
@@ -93,53 +118,4 @@ nohup torchrun --nproc_per_node=2 ./hypertor/train.py -- \
   > tcub_ddp.log 2>&1 &
 
 echo $?
-```
-
-### Code Structure
-
-The code consists of several parts:
-
-1. _Task Generator_ — Uses input dataset to generate _episodes_.
-2. _Transformer IO (Input)_ — Receives a support batch (typically a few samples
-   per label) and encodes it producing sample embeddings that are passed to the
-   Transformer model.
-3. _Transformer_ — Receives a set of input embeddings (encoding input samples)
-   and produces a set of output embeddings (containing target model weights).
-4. _Transformer IO (Output)_ — Converts Transformer output to a list of tensors
-   that contain unstructured target model weights.
-5. _Model Builder_ — Uses generated weight tensors to create target model.
-6. _Variable Prototype Layer (VP)_ - Generates adaptable prototype representations for each class.
-7. _Prototype Logits Layer (PL)_ - Computes class predictions based on distances to the prototypes.
-
-The model is trained end-to-end:
-
-```txt
-   ┌───────────────────────────┐
-   │ (a) Generate a batch of   │
-   │     samples for a new     │<─┐
-   │         episode           │  │
-   └─────────────┬─────────────┘  │
-                 │                │
-                 ▼                │
-   ┌───────────────────────────┐  │
-   │ (b) Pass support samples  │  │
-   │      to Transformer →     │  │
-   │   Transformer generates   │  │
-   │      `CNN + VP + PL`      │  │
-   └─────────────┬─────────────┘  │
-                 │                │
-                 ▼                │
-   ┌───────────────────────────┐  │
-   │ (c) Pass query samples    │  │
-   │    through **generated    |  |    Update Variable Prototypes
-   |       target model**      │  │ (VP & its associated Transformer)
-   │     and compute loss →    │──┘
-   │      Backprop to train    │
-   │        Transformer        |
-   │             ↓             |
-   | Small-batch updates to PL |
-   |   within the push cycle   |
-   └───────────────────────────┘
-                 │
-                 ▼
 ```

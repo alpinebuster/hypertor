@@ -72,19 +72,15 @@ def _get_cached_npy_filename_prefix(data_config: DatasetConfig) -> tuple[str, st
 
 def merge_npy_files(data_config: DatasetConfig):
     """
-    Merge files for seeds 2020–2026 based on the current ratio folder and current configuration.
+    Merge files for seeds 2020-2026 based on current configuration.
 
     If sim == 'none', only need the file with seed 2026.
     """
     assert data_config.tcp_aug_config is not None
 
     simnone_prefix, prefix, sim_name = _get_cached_npy_filename_prefix(data_config)
-    ratio_path = os.path.join(
-        data_config.cache_path,
-        f"ratio_{data_config.darknet_ratio}"
-    )
 
-    if os.path.exists(ratio_path):
+    if os.path.exists(data_config.cache_path):
         if sim_name == "none":
             return
 
@@ -101,7 +97,7 @@ def merge_npy_files(data_config: DatasetConfig):
         """
         arrays = []
         simnone_file_path = os.path.join(
-            ratio_path,
+            data_config.cache_path,
             # `seed` only used in simulation, so we fix it to 2026 here!
             f"{simnone_prefix}_seed2026_5d.npy",
         )
@@ -118,7 +114,7 @@ def merge_npy_files(data_config: DatasetConfig):
         simulation_seeds = data_config.tcp_aug_config.simulation_seeds
         for seed in range(simulation_seeds[0], simulation_seeds[1]+1):
             file_path = os.path.join(
-                ratio_path,
+                data_config.cache_path,
                 f"{prefix}_seed{seed}_5d.npy",
             )
 
@@ -151,7 +147,7 @@ def merge_npy_files(data_config: DatasetConfig):
             raise RuntimeError("No matching npy files found.")
         merged = np.concatenate(arrays, axis=1)
         save_path = os.path.join(
-            ratio_path,
+            data_config.cache_path,
             f"{prefix}_merged_5d.npy"
         )
         np.save(save_path, merged)
@@ -162,19 +158,15 @@ def merge_npy_files(data_config: DatasetConfig):
 
 def _load_cache(data_config: DatasetConfig) -> Optional[dict[int, np.ndarray]]:
     """Loads cached dataset from a saved NumPy array."""
-    ratio_path = os.path.join(
-        data_config.cache_path,
-        f"ratio_{data_config.darknet_ratio}"
-    )
     logging.info(
         f"{util.get_ddp_msg()}"
-        f'Looking for cache in "{ratio_path}..."'
+        f'Looking for cache in "{data_config.cache_path}..."'
     )
     _, prefix, sim_name = _get_cached_npy_filename_prefix(data_config)
 
     if sim_name == "none":
         _npy_path = os.path.join(
-            ratio_path,
+            data_config.cache_path,
             f"{prefix}_seed2026_5d.npy"
         )
         logging.info(
@@ -183,7 +175,7 @@ def _load_cache(data_config: DatasetConfig) -> Optional[dict[int, np.ndarray]]:
         )
     else:
         _npy_path = os.path.join(
-            ratio_path,
+            data_config.cache_path,
             f"{prefix}_merged_5d.npy"
         )
         if not os.path.exists(_npy_path):
@@ -221,65 +213,21 @@ def _load_cache(data_config: DatasetConfig) -> Optional[dict[int, np.ndarray]]:
     else:
         return data
 
-def make_numpy_array(
-    data_config: DatasetConfig,
-    batch_size: int,
-) -> dict[int, np.ndarray]:
-    """Makes a NumPy array for given dataset configuration.
-    
-    Returns:
-       Dictionary mapping labels to tensors containing all samples (samples_per_label, C, H, W).
 
-       Dict[int, np.ndarray]:
-         int -> all_classes
-         np.ndarray -> [all_samples, C, H, W]
-    """
-    output = None
-
-    ds = data_config.ds
-    if ds is None:
-        output = _load_cache(data_config)
-        if output is None:
-            raise ValueError(f"Dataset {data_config.dataset_name} not found and no cache available.")
-
-    dataset_info = data_config.dataset_info
-    if dataset_info is None:
-        dataset_info = datasets.get_dataset_info(data_config.dataset_name)
-
-    if output is None and ds is not None:
-        assert dataset_info.num_samples_per_label is not None
-        output = datasets.make_numpy_data(
-            ds=ds,
-            batch_size=batch_size,
-            num_labels=dataset_info.num_labels,
-            samples_per_label=dataset_info.num_samples_per_label,
-            transpose=dataset_info.transpose_samples,
-        )
-    assert output is not None
-    if data_config.shuffle_labels_seed > 0:
-        keys = list(output.keys())
-        orig_keys = keys[:]
-        random.seed(data_config.shuffle_labels_seed)
-        random.shuffle(keys)
-        output = {orig_keys[i]: output[keys[i]] for i in range(len(keys))}
-
-    return output
-
-
-def _resize(imgs: torch.Tensor, flows_shape: tuple[int, int]) -> torch.Tensor:
-    if imgs.dim() == 2: # HW
-        imgs = imgs.unsqueeze(0).unsqueeze(0)
-    elif imgs.dim() == 3:
-        if imgs.shape[-1] <= 4: # HWC (TF Style)
-            imgs = imgs.permute(2, 0, 1).unsqueeze(0)
+def _resize(samples: torch.Tensor, flows_shape: tuple[int, int]) -> torch.Tensor:
+    if samples.dim() == 2: # HW
+        samples = samples.unsqueeze(0).unsqueeze(0)
+    elif samples.dim() == 3:
+        if samples.shape[-1] <= 4: # HWC (TF Style)
+            samples = samples.permute(2, 0, 1).unsqueeze(0)
         else: # CHW
-            imgs = imgs.unsqueeze(0)
-    elif imgs.dim() == 4:
-        if imgs.shape[-1] <= 4:  # BHWC
-            imgs = imgs.permute(0, 3, 1, 2)
+            samples = samples.unsqueeze(0)
+    elif samples.dim() == 4:
+        if samples.shape[-1] <= 4:  # BHWC
+            samples = samples.permute(0, 3, 1, 2)
 
     return F.interpolate(
-        imgs,
+        samples,
         size=flows_shape,
         mode="bilinear",
         align_corners=False,
@@ -506,3 +454,48 @@ def make_dataset(
         data_config=data_config,
         **kwargs,
     )
+
+
+def make_numpy_array(
+    data_config: DatasetConfig,
+    batch_size: int,
+) -> dict[int, np.ndarray]:
+    """Makes a NumPy array for given dataset configuration.
+    
+    Returns:
+       Dictionary mapping labels to tensors containing all samples (num_samples_per_label, C, H, W).
+
+       Dict[int, np.ndarray]:
+         int -> all_classes
+         np.ndarray -> [all_samples, C, H, W]
+    """
+    output = None
+
+    ds = data_config.ds
+    if ds is None:
+        output = _load_cache(data_config)
+        if output is None:
+            raise ValueError(f"Dataset {data_config.dataset_name} not found and no cache available.")
+
+    dataset_info = data_config.dataset_info
+    if dataset_info is None:
+        dataset_info = datasets.get_dataset_info(data_config.dataset_name)
+
+    if output is None and ds is not None:
+        assert dataset_info.num_samples_per_label is not None
+        output = datasets.make_numpy_data(
+            ds=ds,
+            batch_size=batch_size,
+            num_labels=dataset_info.num_labels,
+            samples_per_label=dataset_info.num_samples_per_label,
+            transpose=dataset_info.transpose_samples,
+        )
+    assert output is not None
+    if data_config.shuffle_labels_seed > 0:
+        keys = list(output.keys())
+        orig_keys = keys[:]
+        random.seed(data_config.shuffle_labels_seed)
+        random.shuffle(keys)
+        output = {orig_keys[i]: output[keys[i]] for i in range(len(keys))}
+
+    return output
