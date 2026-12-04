@@ -87,13 +87,13 @@ def merge_npy_files(data_config: DatasetConfig):
         """ Episode augmentation configuration
         #
         # For each episode: all (7) classes use the same augmentations for support and query.
-        # 
+        #
         # Example:
         #    Episode 1: Support → weak augmentation,   Query → strong augmentation
         #    Episode 2: Support → strong augmentation, Query → weak augmentation
         #    Episode 3: Support → augmentation_1,      Query → augmentation_2
         #    ...
-        # 
+        #
         """
         arrays = []
         simnone_file_path = os.path.join(
@@ -156,7 +156,7 @@ def merge_npy_files(data_config: DatasetConfig):
             f"[MERGED] Saved → {save_path}"
         )
 
-def _load_cache(data_config: DatasetConfig) -> Optional[dict[int, np.ndarray]]:
+def _load_cache(data_config: DatasetConfig, flows_shape: tuple[int, int]) -> Optional[dict[int, np.ndarray]]:
     """Loads cached dataset from a saved NumPy array."""
     logging.info(
         f"{util.get_ddp_msg()}"
@@ -190,11 +190,11 @@ def _load_cache(data_config: DatasetConfig) -> Optional[dict[int, np.ndarray]]:
     assert data_config.tcp_aug_config is not None
 
     if (
-        data_config.tcp_aug_config.num_pkt_features is not None
-        and data_config.tcp_aug_config.num_pkt_features>0
+        flows_shape[0] is not None
+        and flows_shape[0]>0
     ):
         data: dict[int, np.ndarray] = {
-            label: arr[label][:, :, :data_config.tcp_aug_config.num_pkt_features, :]
+            label: arr[label][:, :, :flows_shape[0], :]
             for label in range(num_classes)
         }
     else:
@@ -242,10 +242,7 @@ def _make_dataset_helper_unbalanced(
     data_config: DatasetConfig,
     always_same_labels=False,
 ) -> datasets.SupervisedSample:
-    """Helper function for creating a dataset.
-
-       `numpy_arr = make_numpy_array(data_config, batch_size)`
-    """
+    """Helper function for creating a dataset."""
     config = _make_augmentation_config(data_config=data_config, num_labels=num_labels)
 
     gen = datasets.TaskGenerator(
@@ -278,10 +275,7 @@ def _make_dataset_helper_balanced(
     data_config: DatasetConfig,
     always_same_labels=False,
 ) -> list[datasets.SupervisedSample]:
-    """Helper function for creating a balanced dataset.
-
-       `numpy_arr = make_numpy_array(data_config, batch_sizes[0])`
-    """
+    """Helper function for creating a balanced dataset."""
     config = _make_augmentation_config(data_config=data_config, num_labels=num_labels)
 
     gen = datasets.TaskGenerator(
@@ -427,7 +421,7 @@ def make_dataset(
     **kwargs,
 ):
     """Makes dataset given dataset and model configuration.
-    
+
     1) Balanced:
        The number of samples for each category in each batch is the same (or as much as possible the same), and within the batch, they are clearly organized by "category".
 
@@ -459,9 +453,10 @@ def make_dataset(
 def make_numpy_array(
     data_config: DatasetConfig,
     batch_size: int,
+    flows_shape: tuple[int, int],
 ) -> dict[int, np.ndarray]:
     """Makes a NumPy array for given dataset configuration.
-    
+
     Returns:
        Dictionary mapping labels to tensors containing all samples (num_samples_per_label, C, H, W).
 
@@ -473,13 +468,13 @@ def make_numpy_array(
 
     ds = data_config.ds
     if ds is None:
-        output = _load_cache(data_config)
+        output = _load_cache(data_config, flows_shape)
         if output is None:
             raise ValueError(f"Dataset {data_config.dataset_name} not found and no cache available.")
 
     dataset_info = data_config.dataset_info
     if dataset_info is None:
-        dataset_info = datasets.get_dataset_info(data_config.dataset_name)
+        dataset_info = datasets.get_dataset_info(data_config.dataset_name, batch_size)
 
     if output is None and ds is not None:
         assert dataset_info.num_samples_per_label is not None
@@ -487,7 +482,7 @@ def make_numpy_array(
             ds=ds,
             batch_size=batch_size,
             num_labels=dataset_info.num_labels,
-            samples_per_label=dataset_info.num_samples_per_label,
+            num_samples_per_label=dataset_info.num_samples_per_label,
             transpose=dataset_info.transpose_samples,
         )
     assert output is not None

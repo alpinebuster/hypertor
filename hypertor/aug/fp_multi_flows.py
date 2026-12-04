@@ -16,6 +16,7 @@ import pandas as pd
 import hypertor.aug.tcp as tcp_aug
 from hypertor.aug import darkflow
 
+
 # %%
 def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -128,7 +129,6 @@ def _find_related_flows(
     # log(f"\nja4l_1: {fp_df[fp_df["ja4l_1"] == row.ja4l_1]["ja4l"]}")
     # log(f"\nja4l_2: {fp_df[fp_df["ja4l_2"] == row.ja4l_2]["ja4l"]}")
 
-    # -------- Level 1 --------
     level1 = fp_df[
         (fp_df["ja4t"] == row.ja4t) &
         (fp_df["ja4"] == row.ja4) &
@@ -138,7 +138,6 @@ def _find_related_flows(
         return _attach_and_trim(level1)
     # log(f"level1: {level1.shape}")
 
-    # -------- Level 2 --------
     level2 = fp_df[
         (fp_df["ja4t"] == row.ja4t) &
         (fp_df["ja4_1"] == row.ja4_1) &
@@ -159,7 +158,6 @@ def _find_related_flows(
     if len(level2) >= aug_config.num_flows:
         return _attach_and_trim(level2)
 
-    # -------- Level 3 --------
     level3 = fp_df[
         (fp_df["ja4t"] == row.ja4t) &
         (fp_df["ja4_1"] == row.ja4_1) &
@@ -187,8 +185,7 @@ def _find_related_flows(
 
     if len(level3) >= aug_config.num_flows:
         return _attach_and_trim(level3)
-    
-    # -------- Level 4 --------
+
     level4 = fp_df[
         (fp_df["ja4t"] == row.ja4t) &
         ((fp_df["ja4_1"] == row.ja4_1) | (fp_df["ja4_3"] == row.ja4_3))
@@ -207,7 +204,6 @@ def _find_related_flows(
     if len(level4) >= aug_config.num_flows:
         return _attach_and_trim(level4)
 
-    # -------- Level 5 --------
     combined = pd.concat([base_df, level4])
     combined = combined.drop_duplicates()
 
@@ -338,8 +334,8 @@ def csv2numpy(
 
 
         intersect_df = df.merge(
-            fp_df[['norm_flow_key']], 
-            on='norm_flow_key', 
+            fp_df[['norm_flow_key']],
+            on='norm_flow_key',
             how='inner',
         )
         label_count = intersect_df['label'].value_counts(dropna=False)
@@ -396,7 +392,7 @@ def build_sim_flags(sim_name: str):
 
 # %% [markdown]
 # LOWP Ratio: .001 and .00001
-# 
+#
 # 1) Single Flow
 #    * Len 30 -> raw, aug(nagle, shift, loss, all)
 #    * Len 60 -> raw, aug(nagle, shift, loss, all)
@@ -776,6 +772,7 @@ def run_experiment(dataset, ratio, maxrate, seed):
         exp_safesurf_flows(ratio, maxrate, seed)
     else:
         raise RuntimeError("Wrong dataset!")
+
 
 # %%
 if __name__ == "__main__":

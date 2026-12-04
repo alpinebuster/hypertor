@@ -32,12 +32,7 @@ flags.DEFINE_integer(
     "Number of flows.",
 )
 flags.DEFINE_integer(
-    "num_pkt_features",
-    15,
-    "Number of packet feature types per flow.",
-)
-flags.DEFINE_integer(
-    "tcp_seq_len",
+    "tcpsim_target_seq_len",
     30,
     "Number of packets selected per TCP flow for sequence modeling.",
 )
@@ -48,7 +43,7 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_list(
     "simulation_seeds",
-    ["2000", "2026"], 
+    ["2000", "2026"],
     "Seeds range of tcp-enhanced sequence augmentation.",
 )
 flags.DEFINE_integer(

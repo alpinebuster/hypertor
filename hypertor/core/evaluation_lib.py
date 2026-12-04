@@ -74,6 +74,7 @@ def dataset_with_custom_labels(
     numpy_arr = train_lib.make_numpy_array(
         data_config=dataset_config,
         batch_size=model_config.num_transformer_samples,
+        flows_shape=model_config.flows_shape,
     )
     batch_provider = lambda: train_lib.make_dataset(
         numpy_arr=numpy_arr,
@@ -131,7 +132,7 @@ def evaluate_dataset(
                 cnn_labels=eval_batch.cnn_labels,
             ) # type:ignore
             accs.append(outputs.accuracy.item())
-            logging.info(f">>> num_eval_batches/task_num: {ib}/{task_num} -> acc: {outputs.accuracy.item()}")
+            logging.info(f">>> num_eval_batches,task_num: {ib},{task_num} -> acc: {outputs.accuracy.item()}")
 
         test_accs[task_num] = accs
         all_accs.append(float(np.mean(accs)))

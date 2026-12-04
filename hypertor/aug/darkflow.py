@@ -1,8 +1,8 @@
-# DARK FLOW
 #
 # The upstream and downstream behavior feature group,
 # packet length distribution feature group,
 # and extensible general traffic feature group (IAT, IPD, etc.).
+#
 #
 
 import os
@@ -118,6 +118,7 @@ def df_to_normalized_numpy(
         X[:, j, :] = X[:, j, :]*direction
 
     return X, all_cols
+
 
 def main(argv):
     """

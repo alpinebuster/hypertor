@@ -79,6 +79,7 @@ def layerwise_params(request):
     numpy_arr = train_lib.make_numpy_array(
         data_config,
         batch_size=model_config.num_transformer_samples,
+        flows_shape=model_config.flows_shape,
     )
     dataset = train_lib.make_dataset(
         numpy_arr=numpy_arr,

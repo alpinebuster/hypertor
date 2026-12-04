@@ -31,23 +31,31 @@ SupervisedSample = Tuple[
 ]
 
 
-def get_dataset_info(dataset_name: str) -> DatasetInfo:
+def get_dataset_info(dataset_name: str, batch_size: int) -> DatasetInfo:
     """Returns basic information about the dataset."""
     if dataset_name == "cicdarknet":
         return DatasetInfo(
-            num_labels=7, num_samples_per_label=5, transpose_samples=False,
+            num_labels=7,
+            num_samples_per_label=batch_size // 7,
+            transpose_samples=False,
         )
     elif dataset_name == "safesurf2025":
         return DatasetInfo(
-            num_labels=6, num_samples_per_label=5, transpose_samples=False,
+            num_labels=6,
+            num_samples_per_label=batch_size // 6,
+            transpose_samples=False,
         )
     elif dataset_name == "sc":
         return DatasetInfo(
-            num_labels=6, num_samples_per_label=5, transpose_samples=False,
+            num_labels=6,
+            num_samples_per_label=batch_size // 6,
+            transpose_samples=False,
         )
     elif dataset_name == "tcub":
         return DatasetInfo(
-            num_labels=7, num_samples_per_label=5, transpose_samples=False,
+            num_labels=7,
+            num_samples_per_label=batch_size // 7,
+            transpose_samples=False,
         )
     else:
         raise ValueError(f'Dataset "{dataset_name}" is not supported.')
@@ -149,7 +157,7 @@ class AugmentationConfig:
         """
         images: [B, C, H, W]
 
-        Return: 
+        Return:
            [B, C, H, W]
         """
         if index is not None:
@@ -410,12 +418,12 @@ class TaskGenerator:
 
         # NOTE:
         # Here, a full-batch random shuffle is performed, followed by the subsequent steps:
-        # 
+        #
         #   ```python
         #   transformer_samples = images[:transformer_samples]
         #   cnn_samples = images[transformer_samples:]
         #   ```
-        # 
+        #
         # When splitting by "location",
         # the transformer might be dominated by just a few classes,
         # while the CNN might be lacking certain classes.
@@ -463,13 +471,13 @@ def make_numpy_data(
     ds: "HTDataset",
     batch_size: int,
     num_labels: int,
-    samples_per_label: int,
+    num_samples_per_label: int,
     image_key: str = "image",
     label_key: str = "label",
     transpose: bool = True,
     max_batches: Optional[int] = None,
 ) -> dict[int, np.ndarray]:
-    """Makes a label-to-samples dictionary from the TF dataset.
+    """Makes a label-to-samples dictionary from the PT dataset.
 
     Arguments:
        ds: PyTorch Dataset. Each item should be a mapping containing image and label entries.
@@ -479,17 +487,17 @@ def make_numpy_data(
         }
        batch_size: Batch size used by DataLoader.
        num_labels: Total number of labels.
-       samples_per_label: Number of samples per label to accumulate.
+       num_samples_per_label: Number of samples per label to accumulate.
        image_key: Key of the image tensor.
        label_key: Key of the label tensor.
        transpose: If True, the image is transposed (XY).
        max_batches: If provided, we process no more than this number of batches.
 
     Returns:
-       Dictionary mapping labels to tensors containing all samples (samples_per_label, C, H, W).
+       Dictionary mapping labels to tensors containing all samples (num_samples_per_label, C, H, W).
     """
     loader: DataLoader[Mapping[str, Any]] = DataLoader(
-        ds, batch_size=batch_size, shuffle=False
+        ds, batch_size=batch_size, shuffle=False,
     )
     examples: dict[int, list[np.ndarray]] = {
         i: [] for i in range(num_labels)
@@ -512,12 +520,12 @@ def make_numpy_data(
         samples: int = labels_np.shape[0]
         for idx in range(samples):
             label: int = int(labels_np[idx])
-            if len(examples[label]) < samples_per_label:
+            if len(examples[label]) < num_samples_per_label:
                 examples[label].append(images_np[idx])
 
         # Stop if enough samples per label are collected
         min_examples: int = min(len(v) for v in examples.values())
-        if min_examples >= samples_per_label:
+        if min_examples >= num_samples_per_label:
             break
 
         batch_index += 1

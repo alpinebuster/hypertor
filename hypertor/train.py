@@ -104,7 +104,7 @@ def _common_model_config():
     }
 
 def make_layerwise_model_config():
-    """Makes 'layerwise' model config."""
+    """Makes layerwise model config."""
     if not FLAGS.num_layerwise_features:
         num_features = None
     else:
@@ -311,7 +311,7 @@ def restore_shared_features(
     shared_keys = [
         k for k in model_state.keys()
         if k.startswith("shared_feature_extractor.") or k.startswith("shared_head.")
-    ]    
+    ]
     if not shared_keys:
         return None
 
@@ -367,6 +367,7 @@ def train(
     numpy_arr = train_lib.make_numpy_array(
         data_config=dataset_config,
         batch_size=model_config.num_transformer_samples,
+        flows_shape=model_config.flows_shape,
     )
     # Generating different episodes at initialization & per step
     train_batch_provider = lambda: train_lib.make_dataset(
@@ -400,7 +401,7 @@ def train(
             variable_proto_config.prototype_size[1],
         )
         """
-        e.g. 
+        e.g.
         num_classes = 5
         num_prototypes = 5
             ↓
@@ -420,12 +421,8 @@ def train(
             [0, 0, 0, 0, 1],  # class 4
             [0, 0, 1, 0, 0],  # New prototype → class 2
         ]
-        """
-        prototype_class_identity = torch.zeros(num_prototypes, num_classes)
-        for j in range(num_prototypes):
-            prototype_class_identity[j, j // variable_proto_config.prototypes] = 1
-        """
-        e.g. 
+
+        e.g.
         num_classes = 5
             ↓
         prototype_ids_per_class = {
@@ -444,9 +441,14 @@ def train(
             4: [4],
         }
         """
+        prototype_class_identity = torch.zeros(num_prototypes, num_classes)
         prototype_ids_per_class = {}
         for i in range(num_classes):
-            prototype_ids_per_class[i] = [i]
+            start = i * variable_proto_config.prototypes
+            end = (i + 1) * variable_proto_config.prototypes
+
+            prototype_class_identity[start:end, i] = 1
+            prototype_ids_per_class[i] = list(range(start, end))
     else:
         step_updated = 0
         prototype_shape = None

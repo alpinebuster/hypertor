@@ -97,7 +97,7 @@ class _TransformerIO(nn.Module):
             num_embeddings=num_labels + 1,
             embedding_dim=embedding_dim,
         )
-        # TensorFlow defaults to a normal distribution with stddev=1.0, 
+        # TensorFlow defaults to a normal distribution with stddev=1.0,
         # while PyTorch defaults to a uniform distribution for `nn.Embedding` initialization
         nn.init.normal_(self.label_embs.weight, mean=0.0, std=1.0)
 
@@ -149,7 +149,7 @@ class SimpleTransformerIO(_TransformerIO):
            samples: FloatTensor [batch, flows_shape, flows_shape, channels]
            labels: LongTensor  [batch]
 
-        Returns: 
+        Returns:
            FloatTensor [batch, label_dim + sample_dim]
         """
         batch_size: int = samples.shape[0]
@@ -254,7 +254,7 @@ class JointTransformerIO(_TransformerIO):
 
         Returns:
            sequence: FloatTensor [num_weights + B, D_w + I_l]
-        """        
+        """
         # Sample
         batch_size: int = samples.shape[0]
         # Flatten sample features
@@ -369,7 +369,7 @@ def _extract_checkpoint_step(s: str) -> int:
     stem = s.rsplit(".", 1)[0]
     return int(stem.rsplit("-", 1)[-1])
 
-def _find_latest_checkpoint(ckpt_dir: str) -> Optional[str]:
+def _find_latest_checkpoint_by_step(ckpt_dir: str) -> Optional[str]:
     """Find latest checkpoint in directory by step number."""
     all_checkpoints = glob.glob(os.path.join(ckpt_dir, "*-[0-9]*.pt"))
     if not all_checkpoints:
@@ -377,6 +377,15 @@ def _find_latest_checkpoint(ckpt_dir: str) -> Optional[str]:
 
     latest = max(all_checkpoints, key=_extract_checkpoint_step)
     return latest
+
+def _find_latest_checkpoint(ckpt_dir: str) -> Optional[str]:
+    """Find latest checkpoint by file modification time."""
+    all_checkpoints = glob.glob(os.path.join(ckpt_dir, "*-[0-9]*.pt"))
+
+    if not all_checkpoints:
+        return None
+
+    return max(all_checkpoints, key=os.path.getmtime)
 
 def latest_checkpoint(dir_or_checkpoint: str) -> Optional[str]:
     """
@@ -572,8 +581,8 @@ def same_pad_2d(
     #             ↓
     # Actual: out = floor((in + pad_left + pad_right − effective_kernel) / stride) + 1
     #             ↓
-    #     Why can "floor" be ignored? Because: 
-    #       The design goal of SAME padding is "padding large enough to ensure that the output is at least `ceil(in/stride)`". 
+    #     Why can "floor" be ignored? Because:
+    #       The design goal of SAME padding is "padding large enough to ensure that the output is at least `ceil(in/stride)`".
     #       A little more padding will not affect the output size.
     #     out − 1 = (in + pad_total − effective_kernel) / stride, (pad_total = pad_left + pad_right)
     #             ↓

@@ -36,7 +36,6 @@ class TCPAugmentationConfig:
     target_seq_len: int = 100
     drop_seq_len: int = 3
     num_flows: int = 1
-    num_pkt_features: int = 3
     simulation_seeds: tuple[int, int] = (2000, 2026)
     simulation_samples_perclass: int = 6
 
@@ -46,10 +45,9 @@ def make_tcp_augmentation_config():
         simulate_packet_shift=FLAGS.simulate_packet_shift,
         simulate_packet_loss=FLAGS.simulate_packet_loss,
         simulate_packet_duplication=FLAGS.simulate_packet_duplication,
-        target_seq_len=FLAGS.tcp_seq_len,
+        target_seq_len=FLAGS.tcpsim_target_seq_len,
         drop_seq_len=FLAGS.drop_seq_len,
         num_flows=FLAGS.num_flows,
-        num_pkt_features=FLAGS.num_pkt_features,
         simulation_seeds=util.normalize_absl_list(FLAGS.simulation_seeds),
         simulation_samples_perclass=FLAGS.simulation_samples_perclass,
     )
@@ -60,12 +58,12 @@ class TCPSequenceSimulator:
     1. Nagle, aggregating small packets
 
     2. Packet Duplication (TCP Retransmission/Fragmentation)
-       2.1 RTO (Retransmission Timeout) 
+       2.1 RTO (Retransmission Timeout)
         → t_retx = t_original + RTO, originally
-        →1 large packet → divided into 2-3 small packets  
+        →1 large packet → divided into 2-3 small packets
        2.2 Fast Retransmission
         → t_retx = t_original + 3×mean_iat
-    
+
     3. Packet Sequence Shift (Out-of-Order Arrival)
     4. Packet Loss
     """
@@ -98,7 +96,7 @@ class TCPSequenceSimulator:
         # TCP: Round Trip Time
         self.max_rtt = self.aug_config.max_rtt
         # TCP: Maximum Segment Size
-        # MSS = ETHER_MTU - IP_HEADER - TCP_HEADER 
+        # MSS = ETHER_MTU - IP_HEADER - TCP_HEADER
         #     = 1500 - 20 - 20
         #     = 1460 bytes
         self.mss = self.aug_config.mss
@@ -127,10 +125,10 @@ class TCPSequenceSimulator:
                 delays.append(self.anomaly_delay)
             else:
                 # Exponential Distribution
-                # 
+                #
                 # 1. `loc` determines the minimum delay (the starting point of the distribution)
                 #   * Ensures that all generated delays are at least above a minimum value
-                # 2. `scale` determines the average delay and its variability (the width of the distribution). 
+                # 2. `scale` determines the average delay and its variability (the width of the distribution).
                 #   * Larger scale  → larger delay variations (network congestion / higher jitter)
                 #      t|
                 #       |  \
@@ -170,7 +168,7 @@ class TCPSequenceSimulator:
         # In seconds
         self.delays, self.relative_send_times = self.random_delay_distribution(len(seq_t))
         assert self.delays is not None
-        delay_iter = iter(self.delays) 
+        delay_iter = iter(self.delays)
         time_offset_usec = 0
         while len(seq_t) > 0:
             cur_rtt = random.random() * self.max_rtt
@@ -327,7 +325,7 @@ class TCPSequenceSimulator:
             raise ValueError("Input sequence is empty or None")
         _data = seq.copy()
 
-        # The priority order is: 
+        # The priority order is:
         #    → RTO timeout retransmission
         #    → Fast Retransmit
         #    → normal sending (subject to Nagle restrictions)

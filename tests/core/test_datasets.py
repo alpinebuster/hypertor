@@ -23,13 +23,13 @@ def _make_data(
     repetitions = batch_size // num_labels
 
     # (batch_size, channels, flows_shape, flows_shape)
-    images = np.zeros(
+    samples = np.zeros(
         (batch_size, channels, flows_shape, flows_shape),
         dtype=np.float32,
     )
     # [0,1,..,num_labels, ..., 0,1,..,num_labels]
     labels = np.array(list(range(num_labels))*repetitions, dtype=np.int32)
-    ds = datasets.HTDataset(images, labels)
+    ds = datasets.HTDataset(samples, labels)
 
     dataset_info = common_ht.DatasetInfo(
         num_labels=num_labels,
@@ -46,7 +46,7 @@ def _make_data(
         ds,
         batch_size=batch_size,
         num_labels=num_labels,
-        samples_per_label=repetitions,
+        num_samples_per_label=repetitions,
     )
 
 
