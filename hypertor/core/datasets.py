@@ -81,7 +81,7 @@ class _RandomValue:
 
 @dataclasses.dataclass
 class AugmentationConfig:
-    """Configuration of the image augmentation generator.
+    """Configuration of the sample augmentation generator.
 
            TF1:                    PyTorch:
        +----------------+      +----------------+
@@ -89,11 +89,11 @@ class AugmentationConfig:
        +----------------+      +----------------+
                |                       |
                v                       v
-       +----------------+      +----------------+
-       | process(images)| ---> | process(images)|  ← Read the random state
-       +----------------+      +----------------+
+       +-----------------+     +-----------------+
+       | process(samples)| --> | process(samples)|  ← Read the random state
+       +-----------------+     +-----------------+
                |                       |
-          output images          output images
+          output samples          output samples
     """
 
     random_config: Optional[RandomizedAugmentationConfig] = None
@@ -150,38 +150,38 @@ class AugmentationConfig:
 
     def process(
         self,
-        images: Union[torch.Tensor, np.ndarray],
+        samples: Union[torch.Tensor, np.ndarray],
         index: Optional[int] = None,
         augment_individually: bool = False,
     ) -> torch.Tensor:
         """
-        images: [B, C, H, W]
+        samples: [B, C, H, W]
 
         Return:
            [B, C, H, W]
         """
         if index is not None:
             return self.children[index].process(
-                images,
+                samples,
                 augment_individually=augment_individually,
             )
 
-        if isinstance(images, torch.Tensor):
-            imgs = images
+        if isinstance(samples, torch.Tensor):
+            ss = samples
         else:
-            imgs = torch.from_numpy(images)
+            ss = torch.from_numpy(samples)
 
         # BCHW
         out = []
         if augment_individually:
-            for img in imgs:
+            for s in ss:
                 self.randomize()
                 self.transform = self._build_transform()
-                out.append(self.transform(img))
+                out.append(self.transform(s))
         else:
             self.transform = self._build_transform()
-            for img in imgs:
-                out.append(self.transform(img))
+            for s in ss:
+                out.append(self.transform(s))
 
         return torch.stack(out)
 
@@ -233,13 +233,13 @@ class TaskGenerator:
                 pick += 1
             yield label, pick
 
-    def _images_labels(
+    def _samples_labels(
         self,
         label_generator: Callable[[], LabelGenerator],
         unlabeled: int = 0,
     ) -> SupervisedSamplesNumpy:
-        """Produces labels and images from the label generator."""
-        images, labels, classes = [], [], []
+        """Produces labels and samples from the label generator."""
+        samples, labels, classes = [], [], []
         consecutive_label = 0
         for label, num_samples in label_generator():
             sample = self.data[label]
@@ -248,7 +248,7 @@ class TaskGenerator:
                 size=num_samples,
                 replace=False,
             )
-            images.append(sample[chosen, :, :])
+            samples.append(sample[chosen, :, :])
             chosen_labels = np.array([consecutive_label] * num_samples)
             remove_label = [(i < unlabeled) for i in range(num_samples)]
             # This indicates that the sample does not have a label.
@@ -256,7 +256,7 @@ class TaskGenerator:
             classes.append(np.array([label] * num_samples))
             labels.append(chosen_labels)
             consecutive_label += 1
-        return images, labels, classes
+        return samples, labels, classes
 
     def _make_semisupervised_samples(
         self,
@@ -281,7 +281,7 @@ class TaskGenerator:
                 batch_size,
                 same_labels=True,
             )
-            output.append(self._images_labels(label_generator, unlabeled))
+            output.append(self._samples_labels(label_generator, unlabeled))
 
         return output
 
@@ -295,8 +295,8 @@ class TaskGenerator:
             batch_sizes, num_unlabeled_per_class
         )
         output = []
-        for images, labels, classes in batches:
-            output.extend([image_mat.astype(np.float32) for image_mat in images])
+        for samples, labels, classes in batches:
+            output.extend([sample_mat.astype(np.float32) for sample_mat in samples])
             output.extend([label_mat.astype(np.int32) for label_mat in labels])
             output.extend([class_mat.astype(np.int32) for class_mat in classes])
         return tuple(output)
@@ -307,11 +307,11 @@ class TaskGenerator:
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Creates a batch of supervised samples."""
         batches = self._make_semisupervised_samples([batch_size], [0])
-        images, labels, classes = batches[0]
+        samples, labels, classes = batches[0]
         labels = np.concatenate(labels, axis=0).astype(np.int32)
-        images = np.concatenate(images, axis=0).astype(np.float32)
+        samples = np.concatenate(samples, axis=0).astype(np.float32)
         classes = np.concatenate(classes, axis=0).astype(np.int32)
-        return images, labels, classes
+        return samples, labels, classes
 
     def get_batches(
         self,
@@ -328,22 +328,22 @@ class TaskGenerator:
             "unlabeled" samples per class for each batch.
 
         Returns:
-           A list of (images, labels) pairs produced for each output batch.
+           A list of (samples, labels) pairs produced for each output batch.
            [
-              (images_1, labels_1, classes_1),
-              (images_2, labels_2, classes_2),
+              (sample_1, labels_1, classes_1),
+              (sample_2, labels_2, classes_2),
               ...
            ]
         """
         # Returned array is:
         #   output = [
         #       # batch 1
-        #       image_1, image_2, ..., image_num_labels,
+        #       sample_1, sample_2, ..., sample_num_labels,
         #       label_1, label_2, ..., label_num_labels,
         #       class_1, class_2, ..., class_num_labels,
         #
         #       # batch 2
-        #       image_1, ..., class_num_labels,
+        #       sample_1, ..., class_num_labels,
         #       ...
         #   ]
         output = self._make_semisupervised_batches(
@@ -351,33 +351,33 @@ class TaskGenerator:
             num_unlabeled_per_class=num_unlabeled_per_class,
         )
 
-        images_labels: list[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        flow_labels: list[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         offs = 0
         for _ in batch_sizes:
-            images = output[offs: offs+self.num_labels]
+            samples = output[offs: offs+self.num_labels]
             offs += self.num_labels
             labels = output[offs: offs+self.num_labels]
             offs += self.num_labels
             classes = output[offs: offs+self.num_labels]
             offs += self.num_labels
 
-            images = [torch.from_numpy(img) for img in images]
+            samples = [torch.from_numpy(s) for s in samples]
             labels = [torch.from_numpy(lbl) for lbl in labels]
             classes = [torch.from_numpy(cla) for cla in classes]
             # Processing and combining in batches
             if config.children:
-                images = [
-                    config.process(image_mat, idx, self.data_config.augment_individually)
-                    for idx, image_mat in enumerate(images)
+                samples = [
+                    config.process(sample_mat, idx, self.data_config.augment_individually)
+                    for idx, sample_mat in enumerate(samples)
                 ]
             else:
-                images = [
-                    config.process(image_mat, augment_individually=self.data_config.augment_individually)
-                    for image_mat in images
+                samples = [
+                    config.process(sample_mat, augment_individually=self.data_config.augment_individually)
+                    for sample_mat in samples
                 ]
-            images_labels.append(
+            flow_labels.append(
                 (
-                    torch.cat(images, dim=0), # (batch_size, H, W)
+                    torch.cat(samples, dim=0), # (batch_size, H, W)
                     torch.cat(labels, dim=0), # (batch_size,)
                     torch.cat(classes, dim=0), # (batch_size,)
                 )
@@ -385,12 +385,12 @@ class TaskGenerator:
 
         # Shuffling each batch
         output_batches: list[SupervisedSample] = []
-        for images, labels, classes in images_labels:
-            perm = torch.randperm(images.size(0), device=images.device)
-            images = images[perm]
+        for samples, labels, classes in flow_labels:
+            perm = torch.randperm(samples.size(0), device=samples.device)
+            samples = samples[perm]
             labels = labels[perm]
             classes = classes[perm]
-            output_batches.append((images, labels, classes))
+            output_batches.append((samples, labels, classes))
 
         return output_batches
 
@@ -407,32 +407,32 @@ class TaskGenerator:
                 "balanced inputs."
             )
 
-        images, labels, classes = self._make_supervised_batch(
+        samples, labels, classes = self._make_supervised_batch(
             batch_size=batch_size
         )
-        images = torch.from_numpy(images)
+        samples = torch.from_numpy(samples)
         labels = torch.from_numpy(labels)
         classes = torch.from_numpy(classes)
         # Augmentation
-        images = config.process(images, augment_individually=self.data_config.augment_individually)
+        samples = config.process(samples, augment_individually=self.data_config.augment_individually)
 
         # NOTE:
         # Here, a full-batch random shuffle is performed, followed by the subsequent steps:
         #
         #   ```python
-        #   transformer_samples = images[:transformer_samples]
-        #   cnn_samples = images[transformer_samples:]
+        #   transformer_samples = samples[:transformer_samples]
+        #   cnn_samples = samples[transformer_samples:]
         #   ```
         #
         # When splitting by "location",
         # the transformer might be dominated by just a few classes,
         # while the CNN might be lacking certain classes.
-        perm = torch.randperm(images.size(0), device=images.device)
-        images = images[perm]
+        perm = torch.randperm(samples.size(0), device=samples.device)
+        samples = samples[perm]
         labels = labels[perm]
         classes = classes[perm]
 
-        return images, labels, classes
+        return samples, labels, classes
 
 
 class HTDataset(Dataset):
@@ -443,18 +443,18 @@ class HTDataset(Dataset):
        repetitions = batch_size // num_labels
 
        # (batch_size, channels, flows_shape, flows_shape)
-       images = np.zeros(
+       samples = np.zeros(
            (batch_size, channels, flows_shape, flows_shape),
            dtype=np.float32,
        )
        # [0,1,..,num_labels, ..., 0,1,..,num_labels]
        labels = np.array(list(range(num_labels))*repetitions, dtype=np.int32)
-       ds = FakeTorchDataset(images, labels)
+       ds = FakeTorchDataset(samples, labels)
     ```
     """
 
-    def __init__(self, images: np.ndarray, labels: np.ndarray):
-        self.images = images
+    def __init__(self, samples: np.ndarray, labels: np.ndarray):
+        self.samples = samples
         self.labels = labels
 
     def __len__(self):
@@ -462,7 +462,7 @@ class HTDataset(Dataset):
 
     def __getitem__(self, idx):
         return {
-            "image": self.images[idx],  # (C, H, W)
+            "sample": self.samples[idx],  # (C, H, W)
             "label": self.labels[idx],  # scalar
         }
 
@@ -472,7 +472,7 @@ def make_numpy_data(
     batch_size: int,
     num_labels: int,
     num_samples_per_label: int,
-    image_key: str = "image",
+    sample_key: str = "sample",
     label_key: str = "label",
     transpose: bool = True,
     max_batches: Optional[int] = None,
@@ -480,17 +480,17 @@ def make_numpy_data(
     """Makes a label-to-samples dictionary from the PT dataset.
 
     Arguments:
-       ds: PyTorch Dataset. Each item should be a mapping containing image and label entries.
+       ds: PyTorch Dataset. Each item should be a mapping containing sample and label entries.
         {
-            "image": np.ndarray [B, C, H, W],
+            "sample": np.ndarray [B, C, H, W],
             "label": np.ndarray [B],
         }
        batch_size: Batch size used by DataLoader.
        num_labels: Total number of labels.
        num_samples_per_label: Number of samples per label to accumulate.
-       image_key: Key of the image tensor.
+       sample_key: Key of the sample tensor.
        label_key: Key of the label tensor.
-       transpose: If True, the image is transposed (XY).
+       transpose: If True, the sample is transposed (XY).
        max_batches: If provided, we process no more than this number of batches.
 
     Returns:
@@ -506,14 +506,14 @@ def make_numpy_data(
 
     for batch in loader:
         batch_map: Mapping[str, Any] = batch
-        images = batch_map[image_key]
+        sample = batch_map[sample_key]
         labels = batch_map[label_key]
         # Convert to numpy if needed
-        if isinstance(images, torch.Tensor):
-            images = images.cpu().numpy()
+        if isinstance(sample, torch.Tensor):
+            sample = sample.cpu().numpy()
         if isinstance(labels, torch.Tensor):
             labels = labels.cpu().numpy()
-        images_np: np.ndarray = images
+        samples_np: np.ndarray = sample
         labels_np: np.ndarray = labels
 
         # Because the size of a Dataset is generally not an integer multiple of the batch size
@@ -521,7 +521,7 @@ def make_numpy_data(
         for idx in range(samples):
             label: int = int(labels_np[idx])
             if len(examples[label]) < num_samples_per_label:
-                examples[label].append(images_np[idx])
+                examples[label].append(samples_np[idx])
 
         # Stop if enough samples per label are collected
         min_examples: int = min(len(v) for v in examples.values())
@@ -535,8 +535,8 @@ def make_numpy_data(
     """Stack samples per label
 
     e.g.
-       {label_0: [img0, img1, ...],
-        label_1: [img0, img1, ...],
+       {label_0: [sample0, sample1, ...],
+        label_1: [sample0, sample1, ...],
         ...}
            ↓
        {label_0: np.ndarray [N, C, H, W],

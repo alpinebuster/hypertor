@@ -119,7 +119,7 @@ def evaluate_dataset(
         task_batch = batch_provider().to(device)
         cached_transformer_samples = task_batch.transformer_samples
         cached_transformer_labels = task_batch.transformer_labels
-        cached_transformer_masks = task_batch.transformer_masks
+        cached_transformer_masks = task_batch.transformer_masks # None
 
         accs: list[float] = []
         for ib in range(eval_config.num_eval_batches):
@@ -132,7 +132,7 @@ def evaluate_dataset(
                 cnn_labels=eval_batch.cnn_labels,
             ) # type:ignore
             accs.append(outputs.accuracy.item())
-            logging.info(f">>> num_eval_batches,task_num: {ib},{task_num} -> acc: {outputs.accuracy.item()}")
+            logging.info(f"[task_num {task_num}] > num_eval_batches: {ib} -> acc: {outputs.accuracy.item()}")
 
         test_accs[task_num] = accs
         all_accs.append(float(np.mean(accs)))
