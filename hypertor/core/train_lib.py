@@ -57,6 +57,8 @@ def _get_cached_npy_filename_prefix(data_config: DatasetConfig) -> tuple[str, st
         prefix_ds_name = "tcub"
     elif data_config.dataset_name == "safesurf2025":
         prefix_ds_name = "safesurf"
+    elif data_config.dataset_name == "sc":
+        prefix_ds_name = "sc"
     else:
         raise RuntimeError("Wrong dataset")
     prefix = (

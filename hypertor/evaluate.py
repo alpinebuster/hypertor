@@ -81,8 +81,8 @@ def run_evaluation(
             Optional[list[int]],
         ],
     ],
+    model_config: common_ht.LayerwiseModelConfig,
     eval_config: eval_lib.EvaluationConfig,
-    model: layerwise.LayerwiseModel,
 ):
     """Runs model evaluation loop over a set of datasets.
 
@@ -105,10 +105,6 @@ def run_evaluation(
 
     global_step = 0
     last_checkpoint = None
-
-    for name, param in model.named_parameters():
-        logging.info(f"{name}, device: {param.device}, grad: {param.grad is None}")
-
     while True:
         # Continuously monitor the training directory.
         # Once there is a new checkpoint, load it and conduct an evaluation.
@@ -120,6 +116,66 @@ def run_evaluation(
         )
         last_checkpoint = checkpoint
         logging.info(f"Evaluating checkpoint: {checkpoint}...")
+
+        # NOTE: Initialize the layerwise model!!!
+        model: Optional[layerwise.LayerwiseModel] = None
+        _, info = next(iter(dataset_info.items()))
+        batch_provider, _ = info
+        dataset = batch_provider()
+        # Variable prototype
+        vp_state = train.restore_variable_proto(model_config)
+        if vp_state:
+            num_prototypes = vp_state.prototype_shape[0]
+            prototype_shape = vp_state.prototype_shape
+            prototype_class_identity = vp_state.prototype_class_identity
+            prototype_ids_per_class = vp_state.prototype_ids_per_class
+        elif model_config.use_variable_proto:
+            variable_proto_config=train.make_variable_proto_config()
+
+            num_classes = model_config.num_labels
+            num_prototypes = num_classes * variable_proto_config.prototypes
+            prototype_shape = (
+                num_prototypes,
+                model_config.default_num_channels,
+                variable_proto_config.prototype_size[0],
+                variable_proto_config.prototype_size[1],
+            )
+
+            prototype_class_identity = torch.zeros(num_prototypes, num_classes)
+            prototype_ids_per_class = {}
+            for i in range(num_classes):
+                start = i * variable_proto_config.prototypes
+                end = (i + 1) * variable_proto_config.prototypes
+                prototype_class_identity[start:end, i] = 1
+                prototype_ids_per_class[i] = list(range(start, end))
+        else:
+            prototype_shape = None
+            prototype_class_identity = None
+            prototype_ids_per_class = None
+        if model_config.use_variable_proto:
+            assert prototype_shape is not None
+            assert prototype_class_identity is not None
+            assert prototype_ids_per_class is not None
+            model_config.prototype_shape = prototype_shape
+            model_config.prototype_class_identity = prototype_class_identity
+            model_config.prototype_ids_per_class = prototype_ids_per_class
+
+        logging.info("Building the model...")
+        model = layerwise.build_model(
+            model_config.cnn_model_name,
+            model_config=model_config,
+            dataset=dataset,
+        )
+        with torch.no_grad():
+            model.setup(
+                dataset.transformer_samples,
+                dataset.transformer_labels,
+                mask=dataset.transformer_masks,
+                mask_random_samples=True,
+                enable_fe_dropout=True,
+                only_shared_feature=False,
+            )
+        assert model is not None, "Must initialize the layerwise model before evaluation!"
 
         # Here, the parameters of the Transformer are loaded, not those of a certain CNN.
         #  Transformer => Weight Generator
@@ -166,7 +222,6 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
        6) Write to TensorBoard summary
     """
     dataset_configs = make_data_configs()
-
     is_metadataset = False
     # Meta-dataset batches are provided by the library and we can only get one
     # batch per episode (hence 1 evaluation batch).
@@ -178,75 +233,10 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
         name: eval_lib.dataset_with_custom_labels(model_config, config)
         for name, config in dataset_configs.items()
     }
-
-    # NOTE: Initialize the layerwise model!!!
-    model: Optional[layerwise.LayerwiseModel] = None
-    for _, info in dataset_info.items():
-        batch_provider, _ = info
-        dataset = batch_provider()
-
-        # Variable prototype
-        vp_state = train.restore_variable_proto(model_config)
-        if vp_state:
-            num_prototypes = vp_state.prototype_shape[0]
-            prototype_shape = vp_state.prototype_shape
-            prototype_class_identity = vp_state.prototype_class_identity
-            prototype_ids_per_class = vp_state.prototype_ids_per_class
-        elif model_config.use_variable_proto:
-            variable_proto_config=train.make_variable_proto_config()
-
-            num_classes = model_config.num_labels
-            num_prototypes = num_classes * variable_proto_config.prototypes
-            prototype_shape = (
-                num_prototypes,
-                model_config.default_num_channels,
-                variable_proto_config.prototype_size[0],
-                variable_proto_config.prototype_size[1],
-            )
-
-            prototype_class_identity = torch.zeros(num_prototypes, num_classes)
-            prototype_ids_per_class = {}
-            for i in range(num_classes):
-                start = i * variable_proto_config.prototypes
-                end = (i + 1) * variable_proto_config.prototypes
-
-                prototype_class_identity[start:end, i] = 1
-                prototype_ids_per_class[i] = list(range(start, end))
-        else:
-            prototype_shape = None
-            prototype_class_identity = None
-            prototype_ids_per_class = None
-
-        if model_config.use_variable_proto:
-            assert prototype_shape is not None
-            assert prototype_class_identity is not None
-            assert prototype_ids_per_class is not None
-            model_config.prototype_shape = prototype_shape
-            model_config.prototype_class_identity = prototype_class_identity
-            model_config.prototype_ids_per_class = prototype_ids_per_class
-
-        logging.info("Building the model...")
-        model = layerwise.build_model(
-            model_config.cnn_model_name,
-            model_config=model_config,
-            dataset=dataset,
-        )
-        with torch.no_grad():
-            model.setup(
-                dataset.transformer_samples,
-                dataset.transformer_labels,
-                mask=dataset.transformer_masks,
-                mask_random_samples=True,
-                enable_fe_dropout=True,
-                only_shared_feature=False,
-            )
-        break
-    assert model is not None, "Must initialize the layerwise model before evaluation!"
-
     run_evaluation(
+        model_config=model_config,
         eval_config=eval_config,
         dataset_info=dataset_info,
-        model=model,
     )
 
 
