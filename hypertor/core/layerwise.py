@@ -99,11 +99,6 @@ def remove_some_samples(
         return torch.clamp(mask_labeled + mask_unlabeled + mask, 0.0, 1.0)
 
 
-# ------------------------------------------------------------
-#   Layer weight generators
-# ------------------------------------------------------------
-
-
 class _Generator(nn.Module):
     """Generic generator."""
 
@@ -422,11 +417,6 @@ class SeparateGenerator(_Generator):
         )
 
         return self.transformer_io.decode_weights(decoded)
-
-
-# ------------------------------------------------------------
-#   Layer implementations: convolutional and logits layers
-# ------------------------------------------------------------
 
 
 class BaseCNNLayer(nn.Module):
@@ -1464,11 +1454,6 @@ class ProtoLogitsLayer(LogitsLayer):
             return torch.stack(ws, dim=-1)
 
         return None
-
-
-# ------------------------------------------------------------
-#   Layerwise model
-# ------------------------------------------------------------
 
 
 class LayerwiseModel(nn.Module):

@@ -37,11 +37,6 @@ from hypertor.aug.tcp import tor
 FLAGS = flags.FLAGS
 
 
-# ------------------------------------------------------------
-#   Configurations
-# ------------------------------------------------------------
-
-
 def make_variable_proto_config():
     return common_vp.ProtoTrainConfig(
         warm_epochs=FLAGS.warmup_steps,
@@ -210,11 +205,6 @@ def make_test_dataset_config(dataset_spec=""):
     )
 
 
-# ------------------------------------------------------------
-#   Model
-# ------------------------------------------------------------
-
-
 def create_layerwise_model(
     train_config: common.TrainConfig,
     model_config: common_ht.LayerwiseModelConfig,
@@ -291,11 +281,6 @@ def create_shared_feature_model(
     )
 
 
-# ------------------------------------------------------------
-#   Model Loading
-# ------------------------------------------------------------
-
-
 def restore_shared_features(
     model: "layerwise.LayerwiseModel",
     checkpoint: Optional[str] = None,
@@ -345,11 +330,6 @@ def restore_variable_proto(
         ),
         prototype_ids_per_class=data.get("prototype_ids_per_class", {}),
     )
-
-
-# ------------------------------------------------------------
-#   Meta Train Entrance
-# ------------------------------------------------------------
 
 
 def train(

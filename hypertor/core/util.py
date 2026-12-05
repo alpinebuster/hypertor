@@ -27,11 +27,6 @@ TransformerParamsFn = Callable[[int], "transformer.TransformerParams"]
 FLAGS = flags.FLAGS
 
 
-# ------------------------------------------------------------
-#   TransformerIO
-# ------------------------------------------------------------
-
-
 class _TransformerIO(nn.Module):
     """Encoder and decoder interfacing with the Transformer.
 
@@ -312,11 +307,6 @@ class JointTransformerIO(_TransformerIO):
         for i in range(self.num_weights):
             weights.append(embeddings[i, self.weight_embedding_dim:])
         return weights
-
-
-# ------------------------------------------------------------
-#   Utils
-# ------------------------------------------------------------
 
 
 def _parse_label_spec(label_spec: str):

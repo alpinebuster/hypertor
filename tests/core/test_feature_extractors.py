@@ -7,11 +7,6 @@ from hypertor.core.feature_extractors import SimpleConvFeatureExtractor, \
     DarkflowSharedMultilayerFeatureExtractor
 
 
-# ------------------------------------------------------------
-#   Class `SimpleConvFeatureExtractor` Tests
-# ------------------------------------------------------------
-
-
 @pytest.mark.parametrize("feature_layers", [1, 3, 5])
 def test_simple_basic(feature_layers):
     """
@@ -57,11 +52,6 @@ def test_simple_multi_layer_padding(padding, feature_layers):
     assert y.shape == (B, feature_layers*feature_dim)
 
 
-# ------------------------------------------------------------
-#   Class `SharedMultilayerFeatureExtractor` Tests
-# ------------------------------------------------------------
-
-
 @pytest.mark.parametrize("use_bn", [True, False])
 @pytest.mark.parametrize("feature_layers", [1, 3, 5])
 def test_shared_basic(use_bn, feature_layers):
@@ -104,11 +94,6 @@ def test_shared_multi_layer_padding(padding, feature_layers):
     assert y.shape == (B, feature_dim)
 
 
-# ------------------------------------------------------------
-#   Class `PassthroughFeatureExtractor` Tests
-# ------------------------------------------------------------
-
-
 def test_pass_basic():
     B, C, H, W = 4, 3, 64, 64
     model = PassthroughFeatureExtractor(name="test_pass_basic")
@@ -141,11 +126,6 @@ def test_pass_with_wrap_class():
     y = model(x)
 
     assert y.shape == (B, C*H*W + D)
-
-
-# ------------------------------------------------------------
-#   Class `DarkflowSharedMultilayerFeatureExtractor` Tests
-# ------------------------------------------------------------
 
 
 @pytest.mark.parametrize("use_bn", [True, False])

@@ -8,11 +8,6 @@ from hypertor.core import common_ht
 from hypertor.core import datasets
 
 
-# ------------------------------------------------------------
-#   Class `TaskGenerator` Tests
-# ------------------------------------------------------------
-
-
 def _make_data(
     batch_size: int,
     channels: int,
@@ -115,11 +110,6 @@ def test_gen_get_batch(data_params):
     assert images.shape == (batch_size, channels, flows_shape, flows_shape)
     assert labels.shape == (batch_size,)
     assert classes.shape == (batch_size,)
-
-
-# ------------------------------------------------------------
-#   Class `AugmentationConfig` Tests
-# ------------------------------------------------------------
 
 
 @pytest.mark.parametrize(

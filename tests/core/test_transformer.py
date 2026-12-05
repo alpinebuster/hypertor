@@ -9,11 +9,6 @@ from hypertor.core.transformer import attention, PWFeedForward, \
     EncoderLayer, DecoderLayer
 
 
-# ------------------------------------------------------------
-#   Function `attention` Tests
-# ------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "B,H,S_q,S_k,d_qk,d_v",
     [
@@ -31,11 +26,6 @@ def test_attention_func(B, H, S_q, S_k, d_qk, d_v):
 
     assert context.shape == (B, H, S_q, d_v)
     assert attn.shape == (B, H, S_q, S_k)
-
-
-# ------------------------------------------------------------
-#   Class `PWFeedForward` Tests
-# ------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -69,11 +59,6 @@ def test_pwfeedforward(
     y: torch.Tensor = model(x)
 
     assert y.shape == (batch_size, seq_len, output_dim)
-
-
-# ------------------------------------------------------------
-#   Class `MultiHeadAttention` Tests
-# ------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -138,11 +123,6 @@ def test_multi_head_attention_shapes(
     assert attn_weights.shape == (batch_size, heads, s_q, s_k)
 
 
-# ------------------------------------------------------------
-#   Class `EncoderLayer` Tests
-# ------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "query_key_dim,value_dim,num_layers,heads,internal_dim",
     [
@@ -202,11 +182,6 @@ def test_encoder_layer(
     assert hasattr(layer, "attention_weights")
     attn: torch.Tensor = layer.attention_weights
     assert attn.shape == (batch_size, heads, seq_len, seq_len)
-
-
-# ------------------------------------------------------------
-#   Class `DecoderLayer` Tests
-# ------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -288,11 +263,6 @@ def test_decoder_layer(
     assert attn_w2.shape == (batch_size, heads, seq_len, seq_len)
 
 
-# ------------------------------------------------------------
-#   Class `EncoderDecoderModel` Tests
-# ------------------------------------------------------------
-
-
 @pytest.fixture(params=[
     {
         "mha_output_dim": 512,
@@ -353,11 +323,6 @@ def test_encoderdecodermodel(
     assert not torch.isnan(out).any()
 
 
-# ------------------------------------------------------------
-#   Class `EncoderModel` Tests
-# ------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "batch_size,seq_len",
     [
@@ -386,11 +351,6 @@ def test_encodermodel(
 
     assert out.shape == expected_shape
     assert not torch.isnan(out).any()
-
-
-# ------------------------------------------------------------
-#   Class `SeparateEncoderDecoderModel` Tests
-# ------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
