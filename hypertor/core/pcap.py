@@ -18,7 +18,7 @@ from sklearn.preprocessing import MinMaxScaler
 from scapy.all import rdpcap
 from scapy.layers.inet import IP, TCP, UDP
 
-from hypertor.core.helpers import get_inter_diff_by_stream, PacketDirection, TCPFlagNum, \
+from hypertor.core.pcap_helpers import get_inter_diff_by_stream, PacketDirection, TCPFlagNum, \
     replenish_list
 
 

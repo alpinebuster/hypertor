@@ -19,7 +19,7 @@ python -m hypertor.train --num_layerwise_features=8 --default_num_channels=8 \
   --smooth_probability=0.0 --negate_probability=0.0 \
   --train_dataset='cicdarknet:0-6' \
   --test_dataset='cicdarknet:0-6' --eval_datasets='cicdarknet' \
-  --num_task_evals=1024 --num_eval_batches=16 --eval_batch_size=70 \
+  --num_task_evals=256 --num_eval_batches=16 --eval_batch_size=210 \
   --shuffle_labels_seed=2026 \
   --test_smooth_probability=0.0 --test_negate_probability=0.0 \
   --warmup_steps=0 --use_variable_proto --number_of_trained_cnn_layers=0 \

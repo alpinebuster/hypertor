@@ -123,7 +123,10 @@ def evaluate_dataset(
 
         accs: list[float] = []
         for ib in range(eval_config.num_eval_batches):
-            eval_batch = batch_provider().to(device)
+            if ib == 0:
+                eval_batch = task_batch
+            else:
+                eval_batch = batch_provider().to(device)
             outputs: common.ModelOutputs = make_outputs_fn(
                 transformer_samples=cached_transformer_samples,
                 transformer_labels=cached_transformer_labels,

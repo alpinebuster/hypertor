@@ -150,7 +150,7 @@ def merge_npy_files(data_config: DatasetConfig):
         merged = np.concatenate(arrays, axis=1)
         save_path = os.path.join(
             data_config.cache_path,
-            f"{prefix}_merged_5d.npy"
+            f"_merged_{prefix}_5d.npy"
         )
         np.save(save_path, merged)
         logging.info(

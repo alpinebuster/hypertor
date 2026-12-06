@@ -26,22 +26,18 @@ FLAGS = flags.FLAGS
 DS_PRESETS = {
     "safesurf2025": {
         "train": "safesurf2025:0-5",
-        "val": "safesurf2025:0-5",
         "test": "safesurf2025:0-5",
     },
     "sc": {
         "train": "sc:0-5",
-        "val": "sc:0-5",
         "test": "sc:0-5",
     },
     "cicdarknet": {
         "train": "cicdarknet:0-6",
-        "val": "cicdarknet:0-6",
         "test": "cicdarknet:0-6",
     },
     "tcub": {
         "train": "tcub:0-6",
-        "val": "tcub:0-6",
         "test": "tcub:0-6",
     },
 }
@@ -65,7 +61,6 @@ def make_data_configs():
     def _builder(name):
         builders = {
             "train": train.make_dataset_config,
-            "val": train.make_test_dataset_config,
             "test": train.make_test_dataset_config,
         }
         return builders[name]
@@ -257,7 +252,6 @@ def main(argv):
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
     util.print_gpu_detailed_info()
 
-    # NOTE
     FLAGS.samples_cnn = FLAGS.eval_batch_size
     evaluate_pretrained(train.make_layerwise_model_config())
 
