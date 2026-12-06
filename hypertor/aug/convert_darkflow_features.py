@@ -22,24 +22,6 @@ from hypertor import aug_flags  # pylint:disable=unused-import
 FLAGS = flags.FLAGS
 
 
-def get_inter_diff_by_stream(arr: list[float], coefs: float = 1.0) -> list[float]:
-    # >>> [1.2, 0, 1.8, 0, 0, 2.5]
-    np_arr = np.array(arr)
-
-    # >>> [0, 2, 5]
-    nonzero_indices = np.nonzero(np_arr)[0]
-    # Calculate the difference between adjacent non-zero elements
-    # >>> [0.6, 0.7]
-    diffs = np.diff(np_arr[nonzero_indices])
-
-    result = np.zeros_like(np_arr, dtype=float)
-    # Write the differences into the corresponding positions of the result array
-    # >>> [0., 0., 0.6, 0., 0., 0.7]
-    result[nonzero_indices[1:]] = coefs * diffs
-
-    return result.tolist()
-
-
 def parse_list_column(s: str) -> list[int]:
     try:
         return ast.literal_eval(s)

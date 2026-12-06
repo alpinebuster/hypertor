@@ -84,7 +84,6 @@ data = {
     "cic_noaug":   [1,2,2,2,4,1,1],
     "cic_simnagle":[2,2,1,1,2,4,2],
     "cic_simall":  [1,2,1,1,1,2,2],
-
     "tcub_noaug":   [2,1,1,1,1,2,2],
     "tcub_simnagle":[3,4,2,2,1,1,1],
     "tcub_simall":  [2,1,2,1,1,1,1],
@@ -93,8 +92,6 @@ data = {
     "safesurf_noaug":   [1,2,2,4,0,1,1],
     "safesurf_simnagle":[1,2,2,4,0,1,3],
     "safesurf_simall":  [2,2,1,1,0,1,1],
-
-    # TODO
     "sc_noaug":   [1,2,2,4,0,1,1],
     "sc_simnagle":[1,2,2,4,0,1,3],
     "sc_simall":  [2,2,1,1,0,1,1],
