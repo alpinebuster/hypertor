@@ -31,30 +31,30 @@ SupervisedSample = Tuple[
 ]
 
 
-def get_dataset_info(dataset_name: str, batch_size: int) -> DatasetInfo:
+def get_dataset_info(dataset_name: str, num_samples_per_label: int) -> DatasetInfo:
     """Returns basic information about the dataset."""
     if dataset_name == "cicdarknet":
         return DatasetInfo(
             num_labels=7,
-            num_samples_per_label=batch_size // 7,
+            num_samples_per_label=num_samples_per_label,
             transpose_samples=False,
         )
     elif dataset_name == "safesurf2025":
         return DatasetInfo(
             num_labels=6,
-            num_samples_per_label=batch_size // 6,
+            num_samples_per_label=num_samples_per_label,
             transpose_samples=False,
         )
     elif dataset_name == "sc":
         return DatasetInfo(
             num_labels=6,
-            num_samples_per_label=batch_size // 6,
+            num_samples_per_label=num_samples_per_label,
             transpose_samples=False,
         )
     elif dataset_name == "tcub":
         return DatasetInfo(
             num_labels=7,
-            num_samples_per_label=batch_size // 7,
+            num_samples_per_label=num_samples_per_label,
             transpose_samples=False,
         )
     else:

@@ -476,7 +476,7 @@ def make_numpy_array(
 
     dataset_info = data_config.dataset_info
     if dataset_info is None:
-        dataset_info = datasets.get_dataset_info(data_config.dataset_name, batch_size)
+        dataset_info = datasets.get_dataset_info(data_config.dataset_name, data_config.num_samples_per_label)
 
     if output is None and ds is not None:
         assert dataset_info.num_samples_per_label is not None

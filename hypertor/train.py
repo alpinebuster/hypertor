@@ -174,6 +174,7 @@ def make_dataset_config(dataset_spec=""):
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         augment_individually=FLAGS.augment_samples_individually,
         num_unlabeled_per_class=FLAGS.unlabeled_samples_per_class,
+        num_samples_per_label=FLAGS.num_samples_per_label,
     )
 
 
@@ -202,6 +203,7 @@ def make_test_dataset_config(dataset_spec=""):
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         cache_path=FLAGS.data_numpy_dir,
         num_unlabeled_per_class=FLAGS.unlabeled_samples_per_class,
+        num_samples_per_label=FLAGS.num_samples_per_label,
     )
 
 

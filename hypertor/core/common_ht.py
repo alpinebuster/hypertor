@@ -38,6 +38,7 @@ class DatasetConfig:
     cache_path: str = ""
     balanced_batches: bool = False
     shuffle_labels_seed: int = 0
+    num_samples_per_label: int = 100
     # Number of unlabeled samples in the training batch (per label)
     num_unlabeled_per_class: int = 0
 
