@@ -218,7 +218,7 @@ class Pcap2Dataset(Dataset):
         flow_fe = np.nan_to_num(flow_fe, nan=0.0, posinf=0.0, neginf=0.0)
         flow_fe = flow_fe[:, :self.config.INPUT_FLOW_LEN]
 
-        # ===== split =====
+        # split
         sign = flow_fe[0]
         SIGN_UP = np.where(sign >= 0, sign, 0)
         SIGN_DOWN = np.abs(np.where(sign < 0, sign, 0))

@@ -117,18 +117,6 @@ def _find_related_flows(
         _combined = _combined.head(aug_config.num_flows)
         return _combined.reset_index(drop=True)
 
-    # log(f"ja4: {row.ja4}, ja4t: {row.ja4t}, ja4l: {row.ja4l}")
-    # log(f"\nja4t: {fp_df[fp_df["ja4t"] == row.ja4t].shape}")
-    # log(f"\nja4: {fp_df[fp_df["ja4"] == row.ja4].shape}")
-    # log(f"\nja4_1: {fp_df[fp_df["ja4_1"] == row.ja4_1].shape}")
-    # log(f"\nja4_3: {fp_df[fp_df["ja4_3"] == row.ja4_3].shape}")
-    # log(f"\nja4l: {fp_df[fp_df["ja4l"] == row.ja4l].shape}")
-    # log(f"\nja4l_1: {fp_df[fp_df["ja4l_1"] == row.ja4l_1].shape}")
-    # log(f"\nja4l_2: {fp_df[fp_df["ja4l_2"] == row.ja4l_2].shape}")
-
-    # log(f"\nja4l_1: {fp_df[fp_df["ja4l_1"] == row.ja4l_1]["ja4l"]}")
-    # log(f"\nja4l_2: {fp_df[fp_df["ja4l_2"] == row.ja4l_2]["ja4l"]}")
-
     level1 = fp_df[
         (fp_df["ja4t"] == row.ja4t) &
         (fp_df["ja4"] == row.ja4) &
@@ -136,7 +124,6 @@ def _find_related_flows(
     ]
     if len(level1) >= aug_config.num_flows:
         return _attach_and_trim(level1)
-    # log(f"level1: {level1.shape}")
 
     level2 = fp_df[
         (fp_df["ja4t"] == row.ja4t) &
@@ -144,7 +131,6 @@ def _find_related_flows(
         (fp_df["ja4_3"] == row.ja4_3) &
         (fp_df["ja4l_2"] == row.ja4l_2)
     ].copy()
-    # log(f"level2: {level2.shape}")
 
     if len(level2) > 0:
         if pd.isna(row.ja4l_1):
@@ -163,7 +149,6 @@ def _find_related_flows(
         (fp_df["ja4_1"] == row.ja4_1) &
         (fp_df["ja4_3"] == row.ja4_3)
     ].copy()
-    # log(f"level3: {level3.shape}")
 
     if len(level3) > 0:
         if pd.isna(row.ja4l_2):
@@ -190,7 +175,6 @@ def _find_related_flows(
         (fp_df["ja4t"] == row.ja4t) &
         ((fp_df["ja4_1"] == row.ja4_1) | (fp_df["ja4_3"] == row.ja4_3))
     ].copy()
-    # log(f"level4: {level4.shape}")
 
     if len(level4) > 0:
         if pd.isna(row.ja4l_1):
@@ -225,7 +209,6 @@ def build_flows(
         related_df = _find_related_flows(aug_config, fp_df, row)
     else:
         related_df = pd.DataFrame([row])  # To DataFrame
-    # log(f"related_df: {related_df}")
 
     X = _build(
         simulator,
@@ -295,18 +278,12 @@ def build_dataset(
 
 def csv2numpy(
     aug_config: "tcp_aug.TCPAugmentationConfig",
-    dataset: str = "cicdarknet",
+    dataset: str = "sc",
     ratio: float = 0.00001,
 ):
-    if dataset.lower() == "cicdarknet":
-        base_path = "../../data/cicdarknet/csv"
-        lpbase_path = "../../data/lpcicdarknet/csv"
-    elif dataset.lower() == "tcub":
-        base_path = "../../data/tcub/csv"
-        lpbase_path = "../../data/lptcub/csv"
-    elif dataset.lower() == "safesurf2025":
-        base_path = "../../data/safesurf2025/csv"
-        lpbase_path = "../../data/lpsafesurf2025/csv"
+    if dataset.lower() == "sc":
+        base_path = "../../data/sc/csv"
+        lpbase_path = "../../data/lpsc/csv"
     else:
         raise RuntimeError("Wrong dataset")
 
@@ -331,7 +308,6 @@ def csv2numpy(
         fp_df[["ja4l_1", "ja4l_2"]] = fp_df["ja4l"].str.split("_", expand=True)
         fp_df["ja4l_1"] = pd.to_numeric(fp_df["ja4l_1"], errors="coerce").astype("Int64")
         fp_df["ja4l_2"] = pd.to_numeric(fp_df["ja4l_2"], errors="coerce").astype("Int64")
-
 
         intersect_df = df.merge(
             fp_df[['norm_flow_key']],
@@ -391,7 +367,6 @@ def build_sim_flags(sim_name: str):
 
 
 # %% [markdown]
-# LOWP Ratio: .001 and .00001
 #
 # 1) Single Flow
 #    * Len 30 -> raw, aug(nagle, shift, loss, all)
@@ -406,83 +381,55 @@ def build_sim_flags(sim_name: str):
 
 
 # %% [markdown]
-# TCUB
+# SC
 
 # %%
-def _exp_tcub(aug_config: "tcp_aug.TCPAugmentationConfig", ratio):
+def _exp_sc_darknet(aug_config: "tcp_aug.TCPAugmentationConfig", ratio):
     # csv -> pd -> numpy[all_classes, all_samples, F, C, T]
-    tcub_dataset_5d, (tcub_dataset_max_5d, tcub_class_counts) = csv2numpy(aug_config, "tcub", ratio)
+    sc_dataset_5d, (sc_dataset_max_5d, sc_class_counts) = csv2numpy(aug_config, "sc", ratio)
 
     if ratio == 1.:
         _cache_subpath = "cache"
     else:
         _cache_subpath = f"cache_max_rate_{aug_config.max_rate}"
-    tcub_cache_path = os.path.join(
+    sc_cache_path = os.path.join(
         HYPERTOR_DATA_PATH,
-        "tcub",
+        "sc",
         _cache_subpath,
         f"ratio_{ratio}",
     )
-    if not os.path.exists(tcub_cache_path):
-        os.makedirs(tcub_cache_path, exist_ok=True)
+    if not os.path.exists(sc_cache_path):
+        os.makedirs(sc_cache_path, exist_ok=True)
     sim_name = get_sim_name(aug_config)
 
     file_name = (
-        f"tcub_flows{aug_config.num_flows}"
+        f"sc_flows{aug_config.num_flows}"
         f"_sim{sim_name}"
         f"_len{aug_config.target_seq_len}"
         f"_seed{aug_config.seed}_5d.npy"
     )
     np.save(
-        os.path.join(tcub_cache_path, file_name),
-        tcub_dataset_5d,
+        os.path.join(sc_cache_path, file_name),
+        sc_dataset_5d,
     )
-    """
-    DARKFLOW - TCUB (FP + Drop seq len less than 3):
-    Ratio: 1.0
-       class browsing(id 0): 642 samples
-       class chat(id 1): 207 samples
-       class email(id 2): 227 samples
-       class ftp(id 3): 1177 samples
-       class p2p(id 4): 776 samples
-       class streaming(id 5): 1036 samples
-       class voip(id 6): 442 samples
 
-    Ratio: 0.001
-       class browsing(id 0): 546 samples
-       class chat(id 1): 128 samples
-       class email(id 2): 124 samples
-       class ftp(id 3): 398 samples
-       class p2p(id 4): 241 samples
-       class streaming(id 5): 788 samples
-       class voip(id 6): 251 samples
-
-    Ratio: 1e-05
-       class browsing(id 0): 4 samples
-       class chat(id 1): 8 samples
-       class email(id 2): 2 samples
-       class ftp(id 3): 18 samples
-       class p2p(id 4): 27 samples
-       class streaming(id 5): 5 samples
-       class voip(id 6): 9 samples
-    """
     file_name_max = (
-        f"tcub_flows{aug_config.num_flows}"
+        f"sc_flows{aug_config.num_flows}"
         f"_sim{sim_name}"
         f"_len{aug_config.target_seq_len}"
         f"_seed{aug_config.seed}_max_5d.npy"
     )
     np.save(
-        os.path.join(tcub_cache_path, file_name_max),
-        tcub_dataset_max_5d,
+        os.path.join(sc_cache_path, file_name_max),
+        sc_dataset_max_5d,
     )
 
 
-# flows: [1,3,6,9], sim: [none, nagle, shift, loss, all], seq_len: [30, 60, 90]
-def run_tcub_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
+# flows: [1], sim: [none, nagle, shift, loss, all], seq_len: [30, 60, 90]
+def run_sc_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
     sim_flags = build_sim_flags(sim_name)
 
-    tcub_aug_config = tcp_aug.TCPAugmentationConfig(
+    sc_aug_config = tcp_aug.TCPAugmentationConfig(
         **sim_flags,
         target_seq_len=seq_len,
         drop_seq_len=3,
@@ -491,10 +438,10 @@ def run_tcub_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
         max_rate=maxrate,
     )
 
-    log(f"Running tcub exp: ratio={ratio}, flows={num_flows}, sim={sim_name}, len={seq_len}, maxrate={maxrate}, seed={seed}")
-    _exp_tcub(tcub_aug_config, ratio)
+    log(f"Running sc exp: ratio={ratio}, flows={num_flows}, sim={sim_name}, len={seq_len}, maxrate={maxrate}, seed={seed}")
+    _exp_sc_darknet(sc_aug_config, ratio)
 
-def exp_tcub_flows(ratio, maxrate, seed):
+def exp_sc_flows(ratio, maxrate, seed=2026):
     if ratio == 1.:
         flows = [1]
     else:
@@ -502,222 +449,14 @@ def exp_tcub_flows(ratio, maxrate, seed):
     sims = ["none", "nagle", "shift", "loss", "all"]
     seq_lens = [30, 60, 90]
 
-    run_tcub_exp_partial = functools.partial(
-        run_tcub_exp,
+    run_sc_exp_partial = functools.partial(
+        run_sc_exp,
         ratio=ratio,
         seed=seed,
         maxrate=maxrate,
     )
     for f, s, l in itertools.product(flows, sims, seq_lens):
-        run_tcub_exp_partial(f, s, l)
-
-
-# %% [markdown]
-# CICDarknet
-
-# %%
-def _exp_cicdarknet(aug_config: "tcp_aug.TCPAugmentationConfig", ratio):
-    # csv -> pd -> numpy[all_classes, all_samples, F, C, T]
-    cic_dataset_5d, (cic_dataset_max_5d, cic_class_counts) = csv2numpy(aug_config, "cicdarknet", ratio)
-
-    if ratio == 1.:
-        _cache_subpath = "cache"
-    else:
-        _cache_subpath = f"cache_max_rate_{aug_config.max_rate}"
-    cic_cache_path = os.path.join(
-        HYPERTOR_DATA_PATH,
-        "cicdarknet",
-        _cache_subpath,
-        f"ratio_{ratio}",
-    )
-    if not os.path.exists(cic_cache_path):
-        os.makedirs(cic_cache_path, exist_ok=True)
-    sim_name = get_sim_name(aug_config)
-
-    file_name = (
-        f"cic_flows{aug_config.num_flows}"
-        f"_sim{sim_name}"
-        f"_len{aug_config.target_seq_len}"
-        f"_seed{aug_config.seed}_5d.npy"
-    )
-    np.save(
-        os.path.join(cic_cache_path, file_name),
-        cic_dataset_5d,
-    )
-    """
-    DARKFLOW - CICDarknet (FP + Drop seq len less than 3):
-    Ratio: 1.0
-       class browsing(id 0): 62 samples
-       class chat(id 1): 16 samples
-       class email(id 2): 10 samples
-       class ftp(id 3): 13 samples
-       class p2p(id 4): 48 samples
-       class streaming(id 5): 227 samples
-       class voip(id 6): 44 samples
-
-    Ratio: 0.001 (NO enough FP data -> only 1 flow)
-       class browsing(id 0): 5 samples
-       class chat(id 1): 3 samples
-       class email(id 2): 1 samples
-       class ftp(id 3): 3 samples
-       class p2p(id 4): 4 samples
-       class streaming(id 5): 2 samples
-       class voip(id 6): 2 samples
-
-    Ratio: 1e-05 (NO enough FP data -> only 1 flow)
-       class browsing(id 0): 5 samples
-       class chat(id 1): 3 samples
-       class email(id 2): 1 samples
-       class ftp(id 3): 3 samples
-       class p2p(id 4): 4 samples
-       class streaming(id 5): 2 samples
-       class voip(id 6): 2 samples
-    """
-    file_name_max = (
-        f"cic_flows{aug_config.num_flows}"
-        f"_sim{sim_name}"
-        f"_len{aug_config.target_seq_len}"
-        f"_seed{aug_config.seed}_max_5d.npy"
-    )
-    np.save(
-        os.path.join(cic_cache_path, file_name_max),
-        cic_dataset_max_5d,
-    )
-
-
-# flows: [1], sim: [none, nagle, shift, loss, all], seq_len: [30, 60, 90]
-def run_cic_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
-    sim_flags = build_sim_flags(sim_name)
-
-    cic_aug_config = tcp_aug.TCPAugmentationConfig(
-        **sim_flags,
-        target_seq_len=seq_len,
-        drop_seq_len=3,
-        num_flows=num_flows,
-        seed=seed,
-        max_rate=maxrate,
-    )
-
-    log(f"Running cicdarknet exp: ratio={ratio}, flows={num_flows}, sim={sim_name}, len={seq_len}, maxrate={maxrate}, seed={seed}")
-    _exp_cicdarknet(cic_aug_config, ratio)
-
-def exp_cic_flows(ratio, maxrate, seed=2026):
-    flows = [1]
-    sims = ["none", "nagle", "shift", "loss", "all"]
-    seq_lens = [30, 60, 90]
-
-    run_cic_exp_partial = functools.partial(
-        run_cic_exp,
-        ratio=ratio,
-        seed=seed,
-        maxrate=maxrate,
-    )
-    for f, s, l in itertools.product(flows, sims, seq_lens):
-        run_cic_exp_partial(f, s, l)
-
-
-# %% [markdown]
-# SafeSurf Darknet 2025
-
-# %%
-def _exp_safesurf_darknet(aug_config: "tcp_aug.TCPAugmentationConfig", ratio):
-    # csv -> pd -> numpy[all_classes, all_samples, F, C, T]
-    safesurf_dataset_5d, (safesurf_dataset_max_5d, safesurf_class_counts) = csv2numpy(aug_config, "safesurf2025", ratio)
-
-    if ratio == 1.:
-        _cache_subpath = "cache"
-    else:
-        _cache_subpath = f"cache_max_rate_{aug_config.max_rate}"
-    safesurf_cache_path = os.path.join(
-        HYPERTOR_DATA_PATH,
-        "safesurf2025",
-        _cache_subpath,
-        f"ratio_{ratio}",
-    )
-    if not os.path.exists(safesurf_cache_path):
-        os.makedirs(safesurf_cache_path, exist_ok=True)
-    sim_name = get_sim_name(aug_config)
-
-    file_name = (
-        f"safesurf_flows{aug_config.num_flows}"
-        f"_sim{sim_name}"
-        f"_len{aug_config.target_seq_len}"
-        f"_seed{aug_config.seed}_5d.npy"
-    )
-    np.save(
-        os.path.join(safesurf_cache_path, file_name),
-        safesurf_dataset_5d,
-    )
-    """
-    DARKFLOW - Safesurf (FP + Drop seq len less than 3):
-    Ratio: 1.0
-       class browsing(id 0): 3283 samples
-       class chat(id 1): 229 samples
-       class email(id 2): 329 samples
-       class ftp(id 3): 1480 samples
-       class streaming(id 4): 2541 samples
-       class voip(id 5): 262 samples
-
-    Ratio: 0.001
-       class browsing(id 0): 36 samples
-       class chat(id 1): 14 samples
-       class email(id 2): 34 samples
-       class ftp(id 3): 26 samples
-       class streaming(id 4): 50 samples
-       class voip(id 5): 12 samples
-
-    Ratio: 1e-05
-       class browsing(id 0): 6 samples
-       class chat(id 1): 2 samples
-       class email(id 2): 2 samples
-       class ftp(id 3): 8 samples
-       class streaming(id 4): 3 samples
-       class voip(id 5): 2 samples
-    """
-    file_name_max = (
-        f"safesurf_flows{aug_config.num_flows}"
-        f"_sim{sim_name}"
-        f"_len{aug_config.target_seq_len}"
-        f"_seed{aug_config.seed}_max_5d.npy"
-    )
-    np.save(
-        os.path.join(safesurf_cache_path, file_name_max),
-        safesurf_dataset_max_5d,
-    )
-
-
-# flows: [1], sim: [none, nagle, shift, loss, all], seq_len: [30, 60, 90]
-def run_safesurf_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
-    sim_flags = build_sim_flags(sim_name)
-
-    safesurf_aug_config = tcp_aug.TCPAugmentationConfig(
-        **sim_flags,
-        target_seq_len=seq_len,
-        drop_seq_len=3,
-        num_flows=num_flows,
-        seed=seed,
-        max_rate=maxrate,
-    )
-
-    log(f"Running safesurf exp: ratio={ratio}, flows={num_flows}, sim={sim_name}, len={seq_len}, maxrate={maxrate}, seed={seed}")
-    _exp_safesurf_darknet(safesurf_aug_config, ratio)
-
-def exp_safesurf_flows(ratio, maxrate, seed=2026):
-    if ratio == 1.:
-        flows = [1]
-    else:
-        flows = [1, 3, 6, 9]
-    sims = ["none", "nagle", "shift", "loss", "all"]
-    seq_lens = [30, 60, 90]
-
-    run_safesurf_exp_partial = functools.partial(
-        run_safesurf_exp,
-        ratio=ratio,
-        seed=seed,
-        maxrate=maxrate,
-    )
-    for f, s, l in itertools.product(flows, sims, seq_lens):
-        run_safesurf_exp_partial(f, s, l)
+        run_sc_exp_partial(f, s, l)
 
 
 # %%
@@ -727,7 +466,7 @@ def parse_args():
         "--dataset",
         type=str,
         default="all",
-        help="Dataset name (e.g., safesurf, tcub, cicdarknet and all)"
+        help="Dataset name (e.g., sc)"
     )
     parser.add_argument(
         "--maxrate",
@@ -764,12 +503,8 @@ def parse_seed(seed_str: str):
 def run_experiment(dataset, ratio, maxrate, seed):
     log(f"\nDataset: {dataset}, Ratio: {ratio}, Seed: {seed}")
 
-    if dataset.lower() == "cicdarknet":
-        exp_cic_flows(ratio, maxrate, seed)
-    elif dataset.lower() == "tcub":
-        exp_tcub_flows(ratio, maxrate, seed)
-    elif dataset.lower() == "safesurf2025":
-        exp_safesurf_flows(ratio, maxrate, seed)
+    if dataset.lower() == "sc":
+        exp_sc_flows(ratio, maxrate, seed)
     else:
         raise RuntimeError("Wrong dataset!")
 
@@ -792,12 +527,10 @@ if __name__ == "__main__":
     log(f"current_dir: {current_dir}")
     log(f"HYPERTOR_DATA_PATH: {HYPERTOR_DATA_PATH}")
 
-    # run_experiment(DATASET, RATIO, MAXRATE, 2026)
-
     # If `max_workers` is not specified, it defaults to the number of CPU cores
     tasks = []
     if DATASET.lower() == "all":
-        datasets = ["cicdarknet", "tcub", "safesurf2025"]
+        datasets = ["sc"]
     else:
         datasets = [DATASET]
     for seed in SEEDS:

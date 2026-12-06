@@ -3,12 +3,12 @@
 from absl import flags
 
 flags.DEFINE_integer(
-    "samples_transformer", 32, "Number of samples fed to the transformer (samples_per_label = num_transformer_samples // self.num_labels)."
+    "samples_transformer", 35, "Number of samples fed to the transformer (samples_per_label = num_transformer_samples // self.num_labels)."
 )
-flags.DEFINE_integer("samples_cnn", 128, "Number of samples fed to the CNN.")
+flags.DEFINE_integer("samples_cnn", 140, "Number of samples fed to the CNN.")
 flags.DEFINE_integer(
     "use_labels",
-    8,
+    7,
     "First N labels to use for training "
     "(overwritten by `train_dataset` label specification).",
 )
@@ -112,9 +112,6 @@ flags.DEFINE_enum(
     "either allocating Transformer weight embeddings to be "
     "spatial kernel slices, or slices in the output dimension.",
 )
-
-# --lw_generate_bias   -> True
-# --nolw_generate_bias -> False
 flags.DEFINE_bool(
     "lw_generate_bias",
     False,
@@ -252,18 +249,17 @@ flags.DEFINE_integer(
 )
 
 flags.DEFINE_integer(
-    "unlabeled_samples_per_class",
-    0,
-    "Number of unlabeled samples per label in the training (or Transformer) batch.",
-)
-
-flags.DEFINE_integer(
     "warmup_steps",
     0,
     "Number of steps for the warmup "
     "when we train layer heads consecutively (0 disables warmup).",
 )
 
+flags.DEFINE_integer(
+    "unlabeled_samples_per_class",
+    0,
+    "Number of unlabeled samples per label in the training (or Transformer) batch.",
+)
 flags.DEFINE_float(
     "max_prob_remove_unlabeled",
     0.0,

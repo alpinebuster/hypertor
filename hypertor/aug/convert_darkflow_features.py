@@ -130,7 +130,7 @@ def main(argv):
            "pkt_len_seq": Vec<i32>,
            "pkt_usec_seq": Vec<i64>, // Relative time us
 
-           # ===== TCP flags =====
+           # TCP flags
            "tcp_window_seq": Vec<u16>,
 
            "fin_seq": Vec<u8>,
@@ -142,7 +142,7 @@ def main(argv):
            "cwr_seq": Vec<u8>, // Rarely used
            "ece_seq": Vec<u8>, // Rarely used
 
-           # ===== IP =====
+           # IP
            "ttl_seq": Vec<u8>,
            "ip_df_seq": Vec<u8>,
            "ip_mf_seq": Vec<u8>,
