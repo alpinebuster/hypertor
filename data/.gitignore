@@ -3,7 +3,6 @@ logs
 *.csv
 *.npy
 *.tar
-*.png
 *.pdf
 *.tar.gz
 *.zip

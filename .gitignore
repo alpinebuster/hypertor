@@ -8,7 +8,7 @@ data/pcap
 **/*/.cache
 *.log
 *-log
-download*
+download/
 **/*/miniconda.sh
 **/*/condaenv.*.requirements.txt
 .mypy_cache
