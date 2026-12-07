@@ -188,6 +188,130 @@ def get_inter_diff_by_stream(arr: List[float], coefs: float = 1.0) -> List[float
     return result.tolist()
 
 
+def get_sign(curr_flow, pkt_num_threshold: int = 30) -> list:
+    sign_pkt_list = []
+
+    for idx, pkt in enumerate(curr_flow):
+        if idx < pkt_num_threshold:
+            sign_pkt_list.append(
+                1
+                if pkt.direction == PacketDirection.UPSTREAM
+                else -1
+            )
+        else:
+            break
+
+    return sign_pkt_list
+
+
+def get_sign_pktlength(curr_flow, pkt_num: int = 30) -> list:
+    """Collects the lengths of packets from the current flow,
+    indicating their direction with positive or negative values.
+    It limits the number of packets processed to the specified pkt_num,
+    lexnet is set to 20, and tolnet is set to 30 by default.
+
+    Args:
+        pkt_num (int, optional): Only the first pkt_num packets will be processed.
+
+    Returns:
+        list: The resulting list can be useful for analyzing the flow of packets in terms of
+            their sizes and directions.
+    """
+    sign_pkt_length_list = []
+
+    for idx, pkt in enumerate(curr_flow):
+        if idx < pkt_num:
+            sign_pkt_length_list.append(
+                len(pkt)
+                if pkt.direction == PacketDirection.UPSTREAM
+                else -len(pkt)
+            )
+        else:
+            break
+
+    return sign_pkt_length_list
+
+
+def get_sign_inter_iat(
+    curr_flow, pkt_num_threshold: int = 30
+) -> Tuple[List[float], List[float], List[float]]:
+    pkts_up: List[float] = []
+    pkts_down: List[float] = []
+    pkts_global: List[float] = []
+
+    # The first value, 0, is used for padding to the length of the flow
+    iats_up: List[float] = []
+    iats_down: List[float] = []
+    iats_global: List[float] = [0.]
+
+    for idx, pkt in enumerate(curr_flow):
+        if idx < pkt_num_threshold:
+            # import pdb;pdb.set_trace()
+            pkts_global.append(pkt.time)
+
+            # print(f"pkt.direction: {pkt.direction}")
+            if pkt.direction == PacketDirection.UPSTREAM:
+                pkts_up.append(pkt.time)
+                pkts_down.append(0.)
+            else:
+                pkts_down.append(pkt.time)
+                pkts_up.append(0.)
+
+    iats_up = get_inter_diff_by_stream(pkts_up)
+    iats_down = get_inter_diff_by_stream(pkts_down)
+    iats_global = get_inter_diff_by_stream(pkts_global)
+
+    return iats_up, iats_down, iats_global
+
+
+def get_sign_inter_payload_diff(
+    curr_flow, pkt_num_threshold: int = 30
+) -> Tuple[List[float], List[float], List[float]]:
+    pkts_up: List[float] = []
+    pkts_down: List[float] = []
+    pkts_global: List[float] = []
+
+    # The first value, 0, is used for padding to the length of the flow
+    pdiff_up: List[float] = []
+    pdiff_down: List[float] = []
+    pdiff_global: List[float] = [0.]
+
+    for idx, pkt in enumerate(curr_flow):
+        if idx < pkt_num_threshold:
+            pkts_global.append(len(pkt))
+
+            if pkt.direction == PacketDirection.UPSTREAM:
+                pkts_up.append(len(pkt))
+                pkts_down.append(0.)
+            else:
+                pkts_down.append(len(pkt))
+                pkts_up.append(0.)
+
+    pdiff_up = get_inter_diff_by_stream(pkts_up)
+    pdiff_down = get_inter_diff_by_stream(pkts_down)
+    pdiff_global = get_inter_diff_by_stream(pkts_global)
+
+    return pdiff_up, pdiff_down, pdiff_global
+
+
+def get_sign_flag(curr_flow, pkt_num_threshold: int = 30) -> list:
+    sign_flag_list = []
+
+    for idx, pkt in enumerate(curr_flow):
+        if idx < pkt_num_threshold:
+            tcp_flags_value = pkt[TCP].flags.value
+            sum_of_set_flags = TCPFlagNum.sum_of_set_flags(tcp_flags_value)
+            sign_flag_list.append(
+                sum_of_set_flags
+                if pkt.direction == PacketDirection.UPSTREAM
+                else -sum_of_set_flags
+            )
+        else:
+            break
+
+    return sign_flag_list
+
+
 def replenish_list(_list: list, target_len: int = 30) -> list:
     (
         _list.extend([float("inf")] * (target_len - len(_list)))

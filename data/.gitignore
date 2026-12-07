@@ -7,9 +7,9 @@ logs
 *.tar.gz
 *.zip
 
-./cicdarknet
-./safesurf2025
-./sc
-./tcub
+cicdarknet
+safesurf2025
+sc
+tcub
 
 **/*/*_ds

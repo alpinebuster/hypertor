@@ -35,7 +35,7 @@ class TCPAugmentationConfig:
     scale: float = 0.012 # 12 ms
     target_seq_len: int = 100
     drop_seq_len: int = 3
-    num_flows: int = 1
+    num_newold_flows: int = 1
     simulation_seeds: tuple[int, int] = (2000, 2026)
     simulation_samples_perclass: int = 6
 
@@ -47,7 +47,7 @@ def make_tcp_augmentation_config():
         simulate_packet_duplication=FLAGS.simulate_packet_duplication,
         target_seq_len=FLAGS.tcpsim_target_seq_len,
         drop_seq_len=FLAGS.drop_seq_len,
-        num_flows=FLAGS.num_flows,
+        num_newold_flows=FLAGS.num_newold_flows,
         simulation_seeds=util.normalize_absl_list(FLAGS.simulation_seeds),
         simulation_samples_perclass=FLAGS.simulation_samples_perclass,
     )

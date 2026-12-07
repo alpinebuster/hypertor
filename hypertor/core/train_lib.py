@@ -62,12 +62,12 @@ def _get_cached_npy_filename_prefix(data_config: DatasetConfig) -> tuple[str, st
     else:
         raise RuntimeError("Wrong dataset")
     prefix = (
-        f"{prefix_ds_name}_flows{data_config.tcp_aug_config.num_flows}"
+        f"{prefix_ds_name}_flows{data_config.tcp_aug_config.num_newold_flows}"
         f"_sim{sim_name}"
         f"_len{data_config.tcp_aug_config.target_seq_len}"
     )
     simnone_prefix = (
-        f"{prefix_ds_name}_flows{data_config.tcp_aug_config.num_flows}"
+        f"{prefix_ds_name}_flows{data_config.tcp_aug_config.num_newold_flows}"
         f"_simnone_len{data_config.tcp_aug_config.target_seq_len}"
     )
     return simnone_prefix, prefix, sim_name
@@ -438,6 +438,11 @@ def make_dataset(
           Transformer: [0, 0, 0, 1, 1, 3]
           CNN: [2, 2, 2, 4, 4]
     """
+
+    if getattr(data_config, "pcap_path", ""):
+        from hypertor.core.pcap_cache import validate_episode
+        validate_episode(data_config, model_config, numpy_arr)
+
     if data_config.balanced_batches:
         # The two batches are "generated separately".
         dataset_maker = _make_dataset_balanced
@@ -468,26 +473,13 @@ def make_numpy_array(
     """
     output = None
 
-    ds = data_config.ds
-    if ds is None:
+    if getattr(data_config, "pcap_path", ""):
+        from hypertor.core.pcap_cache import load_pcap_dataset
+        output = load_pcap_dataset(data_config, flows_shape)
+    elif output is None:
         output = _load_cache(data_config, flows_shape)
-        if output is None:
-            raise ValueError(f"Dataset {data_config.dataset_name} not found and no cache available.")
 
-    dataset_info = data_config.dataset_info
-    if dataset_info is None:
-        dataset_info = datasets.get_dataset_info(data_config.dataset_name, data_config.num_samples_per_label)
-
-    if output is None and ds is not None:
-        assert dataset_info.num_samples_per_label is not None
-        output = datasets.make_numpy_data(
-            ds=ds,
-            batch_size=batch_size,
-            num_labels=dataset_info.num_labels,
-            num_samples_per_label=dataset_info.num_samples_per_label,
-            transpose=dataset_info.transpose_samples,
-        )
-    assert output is not None
+    assert output is not None f"Dataset {data_config.dataset_name} not found and no cache available."
     if data_config.shuffle_labels_seed > 0:
         keys = list(output.keys())
         orig_keys = keys[:]

@@ -63,18 +63,6 @@ def _build(
                 seq = seq[:, :target_len]
             seq_aug = simulator.augment_tcp_sequence(seq)
             X_aug_list.append(seq_aug)
-        # NOTE: Drop samples whose length is smaller than 3
-        # else:
-        #     padded_features = []
-        #     for f in feature_list:
-        #         fseq = np.array(f, dtype=np.float32)
-        #         pad_len = target_len - len(fseq)
-        #         if pad_len > 0:
-        #             fseq = np.pad(fseq, (0, pad_len), mode='constant', constant_values=0)
-        #         padded_features.append(fseq)
-
-        #     seq_aug = np.stack(padded_features, axis=0)  # [C, target_len]
-        #     X_aug_list.append(seq_aug)
 
     if len(X_aug_list) > 0:
         X_aug = np.stack(X_aug_list, axis=0)  # [F, C, target_len]
@@ -118,53 +106,53 @@ def _find_related_flows(
         return _combined.reset_index(drop=True)
 
     level1 = fp_df[
-        (fp_df["ja4t"] == row.ja4t) &
-        (fp_df["ja4"] == row.ja4) &
-        (fp_df["ja4l"] == row.ja4l)
+        (fp_df["tcp_client_fp"] == row.tcp_client_fp) &
+        (fp_df["tls_client_fp"] == row.tls_client_fp) &
+        (fp_df["path_client_fp"] == row.path_client_fp)
     ]
     if len(level1) >= aug_config.num_flows:
         return _attach_and_trim(level1)
 
     level2 = fp_df[
-        (fp_df["ja4t"] == row.ja4t) &
-        (fp_df["ja4_1"] == row.ja4_1) &
-        (fp_df["ja4_3"] == row.ja4_3) &
-        (fp_df["ja4l_2"] == row.ja4l_2)
+        (fp_df["tcp_client_fp"] == row.tcp_client_fp) &
+        (fp_df["tls_client_fp_1"] == row.tls_client_fp_1) &
+        (fp_df["tls_client_fp_3"] == row.tls_client_fp_3) &
+        (fp_df["path_client_fp_2"] == row.path_client_fp_2)
     ].copy()
 
     if len(level2) > 0:
-        if pd.isna(row.ja4l_1):
-            level2["ja4l_1_diff"] = 1e9
+        if pd.isna(row.path_client_fp_1):
+            level2["path_client_fp_1_diff"] = 1e9
         else:
-            level2["ja4l_1_diff"] = (
-                pd.to_numeric(level2["ja4l_1"], errors="coerce") - row.ja4l_1
+            level2["path_client_fp_1_diff"] = (
+                pd.to_numeric(level2["path_client_fp_1"], errors="coerce") - row.path_client_fp_1
             ).abs().fillna(1e9)
-        level2 = level2.sort_values("ja4l_1_diff")
+        level2 = level2.sort_values("path_client_fp_1_diff")
 
     if len(level2) >= aug_config.num_flows:
         return _attach_and_trim(level2)
 
     level3 = fp_df[
-        (fp_df["ja4t"] == row.ja4t) &
-        (fp_df["ja4_1"] == row.ja4_1) &
-        (fp_df["ja4_3"] == row.ja4_3)
+        (fp_df["tcp_client_fp"] == row.tcp_client_fp) &
+        (fp_df["tls_client_fp_1"] == row.tls_client_fp_1) &
+        (fp_df["tls_client_fp_3"] == row.tls_client_fp_3)
     ].copy()
 
     if len(level3) > 0:
-        if pd.isna(row.ja4l_2):
-            level3["ja4l_2_match"] = False
+        if pd.isna(row.path_client_fp_2):
+            level3["path_client_fp_2_match"] = False
         else:
-            level3["ja4l_2_match"] = level3["ja4l_2"] == row.ja4l_2
+            level3["path_client_fp_2_match"] = level3["path_client_fp_2"] == row.path_client_fp_2
 
-        if pd.isna(row.ja4l_1):
-            level3["ja4l_1_diff"] = 1e9
+        if pd.isna(row.path_client_fp_1):
+            level3["path_client_fp_1_diff"] = 1e9
         else:
-            level3["ja4l_1_diff"] = (
-                pd.to_numeric(level3["ja4l_1"], errors="coerce") - row.ja4l_1
+            level3["path_client_fp_1_diff"] = (
+                pd.to_numeric(level3["path_client_fp_1"], errors="coerce") - row.path_client_fp_1
             ).abs().fillna(1e9)
 
         level3 = level3.sort_values(
-            by=["ja4l_2_match", "ja4l_1_diff"],
+            by=["path_client_fp_2_match", "path_client_fp_1_diff"],
             ascending=[False, True],
         )
 
@@ -172,18 +160,18 @@ def _find_related_flows(
         return _attach_and_trim(level3)
 
     level4 = fp_df[
-        (fp_df["ja4t"] == row.ja4t) &
-        ((fp_df["ja4_1"] == row.ja4_1) | (fp_df["ja4_3"] == row.ja4_3))
+        (fp_df["tcp_client_fp"] == row.tcp_client_fp) &
+        ((fp_df["tls_client_fp_1"] == row.tls_client_fp_1) | (fp_df["tls_client_fp_3"] == row.tls_client_fp_3))
     ].copy()
 
     if len(level4) > 0:
-        if pd.isna(row.ja4l_1):
-            level4["ja4l_1_diff"] = 1e9
+        if pd.isna(row.path_client_fp_1):
+            level4["path_client_fp_1_diff"] = 1e9
         else:
-            level4["ja4l_1_diff"] = (
-                pd.to_numeric(level4["ja4l_1"], errors="coerce") - row.ja4l_1
+            level4["path_client_fp_1_diff"] = (
+                pd.to_numeric(level4["path_client_fp_1"], errors="coerce") - row.path_client_fp_1
             ).abs().fillna(1e9)
-        level4 = level4.sort_values("ja4l_1_diff")
+        level4 = level4.sort_values("path_client_fp_1_diff")
 
     if len(level4) >= aug_config.num_flows:
         return _attach_and_trim(level4)
@@ -287,7 +275,7 @@ def csv2numpy(
     else:
         raise RuntimeError("Wrong dataset")
 
-    base_file = os.path.join(base_path, "darkflow_raw_ja4cleaned.csv")
+    base_file = os.path.join(base_path, "darkflow_raw_tls_client_fp-cleaned.csv")
     # The cicdarknet dataset did NOT support multi flows
     if dataset.lower() == "cicdarknet" or ratio == 1.:
         base_file = os.path.join(base_path, "darkflow_raw.csv")
@@ -301,13 +289,13 @@ def csv2numpy(
     else:
         fp_df = pd.read_csv(fpbase_file, encoding="utf-8-sig")
 
-        fp_df[["ja4_1", "ja4_2", "ja4_3"]] = fp_df["ja4"].str.split("_", expand=True)
-        for c in ["ja4_1", "ja4_2", "ja4_3"]:
+        fp_df[["tls_client_fp_1", "tls_client_fp_2", "tls_client_fp_3"]] = fp_df["tls_client_fp"].str.split("_", expand=True)
+        for c in ["tls_client_fp_1", "tls_client_fp_2", "tls_client_fp_3"]:
             fp_df[c] = fp_df[c].fillna("").astype(str)
 
-        fp_df[["ja4l_1", "ja4l_2"]] = fp_df["ja4l"].str.split("_", expand=True)
-        fp_df["ja4l_1"] = pd.to_numeric(fp_df["ja4l_1"], errors="coerce").astype("Int64")
-        fp_df["ja4l_2"] = pd.to_numeric(fp_df["ja4l_2"], errors="coerce").astype("Int64")
+        fp_df[["path_client_fp_1", "path_client_fp_2"]] = fp_df["path_client_fp"].str.split("_", expand=True)
+        fp_df["path_client_fp_1"] = pd.to_numeric(fp_df["path_client_fp_1"], errors="coerce").astype("Int64")
+        fp_df["path_client_fp_2"] = pd.to_numeric(fp_df["path_client_fp_2"], errors="coerce").astype("Int64")
 
         intersect_df = df.merge(
             fp_df[['norm_flow_key']],
@@ -319,13 +307,13 @@ def csv2numpy(
         # import pdb;pdb.set_trace()
 
 
-    df[["ja4_1", "ja4_2", "ja4_3"]] = df["ja4"].str.split("_", expand=True)
-    for c in ["ja4_1", "ja4_2", "ja4_3"]:
+    df[["tls_client_fp_1", "tls_client_fp_2", "tls_client_fp_3"]] = df["tls_client_fp"].str.split("_", expand=True)
+    for c in ["tls_client_fp_1", "tls_client_fp_2", "tls_client_fp_3"]:
         df[c] = df[c].fillna("").astype(str)
 
-    df[["ja4l_1", "ja4l_2"]] = df["ja4l"].str.split("_", expand=True)
-    df["ja4l_1"] = pd.to_numeric(df["ja4l_1"], errors="coerce").astype("Int64")
-    df["ja4l_2"] = pd.to_numeric(df["ja4l_2"], errors="coerce").astype("Int64")
+    df[["path_client_fp_1", "path_client_fp_2"]] = df["path_client_fp"].str.split("_", expand=True)
+    df["path_client_fp_1"] = pd.to_numeric(df["path_client_fp_1"], errors="coerce").astype("Int64")
+    df["path_client_fp_2"] = pd.to_numeric(df["path_client_fp_2"], errors="coerce").astype("Int64")
 
     simulator = tcp_aug.TCPSequenceSimulator(aug_config)
     all_cols = [

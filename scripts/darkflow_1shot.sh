@@ -25,7 +25,7 @@ python -m hypertor.train --num_layerwise_features=8 --default_num_channels=8 \
   --warmup_steps=0 --use_variable_proto --number_of_trained_cnn_layers=0 \
   --push_start=7500 --push_warmup_steps=3000 --push_last_steps=2000 \
   --use_darkflow --flows_shape=3,30 --shared_input_dim=3 \
-  --num_flows=1 --tcpsim_target_seq_len=30 \
+  --num_newold_flows=1 \
   --nosimulate_nagle --nosimulate_packet_shift --nosimulate_packet_loss \
-  --simulation_seeds=2000,2026 --simulation_samples_perclass=6 \
+  --tcpsim_target_seq_len=30 --simulation_seeds=2000,2026 --simulation_samples_perclass=6 \
   --gpus=0 $@

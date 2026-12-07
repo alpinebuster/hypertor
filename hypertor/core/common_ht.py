@@ -32,10 +32,10 @@ class DatasetConfig:
     use_label_subset: Optional[list[int]] = None
     ds_split: str = "train"
     meta_dataset_split: str = "train"
-    ds: Optional["HTDataset"] = None
     dataset_info: Optional[DatasetInfo] = None
     per_label_augmentation: bool = False
     cache_path: str = ""
+    pcap_path: Optional[str] = ""
     balanced_batches: bool = False
     shuffle_labels_seed: int = 0
     num_samples_per_label: int = 100
@@ -47,6 +47,7 @@ class DatasetConfig:
     negate_probability: float = 0.0
 
     augment_individually: bool = False
+    pcap_options: dict = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass

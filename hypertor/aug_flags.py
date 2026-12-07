@@ -48,6 +48,6 @@ flags.DEFINE_list(
 )
 flags.DEFINE_integer(
     "simulation_samples_perclass",
-    6,
+    20,
     "Number of tcp-enhanced augmentation samples to use.",
 )

@@ -20,6 +20,11 @@ flags.DEFINE_float("learning_rate_decay_rate", 0.95, "Learning rate decay rate."
 flags.DEFINE_float("learning_momentum", .9, "Learning momentum.")
 flags.DEFINE_integer("train_steps", 10000, "Number of training steps.")
 flags.DEFINE_string(
+    "data_pcap_dir",
+    "",
+    "Directory containing raw PCAP files.",
+)
+flags.DEFINE_string(
     "data_numpy_dir",
     "",
     "Location of the NumPy dataset cache (can be useful for small datasets).",
@@ -31,6 +36,11 @@ flags.DEFINE_list("flows_shape", ["15", "30"], "Flow size (h, w) or (h,).")
 flags.DEFINE_integer("num_sample_repeats", 1, "Number of repeats for each task.")
 flags.DEFINE_integer(
     "steps_between_saves", 1000, "Number of steps between model saves."
+)
+flags.DEFINE_integer(
+    "num_newold_flows",
+    1,
+    "Number of new/old flows of the flow id.",
 )
 flags.DEFINE_string("cnn_model_name", "3-layer", "CNN model to train.")
 flags.DEFINE_integer("embedding_dim", 8, "Dimensionality of the embedding.")
@@ -329,3 +339,5 @@ flags.DEFINE_bool(
     True,
     "If enabled, utilizes DarkFlow features."
 )
+
+from hypertor import pcap_flags as _pcap_flags

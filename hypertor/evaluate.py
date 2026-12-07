@@ -48,6 +48,13 @@ SUMMARY_SUBFOLDER = "eval"
 
 def make_data_configs():
     """Creates dataset config for all datasets that need to be evaluated."""
+
+    if FLAGS.data_pcap_dir:
+        return {
+            "train": train.make_dataset_config(),
+            "test": train.make_test_dataset_config(),
+        }
+
     eval_datasets = str(FLAGS.eval_datasets)
     if eval_datasets in DS_PRESETS:
         datasets = DS_PRESETS[eval_datasets]

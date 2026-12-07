@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 
 from hypertor import common_flags
+from hypertor import pcap_flags
 from hypertor import eval_model_flags  # pylint:disable=unused-import
 from hypertor import variable_proto_flags  # pylint:disable=unused-import
 from hypertor import aug_flags  # pylint:disable=unused-import
@@ -170,11 +171,13 @@ def make_dataset_config(dataset_spec=""):
         negate_probability=FLAGS.negate_probability,
         per_label_augmentation=FLAGS.per_label_augmentation,
         cache_path=FLAGS.data_numpy_dir,
+        pcap_path=FLAGS.data_pcap_dir,
         balanced_batches=FLAGS.balanced_batches,
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         augment_individually=FLAGS.augment_samples_individually,
         num_unlabeled_per_class=FLAGS.unlabeled_samples_per_class,
         num_samples_per_label=FLAGS.num_samples_per_label,
+        pcap_options=pcap_flags.options(),
     )
 
 
@@ -202,8 +205,10 @@ def make_test_dataset_config(dataset_spec=""):
         balanced_batches=FLAGS.balanced_batches,
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         cache_path=FLAGS.data_numpy_dir,
+        pcap_path=FLAGS.data_pcap_dir,
         num_unlabeled_per_class=FLAGS.unlabeled_samples_per_class,
         num_samples_per_label=FLAGS.num_samples_per_label,
+        pcap_options=pcap_flags.options(),
     )
 
 

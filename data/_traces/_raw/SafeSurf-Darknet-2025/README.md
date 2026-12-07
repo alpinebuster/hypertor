@@ -18,7 +18,7 @@ rsync -avzP ./data/ username@server_ip:/to/data/
 tar -cvf ./data_cache.tar folderA folderB folderC
 tar -xvf ./data_cache.tar -C ./folder
 
-/ja4plus/rust/target/release/ja4 --format csv -o "path_to.csv" "path_to.pcap"
+/handshakefp/rust/target/release/handshakefp --format csv -o "path_to.csv" "path_to.pcap"
 ```
 
 ## 📘 Dataset Description

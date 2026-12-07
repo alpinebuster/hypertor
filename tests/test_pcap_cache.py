@@ -1,0 +1,513 @@
+"""The main tests use decoded PacketRecord fixtures and the REAL project simulator.
+
+Two integration cases additionally require Scapy and write/read real PCAP/PCAPNG.
+"""
+
+from __future__ import annotations
+import dataclasses
+import importlib.util
+import json
+from pathlib import Path
+import random
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from hypertor.aug.tcp.tor import TCPAugmentationConfig
+from hypertor.core import pcap_cache as pc
+
+
+@pytest.mark.parametrize(
+    "filename,label",
+    [
+        ("BROWSING_gate_SSL_Browsing.pcap", 0),
+        ("CHAT_gate_facebook_chat.pcap", 1),
+        ("MAIL_gate_Email_IMAP_filetransfer.pcap", 2),
+        ("MAIL_Gateway_Thunderbird_POP.pcap", 2),
+        ("FILE-TRANSFER_gate_SFTP_filetransfer.pcap", 3),
+        ("P2P_tor_p2p_multipleSpeed.pcap", 4),
+        ("Torrent01.pcapng", 4),
+        ("AUDIO_tor_spotify2.pcap", 5),
+        ("tor_spotify2-1.pcap", 5),
+        ("torVimeo1.pcap", 6),
+        ("torYoutube2.pcap", 6),
+        ("VIDEO_Youtube_HTML5_Gateway.pcap", 6),
+        ("VOIP_gate_facebook_Audio.pcap", 7),
+        ("tor - Audio 1_21598_20250219000000.pcap", 5),
+        ("tor - browsing 2.pcap", 0),
+        ("tor - email2 .pcap", 2),
+        ("tor-ftp3_00001_20200427144351.pcap", 3),
+        ("tor-browsing2_10504_20250310000000.pcap", 0),
+        ("tor - VOIP 1.pcap", 7),
+        ("streaming/anything.pcap", 6),
+    ],
+)
+def test_labels(filename, label):
+    assert pc.infer_label(filename) == label
+
+
+@pytest.mark.parametrize(
+    "filename", ["torFacebook.pcap", "torGoogle.pcap", "torTwitter.pcap"]
+)
+def test_ambiguous_labels_require_override(filename):
+    with pytest.raises(ValueError, match="label"):
+        pc.infer_label(filename)
+    assert pc.infer_label(filename, {filename: "Browsing"}) == 0
+    assert pc.infer_label(filename, {filename: None}) is None
+
+
+def records(nflows=5, npackets=8):
+    for flow in range(nflows):
+        for index in range(npackets):
+            upstream = index % 2 == 0
+            yield pc.PacketRecord(
+                time_ns=1_700_000_000_000_000_000 + flow * 1_000_000 + index * 10_000,
+                version=4,
+                src="10.0.0.1" if upstream else "10.0.0.2",
+                dst="10.0.0.2" if upstream else "10.0.0.1",
+                sport=10000 + flow if upstream else 443,
+                dport=443 if upstream else 10000 + flow,
+                length=80 + index,
+                flags=2 if index == 0 else 24,
+                sequence=100 + index,
+                window=4096,
+                ttl=64,
+                df=1,
+            )
+
+
+@pytest.fixture
+def setup_data(tmp_path, monkeypatch):
+    root = tmp_path / "pcaps"
+    root.mkdir()
+    (root / "tor-chat.pcap").write_bytes(b"chat-input")
+    (root / "tor-video.pcap").write_bytes(b"video-input-longer")
+    calls = []
+
+    def decode(path):
+        calls.append(path.name)
+        yield from records()
+
+    monkeypatch.setattr(pc, "_iter_packet_records", decode)
+    config = SimpleNamespace(
+        dataset_name="tcub",
+        pcap_path=str(root),
+        cache_path=str(tmp_path / "cache"),
+        tcp_aug_config=TCPAugmentationConfig(
+            target_seq_len=30,
+            drop_seq_len=3,
+            simulation_seeds=(2000, 2001),
+            simulation_samples_perclass=2,
+        ),
+        pcap_options={"packet_limit": 64},
+        num_samples_per_label=4,
+        shuffle_labels_seed=0,
+        use_label_subset=[1, 6],
+        balanced_batches=True,
+    )
+    return config, calls
+
+
+def load(config):
+    return pc.load_pcap_dataset(config, (15, config.tcp_aug_config.target_seq_len))
+
+
+def test_first_parse_second_cache_hit(setup_data, monkeypatch):
+    config, calls = setup_data
+    first = load(config)
+    assert len(calls) == 2
+    assert set(first) == {1, 6}  # Missing classes do not renumber other labels.
+    assert first[1].shape == (4, 1, 15, 30)
+    np.testing.assert_array_equal(first[1][0, 0, 0, :8], [1, -1, 1, -1, 1, -1, 1, -1])
+    np.testing.assert_allclose(first[1][0, 0, 2, :8], np.arange(8) * 10)
+    assert (first[1][..., 8:] == 0).all()
+
+    def forbidden(*args):
+        raise AssertionError("Cache hit must not decode PCAP or run simulator")
+
+    monkeypatch.setattr(pc, "_iter_packet_records", forbidden)
+    monkeypatch.setattr(
+        "hypertor.aug.tcp.tor.TCPSequenceSimulator.augment_tcp_sequence", forbidden
+    )
+    second = load(config)
+    for label in first:
+        np.testing.assert_array_equal(first[label], second[label])
+
+
+def test_aug_change_reuses_raw_and_inclusive_seed_count(setup_data):
+    config, calls = setup_data
+    load(config)
+    config.tcp_aug_config.simulate_packet_loss = True
+    output = load(config)
+    assert len(calls) == 2
+    assert output[1].shape == (4 + 2 * 2, 1, 15, 30)
+    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "simulate_nagle",
+        "simulate_packet_shift",
+        "simulate_packet_loss",
+        "simulate_packet_duplication",
+    ],
+)
+def test_all_aug_flags_are_connected(setup_data, flag):
+    config, calls = setup_data
+    setattr(config.tcp_aug_config, flag, True)
+    output = load(config)
+    assert len(calls) == 2
+    assert output[6].shape[0] == 8
+    assert np.isfinite(output[6]).all()
+
+
+def test_disabled_aug_has_no_seed_copies(setup_data):
+    config, _ = setup_data
+    config.tcp_aug_config.simulation_seeds = (2000, 2026)
+    config.tcp_aug_config.simulation_samples_perclass = 6
+    assert load(config)[1].shape[0] == 4
+
+
+def test_enabled_aug_27_seeds_semantics(setup_data):
+    config, _ = setup_data
+    config.tcp_aug_config.simulate_packet_shift = True
+    config.tcp_aug_config.simulation_seeds = (2000, 2026)
+    config.tcp_aug_config.simulation_samples_perclass = 6
+    # There are only 4 selected originals, so min(6, 4) views per seed.
+    assert load(config)[1].shape[0] == 4 + 27 * 4
+
+
+def test_rngs_unchanged_and_rebuild_deterministic(setup_data):
+    config, _ = setup_data
+    config.tcp_aug_config.simulate_packet_shift = True
+    config.tcp_aug_config.simulate_packet_duplication = True
+    py_before = random.getstate()
+    np_before = np.random.get_state()
+    torch_before = torch.get_rng_state().clone()
+    cudnn_before = (torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark)
+    first = load(config)
+    assert py_before == random.getstate()
+    after = np.random.get_state()
+    assert np_before[0] == after[0] and np_before[2:] == after[2:]
+    np.testing.assert_array_equal(np_before[1], after[1])
+    assert torch.equal(torch_before, torch.get_rng_state())
+    assert cudnn_before == (
+        torch.backends.cudnn.deterministic,
+        torch.backends.cudnn.benchmark,
+    )
+    for path in Path(config.cache_path).rglob("*.npz"):
+        path.unlink()
+    second = load(config)
+    for label in first:
+        np.testing.assert_array_equal(first[label], second[label])
+
+
+def test_target_length_change_reuses_raw(setup_data):
+    config, calls = setup_data
+    load(config)
+    config.tcp_aug_config.target_seq_len = 20
+    assert load(config)[1].shape[-1] == 20
+    assert len(calls) == 2
+
+
+def test_parser_parameter_change_rebuilds_raw(setup_data):
+    config, calls = setup_data
+    load(config)
+    config.pcap_options["idle_timeout"] = 60.0
+    load(config)
+    assert len(calls) == 4
+
+
+def test_changed_file_only_reparses_that_file(setup_data):
+    config, calls = setup_data
+    load(config)
+    source = Path(config.pcap_path) / "tor-chat.pcap"
+    source.write_bytes(b"new-content-of-different-size")
+    load(config)
+    assert calls.count("tor-chat.pcap") == 2
+    assert calls.count("tor-video.pcap") == 1
+
+
+def test_added_file_only_parses_new_file(setup_data):
+    config, calls = setup_data
+    load(config)
+    (Path(config.pcap_path) / "tor-email.pcap").write_bytes(b"email-data")
+    assert set(load(config)) == {1, 2, 6}
+    assert len(calls) == 3
+
+
+def test_deleted_file_does_not_reuse_stale_view(setup_data):
+    config, calls = setup_data
+    load(config)
+    (Path(config.pcap_path) / "tor-video.pcap").unlink()
+    assert set(load(config)) == {1}
+    assert len(calls) == 2
+
+
+def test_corrupt_view_rebuilt_from_raw(setup_data):
+    config, calls = setup_data
+    before = load(config)
+    for path in Path(config.cache_path).rglob("*.npz"):
+        path.write_bytes(b"broken")
+    after = load(config)
+    assert len(calls) == 2
+    np.testing.assert_array_equal(before[1], after[1])
+
+
+def test_duplicate_content_not_just_size(setup_data):
+    config, calls = setup_data
+    root = Path(config.pcap_path)
+    (root / "tor-chat2.pcap").write_bytes((root / "tor-chat.pcap").read_bytes())
+    load(config)
+    assert len(calls) == 2
+    # Same size but different bytes must NOT be skipped.
+    (root / "tor-chat3.pcap").write_bytes(
+        b"X" * len((root / "tor-chat.pcap").read_bytes())
+    )
+    load(config)
+    assert len(calls) == 3
+
+
+def test_identical_content_conflicting_labels_fails(setup_data):
+    config, _ = setup_data
+    root = Path(config.pcap_path)
+    (root / "tor-video.pcap").write_bytes((root / "tor-chat.pcap").read_bytes())
+    with pytest.raises(ValueError, match="conflicting labels"):
+        load(config)
+
+
+def test_label_manifest_and_flat_default(setup_data):
+    config, calls = setup_data
+    root = Path(config.pcap_path)
+    child = root / "slices"
+    child.mkdir()
+    (child / "tor-email.pcap").write_bytes(b"should-not-be-read")
+    ambiguous = root / "torFacebook.pcap"
+    ambiguous.write_bytes(b"different-facebook-content")
+    with pytest.raises(ValueError, match="label"):
+        load(config)
+    manifest = root / "labels.json"
+    manifest.write_text(json.dumps({"torFacebook.pcap": "Browsing"}))
+    config.pcap_options["label_map"] = str(manifest)
+    assert set(load(config)) == {0, 1, 6}
+    assert len(calls) == 3
+
+
+def test_sample_limit_and_provenance(setup_data):
+    config, _ = setup_data
+    config.num_samples_per_label = 0
+    config.tcp_aug_config.simulate_packet_loss = True
+    config.tcp_aug_config.simulation_samples_perclass = 0
+    assert load(config)[1].shape[0] == 5 + 2 * 5
+    file = next(Path(config.cache_path).rglob("*.npz"))
+    with np.load(file, allow_pickle=False) as stored:
+        assert len(set(stored["base_id_1"])) == 5
+        assert len(stored["source_1"]) == 15
+        assert set(stored["seed_1"]) == {-1, 2000, 2001}
+
+
+def test_shape_and_num_flows_fail_fast(setup_data):
+    config, _ = setup_data
+    with pytest.raises(ValueError, match="flows_shape"):
+        pc.load_pcap_dataset(config, (15, 31))
+    config.tcp_aug_config.num_flows = 2
+    with pytest.raises(ValueError, match="num_flows=1"):
+        load(config)
+
+
+def test_empty_or_short_flows_fail(setup_data, monkeypatch):
+    config, _ = setup_data
+    monkeypatch.setattr(pc, "_iter_packet_records", lambda path: records(npackets=2))
+    with pytest.raises(ValueError, match="No TCP flow"):
+        load(config)
+
+
+def test_parse_failure_no_published_partial_cache(setup_data, monkeypatch):
+    config, _ = setup_data
+
+    def broken(path):
+        yield from records(nflows=1)
+        raise RuntimeError("bad capture")
+
+    monkeypatch.setattr(pc, "_iter_packet_records", broken)
+    with pytest.raises(RuntimeError, match="bad capture"):
+        load(config)
+    assert not list(Path(config.cache_path).rglob("*.sqlite3"))
+    assert not list(Path(config.cache_path).rglob("*.npz"))
+
+
+def test_same_syn_retransmission_and_new_isn(setup_data, monkeypatch):
+    config, _ = setup_data
+    source = list(records(nflows=1, npackets=4))
+    sequence = [source[0], source[0], *source[1:]]
+    next_connection = [
+        dataclasses.replace(
+            item, sequence=item.sequence + 999, time_ns=item.time_ns + 1_000_000
+        )
+        for item in source
+    ]
+    monkeypatch.setattr(
+        pc, "_iter_packet_records", lambda path: iter(sequence + next_connection)
+    )
+    assert load(config)[1].shape[0] == 2
+
+
+def test_prefix_cap_does_not_create_extra_flow(setup_data, monkeypatch):
+    config, _ = setup_data
+    config.pcap_options["packet_limit"] = 30
+    monkeypatch.setattr(
+        pc, "_iter_packet_records", lambda path: records(nflows=1, npackets=100)
+    )
+    assert load(config)[1].shape == (1, 1, 15, 30)
+
+
+def test_episode_missing_class_and_insufficient_samples(setup_data):
+    config, _ = setup_data
+    output = load(config)
+    model = SimpleNamespace(num_labels=2, num_transformer_samples=4, num_cnn_samples=4)
+    pc.validate_episode(config, model, output)
+    config.use_label_subset = [1, 4]
+    with pytest.raises(ValueError, match="absent"):
+        pc.validate_episode(config, model, output)
+    config.use_label_subset = [1, 6]
+    model.num_cnn_samples = 20
+    with pytest.raises(ValueError, match="insufficient"):
+        pc.validate_episode(config, model, output)
+
+
+@pytest.mark.parametrize("extension", ["pcap", "pcapng"])
+def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
+    scapy = pytest.importorskip(
+        "scapy.all", reason="Real PCAP integration requires Scapy"
+    )
+    from decimal import Decimal
+
+    root = tmp_path / "real"
+    root.mkdir()
+    path = root / f"tor-chat.{extension}"
+    packets = []
+    for version in (4, 6):
+        src, dst = (
+            ("10.0.0.1", "10.0.0.2") if version == 4 else ("2001:db8::1", "2001:db8::2")
+        )
+        for index in range(4):
+            a, b = (src, dst) if index % 2 == 0 else (dst, src)
+            network = (
+                scapy.IP(src=a, dst=b) if version == 4 else scapy.IPv6(src=a, dst=b)
+            )
+            sport, dport = (12345, 443) if index % 2 == 0 else (443, 12345)
+            packet = (
+                scapy.Ether()
+                / network
+                / scapy.TCP(sport=sport, dport=dport, flags="PA")
+                / scapy.Raw(b"hello")
+            )
+            packet.time = Decimal("1700000000") + Decimal(index) / 1000
+            packets.append(packet)
+    packets.append(scapy.Ether() / scapy.IP() / scapy.UDP())
+    if extension == "pcap":
+        scapy.wrpcap(str(path), packets)
+    else:
+        with scapy.PcapNgWriter(str(path)) as writer:
+            for packet in packets:
+                writer.write(packet)
+    config = SimpleNamespace(
+        dataset_name="tcub",
+        pcap_path=str(root),
+        cache_path=str(tmp_path / "cache"),
+        tcp_aug_config=TCPAugmentationConfig(target_seq_len=30),
+        pcap_options={},
+        num_samples_per_label=0,
+        shuffle_labels_seed=0,
+    )
+    result = load(config)[1]
+    assert result.shape == (2, 1, 15, 30)
+    np.testing.assert_array_equal(result[0, 0, 0, :4], [1, -1, 1, -1])
+    np.testing.assert_allclose(result[0, 0, 2, :4], [0, 1000, 2000, 3000])
+
+
+def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
+    import multiprocessing
+
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("Linux/macOS fork required")
+    config, _ = setup_data
+    parsed = tmp_path / "parse_calls.txt"
+
+    def decoder(path):
+        with parsed.open("a") as stream:
+            stream.write(path.name + "\n")
+        yield from records()
+
+    monkeypatch.setattr(pc, "_iter_packet_records", decoder)
+    context = multiprocessing.get_context("fork")
+    start = context.Event()
+    queue = context.Queue()
+
+    def worker():
+        start.wait()
+        try:
+            output = load(config)
+            queue.put((True, output[1].shape))
+        except Exception as exc:
+            queue.put((False, repr(exc)))
+
+    jobs = [context.Process(target=worker) for _ in range(2)]
+    for job in jobs:
+        job.start()
+    start.set()
+    results = [queue.get(timeout=30) for _ in jobs]
+    for job in jobs:
+        job.join(timeout=30)
+        assert job.exitcode == 0
+    assert all(result == (True, (4, 1, 15, 30)) for result in results)
+    assert len(parsed.read_text().splitlines()) == 2
+
+
+def test_existing_task_generator_consumes_new_shape(setup_data):
+    from hypertor.core import datasets
+
+    config, _ = setup_data
+    config.augment_individually = False
+    output = load(config)
+    generator = datasets.TaskGenerator(
+        config, output, num_labels=2, use_label_subset=[1, 6]
+    )
+    augmentation = datasets.AugmentationConfig(random_config=None)
+    batches = generator.get_batches([4, 4], augmentation, [0, 0])
+    assert len(batches) == 2
+    for samples, labels, classes in batches:
+        assert samples.shape == (4, 1, 15, 30)
+        assert samples.dtype == torch.float32
+        assert sorted(labels.tolist()) == [0, 0, 1, 1]
+        assert set(classes.tolist()) == {1, 6}
+
+
+def test_different_aug_combinations_do_not_collide(setup_data):
+    config, calls = setup_data
+    config.tcp_aug_config.simulate_packet_loss = True
+    config.tcp_aug_config.simulate_packet_shift = True
+    load(config)
+    config.tcp_aug_config.simulate_packet_shift = False
+    config.tcp_aug_config.simulate_nagle = True
+    load(config)
+    assert len(calls) == 2
+    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
+
+
+def test_sha256_detects_same_size_same_mtime_changes(setup_data):
+    import os
+
+    config, calls = setup_data
+    config.pcap_options["fingerprint"] = "sha256"
+    load(config)
+    path = Path(config.pcap_path) / "tor-chat.pcap"
+    previous = path.stat()
+    path.write_bytes(b"X" * previous.st_size)
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    load(config)
+    assert calls.count("tor-chat.pcap") == 2
+    assert calls.count("tor-video.pcap") == 1
