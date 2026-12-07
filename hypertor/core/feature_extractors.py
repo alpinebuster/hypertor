@@ -45,7 +45,7 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
         self,
         in_channels: int,
         feature_layers: int,
-        feature_dim: int, # Number of Conv2D filters
+        feature_dim: int,  # Number of Conv2D filters
         name: str,
         nonlinear_feature: bool = False,
         kernel_size: int = 3,
@@ -86,7 +86,7 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
                     out_channels=feature_dim,
                     kernel_size=(self.kernel_size, self.kernel_size),
                     stride=(stride, stride),
-                    padding=0, # Default to `valid` mode
+                    padding=0,  # Default to `valid` mode
                     bias=True,
                 )
             )
@@ -103,10 +103,13 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
         for conv in self.convs:
             # TensorFlow -> BHWC, `if int(tensor.shape[1]) < kernel_size: break`
             # PyTorch    -> BCHW, spatial dims are [-2], [-1]
-            if tensor.shape[-2] < self.kernel_size or tensor.shape[-1] < self.kernel_size:
+            if (
+                tensor.shape[-2] < self.kernel_size
+                or tensor.shape[-1] < self.kernel_size
+            ):
                 logging.info(
                     f"{util.get_ddp_msg()}"
-                    f"{self.__class__.__name__} cannot apply Conv2d at layer {len(outputs)+1}: "
+                    f"{self.__class__.__name__} cannot apply Conv2d at layer {len(outputs) + 1}: "
                     f"spatial size {(tensor.shape[-2], tensor.shape[-1])} "
                     f"is smaller than kernel_size={self.kernel_size}. "
                     f"Check input_size, kernel_size, stride, or padding."
@@ -140,10 +143,7 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
         #    [B, H, W, C] → [B, H_i, W_i, feature_dim] → [B, feature_dim] → [B, feature_layers*feature_dim]
         # PyTorch
         #    [B, C, H, W] → [B, feature_dim, H_i, W_i] → [B, feature_dim, 1, 1] → [B, feature_layers*feature_dim]
-        outputs = [
-            self.gap(feat).flatten(1)
-            for feat in outputs
-        ]
+        outputs = [self.gap(feat).flatten(1) for feat in outputs]
         return torch.cat(outputs, dim=-1)
 
 
@@ -167,7 +167,7 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
     def __init__(
         self,
         feature_layers: int,
-        feature_dim: int, # Number of Conv2D filters
+        feature_dim: int,  # Number of Conv2D filters
         name: str,
         in_channels: int = 3,
         kernel_size: int = 3,
@@ -185,11 +185,11 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
         self.kernel_size = kernel_size
         self.use_bn = use_bn
 
-        self.convs = nn.ModuleList()          
+        self.convs = nn.ModuleList()
         self.bns = nn.ModuleList()
 
         for idx in range(feature_layers):
-            # The first `feature_layers - 1` convolutional layers use a stride of 2 to progressively reduce the spatial dimensions, 
+            # The first `feature_layers - 1` convolutional layers use a stride of 2 to progressively reduce the spatial dimensions,
             # while the final layer uses a stride of `1` to extract features without additional downsampling.
             stride = 2 if idx < feature_layers - 1 else 1
             # BatchNorm relies on "channel consistency across samples", and LayerNorm depends on "overall stability of a single sample".
@@ -204,7 +204,7 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
                     out_channels=feature_dim,
                     kernel_size=(self.kernel_size, self.kernel_size),
                     stride=(stride, stride),
-                    padding=0, # Default to `valid` mode
+                    padding=0,  # Default to `valid` mode
                     bias=True,
                 )
             )
@@ -214,10 +214,13 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
     def forward(self, x: torch.Tensor) -> Optional[torch.Tensor]:
         tensor = x
         for idx, (conv, bn) in enumerate(zip(self.convs, self.bns)):
-            if tensor.shape[-2] < self.kernel_size or tensor.shape[-1] < self.kernel_size:
+            if (
+                tensor.shape[-2] < self.kernel_size
+                or tensor.shape[-1] < self.kernel_size
+            ):
                 logging.info(
                     f"{util.get_ddp_msg()}"
-                    f"{self.__class__.__name__} cannot apply Conv2d at layer {idx+1}: "
+                    f"{self.__class__.__name__} cannot apply Conv2d at layer {idx + 1}: "
                     f"spatial size {(tensor.shape[-2], tensor.shape[-1])} "
                     f"is smaller than kernel_size={self.kernel_size}. "
                     f"Check input_size, kernel_size, stride, or padding."
@@ -239,7 +242,7 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
                 stride=conv.stride,
             )
             tensor = bn(tensor)
-        return self.gap(tensor).flatten(1) 
+        return self.gap(tensor).flatten(1)
 
 
 class PassthroughFeatureExtractor(FeatureExtractor):
@@ -301,16 +304,16 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
 
     def __init__(
         self,
-        in_channels: int, # Flows
+        in_channels: int,  # Flows
         feature_layers: int,
-        feature_dim: int, # K, Number of Conv1D filters
+        feature_dim: int,  # K, Number of Conv1D filters
         name: str,
         nonlinear_feature: bool = False,
         kernel_size: int = 3,
         padding: str = "valid",
         use_bn: bool = False,
-        time_pool: str = "mean", # "mean" or "max"
-        flow_pool: str = "mean", # "mean" or "max"
+        time_pool: str = "mean",  # "mean" or "max"
+        flow_pool: str = "mean",  # "mean" or "max"
     ):
         super().__init__(name=name)
 
@@ -344,7 +347,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         | Shallow layers | Large                 | Short, local packet patterns              |
         | Deeper layers  | Small                 | Longer-term, more stable packet behaviors |
         """
-        self.convs = nn.ModuleList()        
+        self.convs = nn.ModuleList()
         self.bns = nn.ModuleList()
         for idx in range(feature_layers):
             # BatchNorm relies on "channel consistency across samples", and LayerNorm depends on "overall stability of a single sample".
@@ -359,12 +362,12 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
                     out_channels=feature_dim,
                     # Previous layer k>1 -> Discover local packet behavior
                     # Final layer k=1 -> Combine these behaviors without introducing new temporal relationships
-                    # 
+                    #
                     # if stride==1 and (padding=="valid" or padding==0):
                     #     T_out = T_in - (k-1)
-                    kernel_size=kernel_size if idx<feature_layers-1 else 1,
-                    stride=1, # stride=1: No packet loss
-                    padding="same" if padding=="same" else 0,
+                    kernel_size=kernel_size if idx < feature_layers - 1 else 1,
+                    stride=1,  # stride=1: No packet loss
+                    padding="same" if padding == "same" else 0,
                     bias=True,
                 )
             )
@@ -378,7 +381,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
 
         B_x, F_x, C_x, T_x = x.shape
         # (B, F, C, T) → (B*F, C, T)
-        tensor = x.view(B_x*F_x, C_x, T_x)
+        tensor = x.view(B_x * F_x, C_x, T_x)
         outputs = []
         for conv, bn in zip(self.convs, self.bns):
             conv = cast(nn.Conv1d, conv)
@@ -418,7 +421,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         # feat = torch.mean(feat, dim=1)
 
         # Only use last layer
-        feat = pooled[-1] # (B*F, K)
+        feat = pooled[-1]  # (B*F, K)
         ###
 
         # (B*F, ·) → (B, F, ·)
@@ -440,7 +443,7 @@ class SharedHead(nn.Module):
         shared_features_dim: int,
         real_class_min: int,
         real_class_max: int,
-        label_smoothing: float = 0.,
+        label_smoothing: float = 0.0,
     ):
         super().__init__()
         self.real_class_min = real_class_min
@@ -453,8 +456,8 @@ class SharedHead(nn.Module):
 
     def forward(
         self,
-        shared_features: Optional[torch.Tensor],   # (B, shared_features_dim)
-        real_classes: torch.Tensor,      # (B,)
+        shared_features: Optional[torch.Tensor],  # (B, shared_features_dim)
+        real_classes: torch.Tensor,  # (B,)
     ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         if shared_features is not None:
             logits = self.fc(shared_features)  # (B, total_classes)

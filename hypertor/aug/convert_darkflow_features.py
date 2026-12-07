@@ -28,6 +28,7 @@ def parse_list_column(s: str) -> list[int]:
     except:
         return []
 
+
 def min_max_normalize_np(arr: np.ndarray):
     # `arr` shape: (F, C, T)
     min_val = arr.min(axis=2, keepdims=True)
@@ -36,9 +37,11 @@ def min_max_normalize_np(arr: np.ndarray):
     denom[denom == 0] = 1
     return (arr - min_val) / denom
 
+
 def log_min_max_normalize_np(arr: np.ndarray):
     arr = np.log1p(arr)
     return min_max_normalize_np(arr)
+
 
 def df_to_normalized_numpy(
     df: pd.DataFrame,
@@ -46,20 +49,30 @@ def df_to_normalized_numpy(
     drop_len: int = 3,
 ) -> tuple[np.ndarray, list[str]]:
     # NOT perform norm on 'pkt_usec_seq' & 'pkt_len_seq' for data augmentation
-    cols_small = ['pkt_dir_seq', 'pkt_len_seq', 'pkt_usec_seq',
-                  'fin_seq','syn_seq','rst_seq','psh_seq','ack_seq',
-                  'urg_seq','cwr_seq','ece_seq','ip_df_seq','ip_mf_seq']
-    cols_numeric = ['tcp_window_seq']
-    cols_large = ['ttl_seq']
+    cols_small = [
+        "pkt_dir_seq",
+        "pkt_len_seq",
+        "pkt_usec_seq",
+        "fin_seq",
+        "syn_seq",
+        "rst_seq",
+        "psh_seq",
+        "ack_seq",
+        "urg_seq",
+        "cwr_seq",
+        "ece_seq",
+        "ip_df_seq",
+        "ip_mf_seq",
+    ]
+    cols_numeric = ["tcp_window_seq"]
+    cols_large = ["ttl_seq"]
 
     all_cols = cols_small + cols_numeric + cols_large
     logging.info(f"len(df): {len(df)}")
 
     # Discard the rows with a sequence length less than `drop_len`
-    seq_len = df['pkt_dir_seq'].apply(
-        lambda x: len(parse_list_column(x))
-    )
-    df = df[seq_len>=drop_len].reset_index(drop=True)
+    seq_len = df["pkt_dir_seq"].apply(lambda x: len(parse_list_column(x)))
+    df = df[seq_len >= drop_len].reset_index(drop=True)
 
     num_samples = len(df)
     num_features = len(all_cols)
@@ -67,7 +80,7 @@ def df_to_normalized_numpy(
 
     def _fit_list(_list: list, _target_len: int = 30) -> list:
         if len(_list) < _target_len:
-            _list.extend([0] * (_target_len-len(_list)))
+            _list.extend([0] * (_target_len - len(_list)))
         else:
             _list = _list[:_target_len]
         return _list
@@ -75,7 +88,7 @@ def df_to_normalized_numpy(
     # Parse the columns at one time and stack them into numpy
     for j, col in enumerate(all_cols):
         # `apply`: call the specified function once for each element of the Series
-        lists = df[col].apply(parse_list_column) # list of list
+        lists = df[col].apply(parse_list_column)  # list of list
         lists = lists.apply(lambda l: _fit_list(l, target_len))
 
         X[:, j, :] = np.stack(lists.to_list(), axis=0)
@@ -91,13 +104,13 @@ def df_to_normalized_numpy(
     X[:, idx_large, :] = log_min_max_normalize_np(X[:, idx_large, :])
 
     # Apply direction to other per-packet features
-    dir_idx = all_cols.index('pkt_dir_seq')
+    dir_idx = all_cols.index("pkt_dir_seq")
     # shape: [C, T]
     direction = X[:, dir_idx, :]
     for j, col in enumerate(all_cols):
-        if col == 'pkt_dir_seq':
+        if col == "pkt_dir_seq":
             continue
-        X[:, j, :] = X[:, j, :]*direction
+        X[:, j, :] = X[:, j, :] * direction
 
     return X, all_cols
 
@@ -159,7 +172,7 @@ def main(argv):
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
     util.print_gpu_detailed_info()
 
-    df = pd.read_csv('./data/newrealtime2.csv', encoding='utf-8-sig')
+    df = pd.read_csv("./data/newrealtime2.csv", encoding="utf-8-sig")
     logging.info(df.head())
 
     config = tcp_aug.make_tcp_augmentation_config()
@@ -171,7 +184,7 @@ def main(argv):
 
     # X -> [samples, H, W]
     X, col_order = df_to_normalized_numpy(df, target_len=config.target_seq_len)
-    logging.info(f"X.shape: {X.shape}") # (num_samples, num_features, seq_len)
+    logging.info(f"X.shape: {X.shape}")  # (num_samples, num_features, seq_len)
     logging.info(f"Columns: {col_order}")
 
 

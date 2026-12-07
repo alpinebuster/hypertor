@@ -5,8 +5,7 @@ import functools
 import math
 import re
 
-from typing import cast, Callable, Optional, Union, Sequence, \
-    Tuple
+from typing import cast, Callable, Optional, Union, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -48,7 +47,7 @@ def get_remove_probability(max_probability: float) -> torch.Tensor:
     """Returns a random probability between 0 and `max_probability`.
 
     e.g.
-       >>> torch.rand(size=()) 
+       >>> torch.rand(size=())
            tensor(0.6942)
     """
     return torch.rand(size=()) * max_probability
@@ -75,7 +74,7 @@ def remove_some_samples(
         # A label with a value of `num_labels` indicates no label
         new_mask = (labels == model_config.num_labels).float()
         masked_uniform = new_mask * torch.rand_like(new_mask)
-        mask_unlabeled = (masked_uniform > 1-prob).float()
+        mask_unlabeled = (masked_uniform > 1 - prob).float()
     else:
         mask_unlabeled = torch.zeros_like(labels, dtype=torch.float32)
 
@@ -85,9 +84,9 @@ def remove_some_samples(
         # `max_prob_remove_labeled`.
         prob = get_remove_probability(model_config.max_prob_remove_labeled)
         # Removing labeled samples with probability `prob`
-        new_mask =  (labels != model_config.num_labels).float()
+        new_mask = (labels != model_config.num_labels).float()
         masked_uniform = new_mask * torch.rand_like(new_mask)
-        mask_labeled = (masked_uniform > 1-prob).float()
+        mask_labeled = (masked_uniform > 1 - prob).float()
     else:
         mask_labeled = torch.zeros_like(labels, dtype=torch.float32)
 
@@ -111,15 +110,19 @@ class _Generator(nn.Module):
         self.weight_block_size: Optional[int] = None
         self.feature_extractor: Optional[nn.Module] = None
         self.feature_extractor_class: Optional[Callable[..., nn.Module]] = None
-        self.transformer_io: Optional[Union[
-            util.JointTransformerIO,
-            util.SeparateTransformerIO,
-        ]] = None
-        self.transformer: Optional[Union[
-            transformer.EncoderDecoderModel,
-            transformer.EncoderModel,
-            transformer.SeparateEncoderDecoderModel,
-        ]] = None
+        self.transformer_io: Optional[
+            Union[
+                util.JointTransformerIO,
+                util.SeparateTransformerIO,
+            ]
+        ] = None
+        self.transformer: Optional[
+            Union[
+                transformer.EncoderDecoderModel,
+                transformer.EncoderModel,
+                transformer.SeparateEncoderDecoderModel,
+            ]
+        ] = None
 
     def _setup(self):
         raise NotImplementedError
@@ -144,7 +147,7 @@ class _Generator(nn.Module):
         self,
         input_tensor: torch.Tensor,
         shared_features: Optional[torch.Tensor] = None,
-        enable_fe_dropout: bool = False
+        enable_fe_dropout: bool = False,
     ) -> torch.Tensor:
         """Returns full feature vector (per-layer and shared if specified)."""
         if self.feature_extractor is not None:
@@ -191,7 +194,9 @@ class JointGenerator(_Generator):
         input_embedding_size = feature_size + embedding_dim
 
         if self.weight_block_size is None:
-            raise RuntimeError("weight_block_size must be set before calling _pad_features()")
+            raise RuntimeError(
+                "weight_block_size must be set before calling _pad_features()"
+            )
 
         embedding_size = max(
             embedding_dim + self.weight_block_size,
@@ -229,7 +234,7 @@ class JointGenerator(_Generator):
                 [4, 5, 6, 0, 0],   # original sample 1
                 [0, 0, 0, 0, 0]]   # padded batch (after)
             """
-            padded_features = F.pad(features, (0, pad_size), mode='constant', value=0)
+            padded_features = F.pad(features, (0, pad_size), mode="constant", value=0)
             return padded_features, embedding_size
 
     def get_transformer_params(self, embedding_size: int):
@@ -250,9 +255,11 @@ class JointGenerator(_Generator):
         attn_act_fn = common_ht.get_transformer_activation(self.model_config)
 
         return transformer.TransformerParams(
-            query_key_dim=get_size(self.model_config.query_key_dim_frac), # D_qk
-            internal_dim=get_size(self.model_config.internal_dim_frac), # Used by `PWFeedForward`
-            value_dim=get_size(self.model_config.value_dim_frac), # D_v
+            query_key_dim=get_size(self.model_config.query_key_dim_frac),  # D_qk
+            internal_dim=get_size(
+                self.model_config.internal_dim_frac
+            ),  # Used by `PWFeedForward`
+            value_dim=get_size(self.model_config.value_dim_frac),  # D_v
             num_layers=self.model_config.num_layers,
             mha_output_dim=embedding_size,
             heads=num_heads,
@@ -323,6 +330,7 @@ class SeparateGenerator(_Generator):
 
     def get_encoder_params(self, embedding_size: int):
         """Returns Transformer parameters."""
+
         def get_size(frac):
             if frac <= 3.0:
                 return int(embedding_size * frac)
@@ -345,6 +353,7 @@ class SeparateGenerator(_Generator):
 
     def get_decoder_params(self, embedding_size: int):
         """Returns Transformer parameters."""
+
         def get_size(frac):
             if frac <= 3.0:
                 return int(embedding_size * frac)
@@ -395,8 +404,9 @@ class SeparateGenerator(_Generator):
                 'in the "separate" weight generator.'
             )
 
-        assert self.weight_block_size is not None, \
-        "weight_block_size must be set before calling _pad_features()"
+        assert self.weight_block_size is not None, (
+            "weight_block_size must be set before calling _pad_features()"
+        )
         assert isinstance(self.transformer_io, util.SeparateTransformerIO)
 
         features = self._features(input_tensor, shared_features, enable_fe_dropout)
@@ -483,7 +493,9 @@ class BaseCNNLayer(nn.Module):
     ) -> torch.Tensor:
         raise NotImplementedError
 
-    def _var_getter(self, weights: Optional[list[torch.Tensor]], name: str) -> Optional[torch.Tensor]:
+    def _var_getter(
+        self, weights: Optional[list[torch.Tensor]], name: str
+    ) -> Optional[torch.Tensor]:
         """Call it each time a variable is created.
         name = "conv/kernel"
                 │
@@ -560,13 +572,19 @@ class BaseCNNLayer(nn.Module):
                 if self.var_reg_weight > 0.0:
                     built_weight_mag = built_weights.pow(2).sum()
                     var_weight_mag = var_param.pow(2).sum()
-                    reg = self.var_reg_weight * built_weight_mag / (1e-8 + var_weight_mag)
+                    reg = (
+                        self.var_reg_weight * built_weight_mag / (1e-8 + var_weight_mag)
+                    )
                     self._extra_losses.append(reg)
                 # NOTE: DO NOT use `built_weights += var_param` as it's an inplace OP
                 built_weights = built_weights + var_param
 
         # 3) Kernel L2 reg
-        if self.l2_reg_weight and self.l2_reg_weight > 0.0 and short_name.endswith("kernel"):
+        if (
+            self.l2_reg_weight
+            and self.l2_reg_weight > 0.0
+            and short_name.endswith("kernel")
+        ):
             self._extra_losses.append(self.l2_reg_weight * built_weights.pow(2).sum())
 
         return built_weights
@@ -576,7 +594,7 @@ class BaseCNNLayer(nn.Module):
         input_tensor: torch.Tensor,
         weight_blocks: Optional[list[torch.Tensor]],
         *args,
-        evaluation: bool = False, # Evaluation of new task
+        evaluation: bool = False,  # Evaluation of new task
         separate_bn_variables: bool = False,
         **kwargs,
     ):
@@ -594,7 +612,9 @@ class BaseCNNLayer(nn.Module):
         → nn.Module.__call__(x)
         → Child.forward(x)
         """
-        assert self.initialized, "Layer must be initialized with `self.create()` before apply"
+        assert self.initialized, (
+            "Layer must be initialized with `self.create()` before apply"
+        )
 
         # Make sure it does not accumulate across forwards
         self._extra_losses.clear()
@@ -605,7 +625,7 @@ class BaseCNNLayer(nn.Module):
                 weight_blocks,
                 name=n,
                 evaluation=evaluation,
-                separate_bn_variables=separate_bn_variables
+                separate_bn_variables=separate_bn_variables,
             )
 
         # Equal to call `self.__call__(...) -> self.forward(...)`
@@ -630,7 +650,7 @@ class ConvLayer(BaseCNNLayer):
         kernel_size: Optional[int] = None,
         num_features=None,
         feature_layers=0,
-        padding: str ="same",
+        padding: str = "same",
         generate_bias: Optional[bool] = None,
         generate_bn: Optional[bool] = None,
         stride=None,
@@ -704,18 +724,18 @@ class ConvLayer(BaseCNNLayer):
             self.block_size = self.input_dim * self.output_dim
             self.conv_weight_size = self.block_size
 
-            self.stack_axis = 0 # BCHW
+            self.stack_axis = 0  # BCHW
         elif weight_alloc == common_ht.WeightAllocation.OUTPUT_CHANNEL:
             self.num_blocks = self.output_dim
             self.block_size = self.input_dim * int(self.kernel_size**2)
             self.conv_weight_size = self.block_size
 
             if self.generate_bias:
-                self.block_size += 1 # + 1 bias
+                self.block_size += 1  # + 1 bias
             if self.generate_bn:
-                self.block_size += 2 # + gamma + beta
+                self.block_size += 2  # + gamma + beta
 
-            self.stack_axis = 1 # BCHW
+            self.stack_axis = 1  # BCHW
         else:
             raise ValueError("Unknown WeightAllocation value.")
 
@@ -742,13 +762,17 @@ class ConvLayer(BaseCNNLayer):
 
         in_ch = inputs.shape[1]
         out_ch = self.output_dim
-        self.default_kernel = nn.Parameter(torch.empty(out_ch, in_ch, self.kernel_size, self.kernel_size))
+        self.default_kernel = nn.Parameter(
+            torch.empty(out_ch, in_ch, self.kernel_size, self.kernel_size)
+        )
         # fan_in: Maintain the variance stability of the activation value in the forward propagation
         # fan_out: Maintain the variance stability of the gradient in the backpropagation
         nn.init.kaiming_normal_(self.default_kernel, mode="fan_in", nonlinearity="relu")
         self.default_bias = nn.Parameter(torch.zeros(out_ch))
         if self.add_trainable_weights:
-            self.var_weights["kernel"] = nn.Parameter(torch.zeros_like(self.default_kernel))
+            self.var_weights["kernel"] = nn.Parameter(
+                torch.zeros_like(self.default_kernel)
+            )
             self.var_weights["bias"] = nn.Parameter(torch.zeros_like(self.default_bias))
 
         self.bn = nn.BatchNorm2d(out_ch)
@@ -761,18 +785,22 @@ class ConvLayer(BaseCNNLayer):
                 self.bn_eval = nn.BatchNorm2d(out_ch, affine=False)
 
             if self.add_trainable_weights:
-                self.var_weights["gamma"] = nn.Parameter(torch.ones(out_ch))  # The initial `gamma` of BN is usually 1
-                self.var_weights["beta"]  = nn.Parameter(torch.zeros(out_ch)) # The initial `beta` of BN is usually 0
+                self.var_weights["gamma"] = nn.Parameter(
+                    torch.ones(out_ch)
+                )  # The initial `gamma` of BN is usually 1
+                self.var_weights["beta"] = nn.Parameter(
+                    torch.zeros(out_ch)
+                )  # The initial `beta` of BN is usually 0
 
                 if self.model_config.separate_bn_vars:
                     self.var_weights["gamma_eval"] = nn.Parameter(torch.ones(out_ch))
-                    self.var_weights["beta_eval"]  = nn.Parameter(torch.zeros(out_ch))
+                    self.var_weights["beta_eval"] = nn.Parameter(torch.zeros(out_ch))
 
         if self.maxpool_size is not None:
             self.maxpool = nn.MaxPool2d(
                 kernel_size=self.maxpool_size,
                 stride=self.maxpool_size,
-                padding=0, # padding="valid"
+                padding=0,  # padding="valid"
             )
         else:
             self.maxpool = None
@@ -798,7 +826,14 @@ class ConvLayer(BaseCNNLayer):
             if hasattr(self, "default_kernel"):
                 kernel = self.default_kernel
             else:
-                kernel = nn.Parameter(torch.empty(self.output_dim, inputs.shape[1], self.kernel_size, self.kernel_size))
+                kernel = nn.Parameter(
+                    torch.empty(
+                        self.output_dim,
+                        inputs.shape[1],
+                        self.kernel_size,
+                        self.kernel_size,
+                    )
+                )
                 nn.init.kaiming_normal_(kernel, mode="fan_in", nonlinearity="relu")
         if bias is None:
             if hasattr(self, "default_bias"):
@@ -872,8 +907,8 @@ class ConvLayer(BaseCNNLayer):
             # Episode-wise BatchNorm
             x = F.batch_norm(
                 x,
-                running_mean=None, # bn_layer.running_mean
-                running_var=None, # bn_layer.running_var
+                running_mean=None,  # bn_layer.running_mean
+                running_var=None,  # bn_layer.running_var
                 weight=gamma,
                 bias=beta,
                 training=True,
@@ -887,7 +922,9 @@ class ConvLayer(BaseCNNLayer):
             x = self.act_fn(x)
         return x
 
-    def _var_getter(self, weights: Optional[list[torch.Tensor]], name: str) -> Optional[torch.Tensor]:
+    def _var_getter(
+        self, weights: Optional[list[torch.Tensor]], name: str
+    ) -> Optional[torch.Tensor]:
         if weights is None:
             return None
 
@@ -908,12 +945,12 @@ class ConvLayer(BaseCNNLayer):
                     ...
                 ]
                 """
-                ws = [w[:self.conv_weight_size] for w in weights]
+                ws = [w[: self.conv_weight_size] for w in weights]
                 kernel = torch.stack(ws, dim=self.stack_axis)
-                
-                # PyTorch Conv2d expects: 
+
+                # PyTorch Conv2d expects:
                 #    conv.weight.shape == (out_channels, in_channels, kernel_size, kernel_size)
-                # 
+                #
                 # e.g.
                 #    >>> conv = nn.Conv2d(3, 16, 5)
                 #    >>> print(conv.weight.shape)
@@ -975,7 +1012,7 @@ class VariableProtoLayer(BaseCNNLayer):
         self.prototype_shape = model_config.prototype_shape
         self.num_prototypes = model_config.prototype_shape[0]
         self.num_classes = model_config.num_labels
-        self.epsilon = 1e-4 # Used when `self.prototype_activation_func == "log"`
+        self.epsilon = 1e-4  # Used when `self.prototype_activation_func == "log"`
         self.prototype_activation_func = model_config.prototype_activation_func
         self.prototype_class_identity = model_config.prototype_class_identity
         self.prototype_ids_per_class = model_config.prototype_ids_per_class
@@ -1015,7 +1052,7 @@ class VariableProtoLayer(BaseCNNLayer):
         self.num_blocks = self.output_dim
         self.block_size = self.input_dim * int(self.kernel_size**2)
         self.conv_weight_size = self.block_size
-        self.stack_axis = 1 # BCHW
+        self.stack_axis = 1  # BCHW
 
     def _setup(self, inputs: torch.Tensor) -> None:
         """Input-specific setup."""
@@ -1038,7 +1075,7 @@ class VariableProtoLayer(BaseCNNLayer):
         )
 
         self.generator.set_weight_params(
-            num_weight_blocks=self.num_blocks, # Equals to `num_prototypes`
+            num_weight_blocks=self.num_blocks,  # Equals to `num_prototypes`
             weight_block_size=self.block_size,
         )
         self.generator.set_feature_extractor_class(feature_extractor_class)
@@ -1053,7 +1090,7 @@ class VariableProtoLayer(BaseCNNLayer):
         x = F.conv2d(input=x**2, weight=self.ones)
         p = torch.sum(p_vectors**2, dim=(1, 2, 3))
         p = p.view(-1, 1, 1)
-        return F.relu(x - 2*xp + p)
+        return F.relu(x - 2 * xp + p)
 
     def _prototype_distances(
         self,
@@ -1064,7 +1101,7 @@ class VariableProtoLayer(BaseCNNLayer):
 
     def _distance_2_similarity(self, distances: torch.Tensor) -> torch.Tensor:
         if self.prototype_activation_func == "log":
-            return torch.log((distances+1) / (distances+self.epsilon))
+            return torch.log((distances + 1) / (distances + self.epsilon))
         elif self.prototype_activation_func == "linear":
             return -distances
         else:
@@ -1081,22 +1118,22 @@ class VariableProtoLayer(BaseCNNLayer):
     ) -> torch.Tensor:
         """
         x: (batch_size, channel_size, Hf, Wf)
-            ↓ 
+            ↓
             ↓ L2 conv (`_prototype_distances()`, prototype_shape: num_prototypes x channel_size x Hp x Wp)
             ↓ L2 conv will sum all channels
-            ↓ 
+            ↓
         d: (batch_size, num_prototypes, Hf - Hp + 1, Wf - Wp + 1)
-            ↓ 
+            ↓
             ↓ global min pooling
-            ↓ 
+            ↓
         m: (batch_size, num_prototypes, 1, 1)
-            ↓ 
+            ↓
             ↓ reshape
-            ↓ 
+            ↓
         distances:  (batch_size, num_prototypes)
-            ↓ 
+            ↓
             ↓ linear
-            ↓ 
+            ↓
         logits: (batch_size, num_classes)
         """
         if selected_weights["kernel"] is not None:
@@ -1133,12 +1170,15 @@ class VariableProtoLayer(BaseCNNLayer):
         distances = self._l2_convolution(conv_output, self.cached_prototype_vectors)
         return conv_output, distances
 
-    def _var_getter(self, weights: Optional[list[torch.Tensor]], name: str) -> Optional[torch.Tensor]:
+    def _var_getter(
+        self, weights: Optional[list[torch.Tensor]], name: str
+    ) -> Optional[torch.Tensor]:
         if weights is None:
             return None
 
-        assert self.generator.weight_block_size is not None, \
-        "`weight_block_size` must be set before calling `_pad_features`"
+        assert self.generator.weight_block_size is not None, (
+            "`weight_block_size` must be set before calling `_pad_features`"
+        )
 
         # kernel: [num_prototypes, num_channels, prototype_size, prototype_size]
         if name.endswith("kernel"):
@@ -1150,7 +1190,7 @@ class VariableProtoLayer(BaseCNNLayer):
                     ...
                 ]
                 """
-                ws = [w[:self.conv_weight_size] for w in weights]
+                ws = [w[: self.conv_weight_size] for w in weights]
                 kernel = torch.stack(ws, dim=self.stack_axis)
                 kernel = kernel.view(
                     self.output_dim,
@@ -1166,11 +1206,11 @@ class VariableProtoLayer(BaseCNNLayer):
 class LogitsLayer(BaseCNNLayer):
     """Logits layer of the CNN.
 
-       [batch, C, H, W]
-            ↓
-       [batch, C]
-            ↓
-       [batch, num_labels]
+    [batch, C, H, W]
+         ↓
+    [batch, C]
+         ↓
+    [batch, num_labels]
     """
 
     def __init__(
@@ -1225,7 +1265,7 @@ class LogitsLayer(BaseCNNLayer):
         self.linear_weight_size = self.input_dim
         self.block_size = self.linear_weight_size
         if self.generate_bias:
-            self.block_size = self.linear_weight_size + 1 # + 1 bias
+            self.block_size = self.linear_weight_size + 1  # + 1 bias
 
         self.default_fc = nn.Linear(
             self.linear_weight_size,
@@ -1268,18 +1308,21 @@ class LogitsLayer(BaseCNNLayer):
             return F.linear(dropout_tensor, weight=W.t(), bias=B)
         return self.default_fc(dropout_tensor)
 
-    def _var_getter(self, weights: Optional[list[torch.Tensor]], name: str) -> Optional[torch.Tensor]:
+    def _var_getter(
+        self, weights: Optional[list[torch.Tensor]], name: str
+    ) -> Optional[torch.Tensor]:
         if weights is None:
             return None
 
-        assert self.generator.weight_block_size is not None, \
-        "weight_block_size must be set before calling _pad_features"
+        assert self.generator.weight_block_size is not None, (
+            "weight_block_size must be set before calling _pad_features"
+        )
 
         # kernel: [num_labels, in_features]
         if name.endswith("kernel"):
-            ws = [w[:self.linear_weight_size] for w in weights]
+            ws = [w[: self.linear_weight_size] for w in weights]
             return torch.stack(ws, dim=-1)
-        
+
         # bias: [num_labels]
         if name.endswith("bias") and self.generate_bias:
             ws = [w[self.linear_weight_size] for w in weights]
@@ -1291,11 +1334,11 @@ class LogitsLayer(BaseCNNLayer):
 class FlattenLogitsLayer(LogitsLayer):
     """Logits layer of the CNN that flattens its input (instead of averaging).
 
-       [batch, C, H, W]
-            ↓
-       [batch, C*H*W]
-            ↓
-       [batch, num_labels]
+    [batch, C, H, W]
+         ↓
+    [batch, C*H*W]
+         ↓
+    [batch, num_labels]
     """
 
     def _setup(self, inputs: torch.Tensor) -> None:
@@ -1326,10 +1369,10 @@ class FlattenLogitsLayer(LogitsLayer):
                 wrap_class=feature_extractor_class,
             )
 
-        self.linear_weight_size = self.input_dim*width*height
+        self.linear_weight_size = self.input_dim * width * height
         self.block_size = self.linear_weight_size
         if self.generate_bias:
-            self.block_size = self.linear_weight_size + 1 # + 1 bias
+            self.block_size = self.linear_weight_size + 1  # + 1 bias
 
         self.default_fc = nn.Linear(
             self.linear_weight_size,
@@ -1371,9 +1414,9 @@ class FlattenLogitsLayer(LogitsLayer):
 class ProtoLogitsLayer(LogitsLayer):
     """Logits layer of the variable prototype.
 
-       [batch, num_prototypes]
-            ↓
-       [batch, num_labels]
+    [batch, num_prototypes]
+         ↓
+    [batch, num_labels]
     """
 
     def _setup(self, inputs: torch.Tensor) -> None:
@@ -1419,7 +1462,9 @@ class ProtoLogitsLayer(LogitsLayer):
         # weight -> [num_classes, num_prototypes]
         return F.linear(inputs, weight=W.t(), bias=None)
 
-    def _set_incorrect_connection(self, incorrect_strength: float = -0.5) -> torch.Tensor:
+    def _set_incorrect_connection(
+        self, incorrect_strength: float = -0.5
+    ) -> torch.Tensor:
         """Construct prototype–class connection prior.
 
            1) Prototype makes a positive contribution (1.) to its own category
@@ -1432,8 +1477,8 @@ class ProtoLogitsLayer(LogitsLayer):
         positive_one_weights_locations = torch.t(
             self.model_config.prototype_class_identity
         ).float()
-        negative_one_weights_locations = 1. - positive_one_weights_locations
-        correct_class_connection = 1.
+        negative_one_weights_locations = 1.0 - positive_one_weights_locations
+        correct_class_connection = 1.0
         incorrect_class_connection = incorrect_strength
 
         return (
@@ -1441,16 +1486,19 @@ class ProtoLogitsLayer(LogitsLayer):
             + incorrect_class_connection * negative_one_weights_locations
         )
 
-    def _var_getter(self, weights: Optional[list[torch.Tensor]], name: str) -> Optional[torch.Tensor]:
+    def _var_getter(
+        self, weights: Optional[list[torch.Tensor]], name: str
+    ) -> Optional[torch.Tensor]:
         if weights is None:
             return None
 
-        assert self.generator.weight_block_size is not None, \
-        "`weight_block_size` must be set before calling _pad_features"
+        assert self.generator.weight_block_size is not None, (
+            "`weight_block_size` must be set before calling _pad_features"
+        )
 
         # kernel: [num_classes, num_prototypes]
         if name.endswith("kernel"):
-            ws = [w[:self.linear_weight_size] for w in weights]
+            ws = [w[: self.linear_weight_size] for w in weights]
             return torch.stack(ws, dim=-1)
 
         return None
@@ -1498,9 +1546,9 @@ class LayerwiseModel(nn.Module):
         self.dataset = dataset
 
         if (
-            model_config.shared_features_dim is not None and
-            dataset.real_class_min is not None and
-            dataset.real_class_max is not None
+            model_config.shared_features_dim is not None
+            and dataset.real_class_min is not None
+            and dataset.real_class_max is not None
         ):
             self.shared_head = feature_extractors.SharedHead(
                 shared_features_dim=model_config.shared_features_dim,
@@ -1522,7 +1570,9 @@ class LayerwiseModel(nn.Module):
         self.layer_strides: list[tuple[int, int]] = []
         self.layer_paddings: list[tuple[str, str]] = []
 
-        self.training_stage: common_vp.ProtoTrainingStage = common_vp.ProtoTrainingStage.JOINT
+        self.training_stage: common_vp.ProtoTrainingStage = (
+            common_vp.ProtoTrainingStage.JOINT
+        )
         self.generate_weights_per_layers: list[bool] = []
 
     def setup(
@@ -1649,14 +1699,14 @@ class LayerwiseModel(nn.Module):
                     enable_fe_dropout=enable_fe_dropout,
                 )
                 all_head_blocks[layer.name] = head_blocks
-            
+
             layer.output_features = inputs.shape[1]
 
         self.shared_head_outputs = {}
         if (
-            self.shared_head is not None and
-            self.dataset.transformer_real_classes is not None and
-            shared_features is not None
+            self.shared_head is not None
+            and self.dataset.transformer_real_classes is not None
+            and shared_features is not None
         ):
             shared_head_loss, shared_head_acc = self.shared_head(
                 shared_features,
@@ -1721,7 +1771,7 @@ class LayerwiseModel(nn.Module):
         mask_random_samples: bool = False,
         enable_fe_dropout: bool = False,
         only_shared_feature: bool = False,
-        deterministic_inference: bool = True, # How to evaluate generated CNN
+        deterministic_inference: bool = True,  # How to evaluate generated CNN
     ) -> Union[Optional[torch.Tensor], Optional["GeneratedWeights"]]:
         """
         deterministic_inference -> Whether to run CNN in deterministic reasoning mode (with randomness such as dropout, bn turned off)
@@ -1737,15 +1787,17 @@ class LayerwiseModel(nn.Module):
             transformer_labels,
             mask,
             mask_random_samples=mask_random_samples
-                if mask_random_samples
-                else only_shared_feature,
+            if mask_random_samples
+            else only_shared_feature,
             enable_fe_dropout=enable_fe_dropout
-                if enable_fe_dropout
-                else only_shared_feature,
+            if enable_fe_dropout
+            else only_shared_feature,
             only_shared_feature=only_shared_feature,
         )
         if not only_shared_feature:
-            return self._evaluate(cnn_samples, weight_blocks, training=deterministic_inference)
+            return self._evaluate(
+                cnn_samples, weight_blocks, training=deterministic_inference
+            )
         else:
             return weight_blocks
 
@@ -1767,11 +1819,9 @@ class LayerwiseModel(nn.Module):
 
         return torch.stack(reg_losses).sum()
 
-    def conv_info(self) -> tuple[
-        list[tuple[int, int]],
-        list[tuple[int, int]],
-        list[tuple[str, str]]
-    ]:
+    def conv_info(
+        self,
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[str, str]]]:
         return self.layer_kernel_sizes, self.layer_strides, self.layer_paddings
 
     def _set_generate_weights_per_layers(self):
@@ -1796,17 +1846,22 @@ class LayerwiseModel(nn.Module):
                 is_first_trained = self.number_of_trained_cnn_layers >= 0
                 if is_first_trained:
                     generate_weights_per_layers = (
-                        [False]*num_trained_layers + [True]*num_generated_layers + [True]+[True]
+                        [False] * num_trained_layers
+                        + [True] * num_generated_layers
+                        + [True]
+                        + [True]
                     )
                 else:
                     generate_weights_per_layers = (
-                        [True]*num_generated_layers + [False]*num_trained_layers + [True]+[True]
+                        [True] * num_generated_layers
+                        + [False] * num_trained_layers
+                        + [True]
+                        + [True]
                     )
             elif self.training_stage == common_vp.ProtoTrainingStage.LAST_ONLY:
                 # Only last logits layer
                 generate_weights_per_layers = [
-                    isinstance(layer, ProtoLogitsLayer)
-                    for layer in self.layers
+                    isinstance(layer, ProtoLogitsLayer) for layer in self.layers
                 ]
             else:
                 raise ValueError(f"Unknown training stage: {self.training_stage}")
@@ -1823,11 +1878,15 @@ class LayerwiseModel(nn.Module):
             is_first_trained = self.number_of_trained_cnn_layers >= 0
             if is_first_trained:
                 generate_weights_per_layers = (
-                    [False]*num_trained_layers + [True]*num_generated_layers + [True]
+                    [False] * num_trained_layers
+                    + [True] * num_generated_layers
+                    + [True]
                 )
             else:
                 generate_weights_per_layers = (
-                    [True]*num_generated_layers + [False]*num_trained_layers + [True]
+                    [True] * num_generated_layers
+                    + [False] * num_trained_layers
+                    + [True]
                 )
 
         self.generate_weights_per_layers = generate_weights_per_layers

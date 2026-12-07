@@ -8,28 +8,30 @@ from hypertor.core import common_ht
 from hypertor.core import datasets
 from hypertor.core import util
 from hypertor.core import layerwise
-from hypertor.core import layerwise_defs # pylint:disable=unused-import
+from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import train_lib
 
 
-@pytest.fixture(params=[
-    {
-        "num_transformer_samples": 8,
-        "num_cnn_samples": 8,
-        "num_samples_per_label": 8,
-        "num_labels": 4,
-        "channels": 1,
-        "flows_shape": 32,
-    },
-    {
-        "num_transformer_samples": 2,
-        "num_cnn_samples": 6,
-        "num_samples_per_label": 10,
-        "num_labels": 5,
-        "channels": 3,
-        "flows_shape": 64,
-    },
-])
+@pytest.fixture(
+    params=[
+        {
+            "num_transformer_samples": 8,
+            "num_cnn_samples": 8,
+            "num_samples_per_label": 8,
+            "num_labels": 4,
+            "channels": 1,
+            "flows_shape": 32,
+        },
+        {
+            "num_transformer_samples": 2,
+            "num_cnn_samples": 6,
+            "num_samples_per_label": 10,
+            "num_labels": 5,
+            "channels": 3,
+            "flows_shape": 64,
+        },
+    ]
+)
 def layerwise_params(request):
     p = request.param
     num_transformer_samples = p["num_transformer_samples"]
@@ -51,7 +53,7 @@ def layerwise_params(request):
         dtype=np.float32,
     )
     # [0,1,..,num_labels-1, ..., 0,1,..,num_labels-1]
-    labels = np.array(list(range(num_labels))*repetitions, dtype=np.int32)
+    labels = np.array(list(range(num_labels)) * repetitions, dtype=np.int32)
     ds = datasets.HTDataset(samples, labels)
 
     model_config = common_ht.LayerwiseModelConfig(
@@ -68,7 +70,7 @@ def layerwise_params(request):
         transpose_samples=False,
     )
 
-    dataset, label_set = util.parse_dataset_spec(f"emnist:0-{num_labels-1}")
+    dataset, label_set = util.parse_dataset_spec(f"emnist:0-{num_labels - 1}")
     data_config = common_ht.DatasetConfig(
         dataset_name="dataset",
         ds=ds,
@@ -90,7 +92,10 @@ def layerwise_params(request):
 
     return (model_config, dataset)
 
-def test_number_of_trained_cnn_layers_param_should_give_trained_weights(layerwise_params):
+
+def test_number_of_trained_cnn_layers_param_should_give_trained_weights(
+    layerwise_params,
+):
     """Tests the layerwise model with both generated and trained weights."""
     (
         model_config,
@@ -127,7 +132,10 @@ def test_number_of_trained_cnn_layers_param_should_give_trained_weights(layerwis
     # torch.nn.Parameter ⊂ torch.Tensor
     assert not isinstance(second_kernel, torch.nn.Parameter)
 
-def test_negative_number_of_trained_cnn_layers_param_trains_last_layers(layerwise_params):
+
+def test_negative_number_of_trained_cnn_layers_param_trains_last_layers(
+    layerwise_params,
+):
     """Tests the layerwise model with both generated and trained weights."""
     (
         model_config,
@@ -163,7 +171,10 @@ def test_negative_number_of_trained_cnn_layers_param_trains_last_layers(layerwis
     assert isinstance(first_kernel, torch.Tensor)
     assert not isinstance(first_kernel, torch.nn.Parameter)
 
-def test_layer_with_activation_after_bn_different_activation_before_bn(layerwise_params):
+
+def test_layer_with_activation_after_bn_different_activation_before_bn(
+    layerwise_params,
+):
     """Tests the option to use activation before or after batchnorm."""
     (
         model_config,
@@ -195,15 +206,11 @@ def test_layer_with_activation_after_bn_different_activation_before_bn(layerwise
     assert torch.allclose(
         out_after,
         torch.ones_like(out_after),
-    ), (
-        "Activation after BatchNorm not computed correctly."
-    )
+    ), "Activation after BatchNorm not computed correctly."
 
     # act_after_bn=False → `act_fn` before BN → BN output mean 0
     assert torch.allclose(
         out_before,
         torch.zeros_like(out_before),
         atol=1e-6,
-    ), (
-        "Activation before BatchNorm not computed correctly."
-    )
+    ), "Activation before BatchNorm not computed correctly."

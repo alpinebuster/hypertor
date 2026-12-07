@@ -11,7 +11,14 @@ from hypertor.core import datasets
 @pytest.mark.parametrize(
     "num_transformer_samples,num_cnn_samples,num_samples_per_label,num_labels,channels,flows_shape",
     [
-        (8, 8, 8, 4, 1, 16), # num_transformer_samples < num_samples_per_label and num_cnn_samples < num_samples_per_label
+        (
+            8,
+            8,
+            8,
+            4,
+            1,
+            16,
+        ),  # num_transformer_samples < num_samples_per_label and num_cnn_samples < num_samples_per_label
         (2, 6, 10, 5, 3, 32),
         (96, 16, 128, 6, 3, 64),
     ],
@@ -35,7 +42,7 @@ def test_make_dataset_helper(
         dtype=np.float32,
     )
     # [0,1,..,num_labels, ..., 0,1,..,num_labels]
-    labels = np.array(list(range(num_labels))*repetitions, dtype=np.int32)
+    labels = np.array(list(range(num_labels)) * repetitions, dtype=np.int32)
     ds = datasets.HTDataset(images, labels)
 
     model_config = common_ht.LayerwiseModelConfig(
@@ -73,7 +80,17 @@ def test_make_dataset_helper(
         "cnn_labels": samples.cnn_labels,
     }
 
-    assert outputs["train_images"].shape == (num_transformer_samples, channels, flows_shape, flows_shape)
+    assert outputs["train_images"].shape == (
+        num_transformer_samples,
+        channels,
+        flows_shape,
+        flows_shape,
+    )
     assert outputs["train_labels"].shape == (num_transformer_samples,)
-    assert outputs["cnn_samples"].shape == (num_cnn_samples, channels, flows_shape, flows_shape)
+    assert outputs["cnn_samples"].shape == (
+        num_cnn_samples,
+        channels,
+        flows_shape,
+        flows_shape,
+    )
     assert outputs["cnn_labels"].shape == (num_cnn_samples,)

@@ -3,7 +3,9 @@
 from absl import flags
 
 flags.DEFINE_integer(
-    "samples_transformer", 35, "Number of samples fed to the transformer (samples_per_label = num_transformer_samples // self.num_labels)."
+    "samples_transformer",
+    35,
+    "Number of samples fed to the transformer (samples_per_label = num_transformer_samples // self.num_labels).",
 )
 flags.DEFINE_integer("samples_cnn", 140, "Number of samples fed to the CNN.")
 flags.DEFINE_integer(
@@ -12,12 +14,14 @@ flags.DEFINE_integer(
     "First N labels to use for training "
     "(overwritten by `train_dataset` label specification).",
 )
-flags.DEFINE_integer("num_samples_per_label", 100, "Number of samples per label for numpy array.")
+flags.DEFINE_integer(
+    "num_samples_per_label", 100, "Number of samples per label for numpy array."
+)
 # NOTE: [1e-4, 3e-5]
 flags.DEFINE_float("learning_rate", 5e-4, "Learning rate.")
 flags.DEFINE_float("learning_rate_decay_steps", 10000, "Learning rate decay steps.")
 flags.DEFINE_float("learning_rate_decay_rate", 0.95, "Learning rate decay rate.")
-flags.DEFINE_float("learning_momentum", .9, "Learning momentum.")
+flags.DEFINE_float("learning_momentum", 0.9, "Learning momentum.")
 flags.DEFINE_integer("train_steps", 10000, "Number of training steps.")
 flags.DEFINE_string(
     "data_pcap_dir",
@@ -44,9 +48,7 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_string("cnn_model_name", "3-layer", "CNN model to train.")
 flags.DEFINE_integer("embedding_dim", 8, "Dimensionality of the embedding.")
-flags.DEFINE_integer(
-    "query_key_dim", 256, "Transformer key and query dimensionality."
-)
+flags.DEFINE_integer("query_key_dim", 256, "Transformer key and query dimensionality.")
 flags.DEFINE_integer("value_dim", 256, "Transformer value dimensionality.")
 flags.DEFINE_integer("internal_dim", 512, "Transformer internal depth.")
 flags.DEFINE_integer("num_layers", 4, "Number of Transformer layers.")
@@ -223,8 +225,7 @@ flags.DEFINE_enum(
 flags.DEFINE_bool(
     "transformer_skip_last_nonlinearity",
     False,
-    "If set, we do not use output nonlinearity at the final "
-    "Transformer encoder layer.",
+    "If set, we do not use output nonlinearity at the final Transformer encoder layer.",
 )
 
 flags.DEFINE_enum(
@@ -274,8 +275,7 @@ flags.DEFINE_integer(
 flags.DEFINE_float(
     "max_prob_remove_unlabeled",
     0.0,
-    "Maximum probability of randomly removing unlabeled "
-    "samples from the support set.",
+    "Maximum probability of randomly removing unlabeled samples from the support set.",
 )
 flags.DEFINE_float(
     "max_prob_remove_labeled",
@@ -309,7 +309,7 @@ PRETRAIN_SHARED_FEATURE = flags.DEFINE_bool(
 )
 SHARED_HEAD_WEIGHT = flags.DEFINE_float(
     "shared_head_weight",
-    0.,
+    0.0,
     "The weight of the loss for the head on top of the shared feature.",
 )
 RESTORE_SHARED_FEATURES_FROM = flags.DEFINE_string(
@@ -327,17 +327,13 @@ flags.DEFINE_string(
     "gpus",
     "all",
     "Comma-separated list of visible GPU ids, e.g. '0', '0,1' or 'all'. "
-    "If None or all, use all available GPUs. If set to `-1`, no GPUs are made available."
+    "If None or all, use all available GPUs. If set to `-1`, no GPUs are made available.",
 )
 flags.DEFINE_bool(
     "use_ddp",
     False,
     "If set, use PyTorch DistributedDataParallel for multi-GPU training.",
 )
-flags.DEFINE_bool(
-    "use_darkflow",
-    True,
-    "If enabled, utilizes DarkFlow features."
-)
+flags.DEFINE_bool("use_darkflow", True, "If enabled, utilizes DarkFlow features.")
 
 from hypertor import pcap_flags as _pcap_flags

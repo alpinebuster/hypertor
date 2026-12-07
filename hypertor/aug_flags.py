@@ -7,23 +7,23 @@ from absl import flags
 flags.DEFINE_bool(
     "simulate_nagle",
     False,
-    "Enable simulation of the Nagle algorithm, which aggregates small packets to reduce transmission overhead."
+    "Enable simulation of the Nagle algorithm, which aggregates small packets to reduce transmission overhead.",
 )
 # NOTE: Duplication already simulated in nagle
 flags.DEFINE_bool(
     "simulate_packet_duplication",
     False,
-    "Enable simulation of packet duplication to test handling of duplicated packets."
+    "Enable simulation of packet duplication to test handling of duplicated packets.",
 )
 flags.DEFINE_bool(
     "simulate_packet_shift",
     False,
-    "Enable simulation of packet reordering to evaluate system behavior under out-of-order delivery."
+    "Enable simulation of packet reordering to evaluate system behavior under out-of-order delivery.",
 )
 flags.DEFINE_bool(
     "simulate_packet_loss",
     False,
-    "Enable simulation of packet loss to assess system robustness in unreliable network conditions."
+    "Enable simulation of packet loss to assess system robustness in unreliable network conditions.",
 )
 
 flags.DEFINE_integer(

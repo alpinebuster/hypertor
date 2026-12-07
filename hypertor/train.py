@@ -13,6 +13,8 @@ for each Episode:
 import os
 import functools
 from typing import cast, Optional
+import time
+import json
 
 from absl import app, flags, logging
 
@@ -99,6 +101,7 @@ def _common_model_config():
         "fe_dropout": FLAGS.fe_dropout,
     }
 
+
 def make_layerwise_model_config():
     """Makes layerwise model config."""
     if not FLAGS.num_layerwise_features:
@@ -112,8 +115,7 @@ def make_layerwise_model_config():
         weight_allocation = common_ht.WeightAllocation.OUTPUT_CHANNEL
     else:
         raise ValueError(
-            f"Unknown `lw_weight_allocation` flag value "
-            f'"{FLAGS.lw_weight_allocation}"'
+            f'Unknown `lw_weight_allocation` flag value "{FLAGS.lw_weight_allocation}"'
         )
 
     return common_ht.LayerwiseModelConfig(
@@ -183,6 +185,7 @@ def make_dataset_config(dataset_spec=""):
 
 def _default(new: float, default: float):
     return new if new >= 0 else default
+
 
 def make_test_dataset_config(dataset_spec=""):
     if not dataset_spec:
@@ -301,7 +304,8 @@ def restore_shared_features(
     model_state: dict[str, torch.Tensor] = model.state_dict()
     # Get shared features / head
     shared_keys = [
-        k for k in model_state.keys()
+        k
+        for k in model_state.keys()
         if k.startswith("shared_feature_extractor.") or k.startswith("shared_head.")
     ]
     if not shared_keys:
@@ -316,6 +320,7 @@ def restore_shared_features(
     model.load_state_dict(loaded_vars, strict=False)
 
     return model
+
 
 def restore_variable_proto(
     model_config: common_ht.LayerwiseModelConfig,
@@ -547,6 +552,10 @@ def main(argv):
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
     util.print_gpu_detailed_info()
 
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    train_start_time = time.perf_counter()
+
     train(
         train_config=make_train_config(),
         optimizer_config=make_optimizer_config(),
@@ -555,6 +564,28 @@ def main(argv):
         model_config=make_layerwise_model_config(),
         variable_proto_config=make_variable_proto_config(),
     )
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    if dist.is_initialized():
+        dist.barrier()
+    train_elapsed_seconds = time.perf_counter() - train_start_time
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if rank == 0:
+        gpu_count = world_size if torch.cuda.is_available() else 0
+        training_cost = {
+            "training_seconds": train_elapsed_seconds,
+            "training_hours": (train_elapsed_seconds / 3600),
+            "num_gpus": gpu_count,
+            "training_gpu_hours": (train_elapsed_seconds * gpu_count / 3600),
+        }
+        cost_path = os.path.join(
+            FLAGS.train_log_dir,
+            "training_cost.json",
+        )
+        with open(cost_path, "w") as f:
+            json.dump(training_cost, f, indent=4)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "hypertor"
-version = "1.6.0"
+version = "1.6.1"
 description = "Transformer-Generated CNNs with Unlabeled Multi-Flow Context and Variable Prototypes for Few-Shot Tor Traffic Classification."
 authors = ["__z__ <imzqqq@hotmail.com>"]
 license = "AGPL-3.0-or-later"
@@ -55,6 +55,7 @@ pillow = "^12.1.0"
 scapy = "^2.6.1"
 netron = "^8.8.1"
 absl-py = "^2.3.1"
+ruff = "^0.17.6"
 
 torch = { version = "^2.9.1", optional = true }
 torcheval = { version = "^0.0.7", optional = true }

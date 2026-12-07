@@ -26,14 +26,14 @@ def _update_prototypes_on_batch(
     start_index_of_search_batch: int,
     model_ddp: Union["DDP", "layerwise.LayerwiseModel"],
     epoch_number: int,
-    global_min_proto_dist: np.ndarray, # this will be updated
-    global_min_fmap_patches: np.ndarray, # this will be updated
-    global_samples_dist: np.ndarray, # this will be updated
-    proto_rf_boxes: np.ndarray, # this will be updated
-    proto_bound_boxes: np.ndarray, # this will be updated
+    global_min_proto_dist: np.ndarray,  # this will be updated
+    global_min_fmap_patches: np.ndarray,  # this will be updated
+    global_samples_dist: np.ndarray,  # this will be updated
+    proto_rf_boxes: np.ndarray,  # this will be updated
+    proto_bound_boxes: np.ndarray,  # this will be updated
     class_specific: bool = True,
-    search_y: Optional[torch.Tensor] = None, # required if class_specific == True
-    num_classes: Optional[int] = None, # required if class_specific == True
+    search_y: Optional[torch.Tensor] = None,  # required if class_specific == True
+    num_classes: Optional[int] = None,  # required if class_specific == True
     preprocess_input_function=None,
     prototype_layer_stride: int = 1,
     dir_for_saving_prototypes: Optional[str] = None,
@@ -79,8 +79,8 @@ def _update_prototypes_on_batch(
     with torch.no_grad():
         search_batch = search_batch.cuda()
         (
-            protoL_input_torch, # x: (batch_size, channel_size, Hf, Wf)
-            proto_dist_torch, # distances -> (batch_size, num_prototypes, Hf-Hp+1, Wf-Wp+1)
+            protoL_input_torch,  # x: (batch_size, channel_size, Hf, Wf)
+            proto_dist_torch,  # distances -> (batch_size, num_prototypes, Hf-Hp+1, Wf-Wp+1)
         ) = proto_layer.push_forward()
 
     protoL_input_ = np.copy(protoL_input_torch.detach().cpu().numpy())
@@ -89,30 +89,33 @@ def _update_prototypes_on_batch(
     del protoL_input_torch, proto_dist_torch
 
     if class_specific:
-        class_to_img_index_dict = {key: [] for key in range(num_classes)} # type: ignore
+        class_to_img_index_dict = {key: [] for key in range(num_classes)}  # type: ignore
         # img_y is the sample's integer label
-        for img_index, img_y in enumerate(search_y): # type: ignore
+        for img_index, img_y in enumerate(search_y):  # type: ignore
             img_label = img_y.item()
-            class_to_img_index_dict[img_label].append(img_index) # type: ignore
+            class_to_img_index_dict[img_label].append(img_index)  # type: ignore
 
     prototype_shape = proto_layer.prototype_shape
     n_prototypes = prototype_shape[0]
     proto_h = prototype_shape[2]
     proto_w = prototype_shape[3]
-    max_dist = prototype_shape[1]*prototype_shape[2]*prototype_shape[3]
+    max_dist = prototype_shape[1] * prototype_shape[2] * prototype_shape[3]
 
     # In the early stage, the model is still learning the prototypes.
     # When the epoch is >= 100 in the later stage, the prototypes will be fixed and no longer increase dynamically.
-    if epoch_number < variable_proto_config.push_start+variable_proto_config.push_freq*50:
+    if (
+        epoch_number
+        < variable_proto_config.push_start + variable_proto_config.push_freq * 50
+    ):
         # proto_dist_ -> (batch_size, n_prototypes, Hp, Wp)
         for spl in range(0, proto_dist_.shape[0]):
             for spl_proto in range(n_prototypes):
                 # One sample → One prototype → Take the feature map that most resembles the prototype
                 dist_sample = np.amin(proto_dist_[spl, spl_proto, :, :])
                 # global_samples_dist -> (num_total_samples, n_prototypes)
-                global_samples_dist[
-                    start_index_of_search_batch+spl, spl_proto
-                ] = dist_sample
+                global_samples_dist[start_index_of_search_batch + spl, spl_proto] = (
+                    dist_sample
+                )
 
     for j in range(n_prototypes):
         if class_specific:
@@ -124,13 +127,13 @@ def _update_prototypes_on_batch(
 
             # If there is not samples of the `target_class` from this batch
             # we go on to the next prototype
-            if len(class_to_img_index_dict[target_class]) == 0: # type: ignore
+            if len(class_to_img_index_dict[target_class]) == 0:  # type: ignore
                 continue
 
             # `proto_dist_` -> (batch_size, n_prototypes, Hp, Wp)
             # `proto_dist_[class_to_img_index_dict[target_class]` -> (samples_of_target_class, n_prototypes, Hp, Wp)
             # `proto_dist_j` -> (samples_of_target_class, Hp, Wp)
-            proto_dist_j = proto_dist_[class_to_img_index_dict[target_class]][ # type: ignore
+            proto_dist_j = proto_dist_[class_to_img_index_dict[target_class]][  # type: ignore
                 :, j, :, :
             ]
         else:
@@ -148,7 +151,7 @@ def _update_prototypes_on_batch(
             if class_specific:
                 # Change the `argmin` index from the index among samples of the target class to the index in the entire search batch
                 # batch_argmin_proto_dist_j -> [global_sample_index, Hp_index, Wp_index]
-                batch_argmin_proto_dist_j[0] = class_to_img_index_dict[target_class][ # type: ignore
+                batch_argmin_proto_dist_j[0] = class_to_img_index_dict[target_class][  # type: ignore
                     batch_argmin_proto_dist_j[0]
                 ]
 
@@ -183,8 +186,8 @@ def _update_prototypes_on_batch(
 
             # Get the whole sample
             original_img_j = search_batch_input[rf_prototype_j[0]]
-            original_img_j = original_img_j.detach().cpu().numpy() # type: ignore
-            original_img_j = np.transpose(original_img_j, (1, 2, 0)) # type: ignore
+            original_img_j = original_img_j.detach().cpu().numpy()  # type: ignore
+            original_img_j = np.transpose(original_img_j, (1, 2, 0))  # type: ignore
             original_img_size0 = original_img_j.shape[1]
             original_img_size1 = original_img_j.shape[0]
 
@@ -201,24 +204,21 @@ def _update_prototypes_on_batch(
             proto_dist_img_j = proto_dist_[img_index_in_batch, j, :, :]
             if proto_layer.prototype_activation_func == "log":
                 proto_act_img_j = np.log(
-                    (proto_dist_img_j + 1)
-                    / (proto_dist_img_j + proto_layer.epsilon)
+                    (proto_dist_img_j + 1) / (proto_dist_img_j + proto_layer.epsilon)
                 )
-            elif (
-                proto_layer.prototype_activation_func == "linear"
-            ):
+            elif proto_layer.prototype_activation_func == "linear":
                 proto_act_img_j = max_dist - proto_dist_img_j
             else:
                 proto_act_img_j = prototype_activation_func_in_numpy(
                     proto_dist_img_j  # type: ignore
                 )
-            upsampled_act_img_j = cv2.resize( # type: ignore
+            upsampled_act_img_j = cv2.resize(  # type: ignore
                 proto_act_img_j,
                 dsize=(original_img_size0, original_img_size1),
-                interpolation=cv2.INTER_CUBIC, # type: ignore
+                interpolation=cv2.INTER_CUBIC,  # type: ignore
             )
             proto_bound_j = find_high_activation_crop(
-                upsampled_act_img_j, # type:ignore
+                upsampled_act_img_j,  # type:ignore
                 percentile=percentile,
             )
 
@@ -239,12 +239,12 @@ def _update_prototypes_on_batch(
                     rescaled_act_img_j = rescaled_act_img_j / np.amax(
                         rescaled_act_img_j
                     )
-                    heatmap = cv2.applyColorMap( # type: ignore
-                        src=np.uint8(255 * rescaled_act_img_j), # type: ignore
-                        colormap=cv2.COLORMAP_JET, # type: ignore
-                    ) # type: ignore
+                    heatmap = cv2.applyColorMap(  # type: ignore
+                        src=np.uint8(255 * rescaled_act_img_j),  # type: ignore
+                        colormap=cv2.COLORMAP_JET,  # type: ignore
+                    )  # type: ignore
                     heatmap = np.float32(heatmap) / 255
-                    heatmap = heatmap[..., ::-1] # type: ignore
+                    heatmap = heatmap[..., ::-1]  # type: ignore
 
                     np.save(
                         os.path.join(
@@ -261,21 +261,24 @@ def _update_prototypes_on_batch(
                     )
 
     if class_specific:
-        del class_to_img_index_dict # type: ignore
+        del class_to_img_index_dict  # type: ignore
+
 
 def push_prototypes(
     variable_proto_config: "common_vp.ProtoTrainConfig",
-    data: "common_ht.DatasetSamples", # Data must be unnormalized in [0,1]
+    data: "common_ht.DatasetSamples",  # Data must be unnormalized in [0,1]
     model_ddp: Union["DDP", "layerwise.LayerwiseModel"],
     class_specific: bool = True,
-    preprocess_input_function=None, # normalize if needed
-    prototype_layer_stride:int = 1,
-    root_dir_for_saving_prototypes: Optional[str] = None, # if not None, prototypes will be saved here
-    epoch_number: int = 0, # if not provided, prototypes saved previously will be overwritten
+    preprocess_input_function=None,  # normalize if needed
+    prototype_layer_stride: int = 1,
+    root_dir_for_saving_prototypes: Optional[
+        str
+    ] = None,  # if not None, prototypes will be saved here
+    epoch_number: int = 0,  # if not provided, prototypes saved previously will be overwritten
     prototype_img_filename_prefix: Optional[str] = None,
     prototype_self_act_filename_prefix: Optional[str] = None,
     proto_bound_boxes_filename_prefix: Optional[str] = None,
-    save_prototype_class_identity: bool = True, # which class the prototype sample comes from
+    save_prototype_class_identity: bool = True,  # which class the prototype sample comes from
     prototype_activation_func_in_numpy=None,
     percentile: int = 95,
 ):
@@ -283,9 +286,7 @@ def push_prototypes(
     Push each prototype to the nearest patch in the training set
     """
     model_ddp.eval()
-    logging.info(
-        f"{util.get_ddp_msg()}Pushing..."
-    )
+    logging.info(f"{util.get_ddp_msg()}Pushing...")
     unwrapped_model = util.unwrap_model(model_ddp)
     unwrapped_model = cast("layerwise.LayerwiseModel", unwrapped_model)
     proto_layer = unwrapped_model.layers[-2]
@@ -301,7 +302,7 @@ def push_prototypes(
 
     # Search batch size equals to global size in Query dataset
     search_batch_size = data.cnn_samples.shape[0]
-    global_samples_dist = np.full((search_batch_size, n_prototypes), np.inf) # type: ignore
+    global_samples_dist = np.full((search_batch_size, n_prototypes), np.inf)  # type: ignore
 
     """
     `proto_rf_boxes` and `proto_bound_boxes` column:
@@ -342,14 +343,10 @@ def push_prototypes(
     num_classes = proto_layer.num_classes
 
     for push_iter in range(0, num_classes, search_batch_size):
-        cnn_samples = data.cnn_samples[
-            push_iter: push_iter+search_batch_size
-        ]
-        cnn_labels = data.cnn_labels[
-            push_iter: push_iter+search_batch_size
-        ]
+        cnn_samples = data.cnn_samples[push_iter : push_iter + search_batch_size]
+        cnn_labels = data.cnn_labels[push_iter : push_iter + search_batch_size]
         # `start_index_of_search_batch` keeps track of the index of the sample assigned to serve as prototype
-        start_index_of_search_batch = push_iter * search_batch_size # type: ignore
+        start_index_of_search_batch = push_iter * search_batch_size  # type: ignore
         _update_prototypes_on_batch(
             variable_proto_config,
             cnn_samples,
@@ -392,9 +389,7 @@ def push_prototypes(
             proto_bound_boxes,
         )
 
-    logging.info(
-        f"{util.get_ddp_msg()}Executing push ..."
-    )
+    logging.info(f"{util.get_ddp_msg()}Executing push ...")
     prototype_update = np.reshape(global_min_fmap_patches, tuple(prototype_shape))
     assert proto_layer.prototype_vectors is not None
     proto_layer.prototype_vectors.data.copy_(
@@ -408,10 +403,11 @@ def push_prototypes(
 
     # In the early stage, the model is still learning the prototypes.
     # When the epoch is >= 100 in the later stage, the prototypes will be fixed and no longer increase dynamically.
-    if epoch_number < variable_proto_config.push_start+variable_proto_config.push_freq*50:
-        logging.info(
-            f"{util.get_ddp_msg()}Step Updated: {epoch_number}"
-        )
+    if (
+        epoch_number
+        < variable_proto_config.push_start + variable_proto_config.push_freq * 50
+    ):
+        logging.info(f"{util.get_ddp_msg()}Step Updated: {epoch_number}")
 
         num_protos_class = proto_layer.prototype_ids_per_class
         output = np.full((global_samples_dist.shape[0], num_classes), np.inf)
@@ -427,11 +423,13 @@ def push_prototypes(
 
         # Compute Kurtosis
         kurt = kurtosis(output_class)
-        logging.info(
-            f"{util.get_ddp_msg()}Kurtosis: {kurt}"
-        )
+        logging.info(f"{util.get_ddp_msg()}Kurtosis: {kurt}")
         if kurt > 0:
-            if epoch_number < variable_proto_config.push_start+variable_proto_config.push_freq*30:
+            if (
+                epoch_number
+                < variable_proto_config.push_start
+                + variable_proto_config.push_freq * 30
+            ):
                 p_upper = np.percentile(output_class, 75)
             else:
                 p_upper = np.percentile(output_class, 90)
@@ -439,23 +437,17 @@ def push_prototypes(
             indices_classes = [
                 ind for ind in range(len(output_class)) if output_class[ind] > p_upper
             ]
-            logging.info(
-                f"{util.get_ddp_msg()}Indices_classes: {indices_classes}"
-            )
+            logging.info(f"{util.get_ddp_msg()}Indices_classes: {indices_classes}")
             for k in indices_classes:
                 proto_layer.num_prototypes += 1
 
-                prototype_ids_per_class = list(
-                    proto_layer.prototype_ids_per_class[k]
-                )
-                prototype_ids_per_class.append(
-                    int(proto_layer.num_prototypes)-1
-                )
+                prototype_ids_per_class = list(proto_layer.prototype_ids_per_class[k])
+                prototype_ids_per_class.append(int(proto_layer.num_prototypes) - 1)
                 proto_layer.prototype_ids_per_class[k] = prototype_ids_per_class
 
                 # [num_prototypes, num_channels, prototype_size, prototype_size]
                 p0, p1, p2, p3 = proto_layer.prototype_shape
-                proto_layer.prototype_shape = (p0+1, p1, p2, p3)
+                proto_layer.prototype_shape = (p0 + 1, p1, p2, p3)
 
                 second_tensor = torch.zeros(1, num_classes)
                 second_tensor[0, k] = 1
@@ -483,14 +475,13 @@ def push_prototypes(
 
             # Export
             np.save(
-                os.path.join(proto_epoch_dir, "prototype_class_identity.npy"), # type: ignore
+                os.path.join(proto_epoch_dir, "prototype_class_identity.npy"),  # type: ignore
                 update_prototype_class_identity,
             )
 
     end = time.time()
     logging.info(
-        f"{util.get_ddp_msg()}Push Time: {end-start}, "
-        f"update_kurt: {update_kurt}"
+        f"{util.get_ddp_msg()}Push Time: {end - start}, update_kurt: {update_kurt}"
     )
     return (
         update_kurt,

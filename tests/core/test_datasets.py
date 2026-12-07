@@ -23,7 +23,7 @@ def _make_data(
         dtype=np.float32,
     )
     # [0,1,..,num_labels, ..., 0,1,..,num_labels]
-    labels = np.array(list(range(num_labels))*repetitions, dtype=np.int32)
+    labels = np.array(list(range(num_labels)) * repetitions, dtype=np.int32)
     ds = datasets.HTDataset(samples, labels)
 
     dataset_info = common_ht.DatasetInfo(
@@ -45,26 +45,28 @@ def _make_data(
     )
 
 
-@pytest.fixture(params=[
-    {
-        "batch_size": 4,
-        "channels": 1,
-        "flows_shape": 16,
-        "num_labels": 4,
-    },
-    {
-        "batch_size": 10,
-        "channels": 3,
-        "flows_shape": 32,
-        "num_labels": 5,
-    },
-    {
-        "batch_size": 12,
-        "channels": 8,
-        "flows_shape": 64,
-        "num_labels": 6,
-    },
-])
+@pytest.fixture(
+    params=[
+        {
+            "batch_size": 4,
+            "channels": 1,
+            "flows_shape": 16,
+            "num_labels": 4,
+        },
+        {
+            "batch_size": 10,
+            "channels": 3,
+            "flows_shape": 32,
+            "num_labels": 5,
+        },
+        {
+            "batch_size": 12,
+            "channels": 8,
+            "flows_shape": 64,
+            "num_labels": 6,
+        },
+    ]
+)
 def data_params(request):
     return request.param
 
@@ -81,6 +83,7 @@ def test_make_numpy_data(data_params):
     assert list(data.keys()) == list(range(num_labels))
     for label in range(num_labels):
         assert len(data[label]) == samples_per_label
+
 
 def test_gen_get_batch(data_params):
     """Tests image and label generation in the `TaskGenerator`."""

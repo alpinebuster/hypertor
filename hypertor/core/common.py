@@ -6,8 +6,7 @@ import os
 import time
 import re
 
-from typing import cast, TYPE_CHECKING, Callable, Optional, \
-    Union
+from typing import cast, TYPE_CHECKING, Callable, Optional, Union
 
 from absl import flags, logging
 import torch
@@ -44,6 +43,7 @@ class TrainConfig:
 @dataclasses.dataclass
 class TrainState:
     """Model state."""
+
     model: Union["layerwise.LayerwiseModel", DDP]
     optimizer: torch.optim.Optimizer
     joint_optimizer: torch.optim.Optimizer
@@ -82,7 +82,8 @@ class TrainState:
 
             # With step_updated
             match_vp = re.match(
-                rf"{re.escape(self.checkpoint_suffix)}-(\d+)-(\d+)\.pt", file,
+                rf"{re.escape(self.checkpoint_suffix)}-(\d+)-(\d+)\.pt",
+                file,
             )
             # Only global_step
             match_gs = re.match(
@@ -92,7 +93,10 @@ class TrainState:
 
             if self.vp_state is not None and match_vp:
                 _gs, _step_updated = map(int, match_vp.groups())
-                if _gs < self.global_step and _step_updated == self.vp_state.step_updated:
+                if (
+                    _gs < self.global_step
+                    and _step_updated == self.vp_state.step_updated
+                ):
                     os.remove(os.path.join(self.checkpoint_dir, file))
             elif self.vp_state is None and match_gs:
                 _gs = int(match_gs.group(1))
@@ -115,18 +119,22 @@ class TrainState:
                 "prototype_ids_per_class": self.vp_state.prototype_ids_per_class,
             }
 
-        torch.save({
-            # Machines without a GPU can still use `torch.load` to load it
-            # No reliance on CUDA version
-            "model": {
-                k: v.detach().cpu()
-                for k, v in unwrapped_model.state_dict().items()
+        torch.save(
+            {
+                # Machines without a GPU can still use `torch.load` to load it
+                # No reliance on CUDA version
+                "model": {
+                    k: v.detach().cpu() for k, v in unwrapped_model.state_dict().items()
+                },
+                "optimizer": self.optimizer.state_dict(),
+                "scheduler": self.scheduler.state_dict()
+                if self.scheduler is not None
+                else None,
+                "global_step": self.global_step,
+                **vp_data,
             },
-            "optimizer": self.optimizer.state_dict(),
-            "scheduler": self.scheduler.state_dict() if self.scheduler is not None else None,
-            "global_step": self.global_step,
-            **vp_data,
-        }, path)
+            path,
+        )
 
     def load_latest(self) -> tuple[bool, str]:
         ckpt_path = util.latest_checkpoint(self.checkpoint_dir)
@@ -145,10 +153,12 @@ class TrainState:
         # Restore the states of variable prototype
         if self.vp_state is not None:
             self.vp_state.step_updated = int(data.get("step_updated", 0))
-            self.vp_state.prototype_shape = tuple(data.get(
-                "prototype_shape",
-                (0, 0, 0, 0),
-            ))
+            self.vp_state.prototype_shape = tuple(
+                data.get(
+                    "prototype_shape",
+                    (0, 0, 0, 0),
+                )
+            )
             self.vp_state.prototype_class_identity = data.get(
                 "prototype_class_identity",
                 torch.zeros(0, 0),
@@ -166,7 +176,7 @@ class OptimizerConfig:
     """Optimizer configuration."""
 
     learning_rate: float = 1e-3
-    learning_momentum: float = .9
+    learning_momentum: float = 0.9
     lr_decay_steps: int = 10000
     lr_decay_rate: float = 1.0
 
@@ -231,7 +241,7 @@ def _make_warmup_loss(
     assert FLAGS.warmup_steps > 0
     # The warmup time length corresponding to each head
     steps_per_stage = FLAGS.warmup_steps / num_heads
-    loss = torch.tensor(0., device=loss_prediction.device)
+    loss = torch.tensor(0.0, device=loss_prediction.device)
     weights = []
 
     _torch_ref = loss_heads[0]
@@ -251,11 +261,11 @@ def _make_warmup_loss(
 
     for stage, head_loss in enumerate(loss_heads):
         target_steps = stage * steps_per_stage_t
-        norm_step_dist = torch.abs(global_step_t-target_steps) / steps_per_stage_t
+        norm_step_dist = torch.abs(global_step_t - target_steps) / steps_per_stage_t
         # This weight starts at 0 and peaks reaching 1 at `target_steps`. It then
         # decays linearly to 0 and stays 0.
         # weight = max(0, 1-norm_step_dist)
-        weight = torch.clamp(1.-norm_step_dist, min=0.)
+        weight = torch.clamp(1.0 - norm_step_dist, min=0.0)
         weights.append(weight)
         loss += weight * head_loss
 
@@ -272,20 +282,21 @@ def _make_warmup_loss(
        - weight=1
     """
     target_steps = num_heads * steps_per_stage_t
-    norm_step_dist = 1. + (global_step_t-target_steps)/steps_per_stage_t
+    norm_step_dist = 1.0 + (global_step_t - target_steps) / steps_per_stage_t
     norm_step_dist = torch.relu(norm_step_dist)
-    weight = torch.clamp(norm_step_dist, max=1.)
+    weight = torch.clamp(norm_step_dist, max=1.0)
     weights.append(weight)
     loss += weight * loss_prediction
 
     return loss, weights
 
+
 def _make_loss(
-    labels: torch.Tensor, # [B,]
-    predictions: torch.Tensor, # [B, num_classes]
-    heads: list[torch.Tensor], # list[(B, num_classes)]
+    labels: torch.Tensor,  # [B,]
+    predictions: torch.Tensor,  # [B, num_classes]
+    heads: list[torch.Tensor],  # list[(B, num_classes)]
     global_step: int,
-    label_smoothing: float = 0.,
+    label_smoothing: float = 0.0,
 ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
     """Makes a full loss including head 'warmup' losses."""
     losses: list[torch.Tensor] = []
@@ -304,6 +315,7 @@ def _make_loss(
     loss, warmup_weights = _make_warmup_loss(losses[:-1], losses[-1], global_step)
     return loss, losses, warmup_weights
 
+
 def _calculate_loss(
     model_config: "common_ht.LayerwiseModelConfig",
     variable_proto_config: "common_vp.ProtoTrainConfig",
@@ -321,13 +333,14 @@ def _calculate_loss(
 
     labels = current_batch.cnn_labels.long()
     # Train accuracy
-    pred_labels = torch.argmax(predictions, dim=-1) # (B,)
+    pred_labels = torch.argmax(predictions, dim=-1)  # (B,)
 
     num_classes = predictions.size(-1)
+
     def _per_class_acc(pred, labels, num_classes):
         acc_dict = {}
         for c in range(num_classes):
-            mask = (labels == c)
+            mask = labels == c
             total = mask.sum()
 
             if total == 0:
@@ -339,6 +352,7 @@ def _calculate_loss(
             acc_dict[c] = acc
 
         return acc_dict
+
     acc_dict = _per_class_acc(pred_labels, labels, num_classes)
 
     def _acc(pred):
@@ -364,7 +378,7 @@ def _calculate_loss(
         total_loss += reg_losses
 
     shared_head_loss, shared_head_acc = unwrapped_model.shared_head_outputs.values()
-    if shared_head_loss is not None and model_config.shared_head_weight > 0.:
+    if shared_head_loss is not None and model_config.shared_head_weight > 0.0:
         weighted_head_loss = shared_head_loss * model_config.shared_head_weight
         total_loss += weighted_head_loss
 
@@ -372,13 +386,13 @@ def _calculate_loss(
         add_scalar_ddp("loss/weighted_shared_head_loss", weighted_head_loss)
 
     for head_id, acc in enumerate(head_accs):
-        add_scalar_ddp(f"accuracy/head-{head_id+1}", acc)
+        add_scalar_ddp(f"accuracy/head-{head_id + 1}", acc)
     for head_id, warmup_weight in enumerate(warmup_weights[:-1]):
-        add_scalar_ddp(f"warmup_weights/head-{head_id+1}", warmup_weight)
+        add_scalar_ddp(f"warmup_weights/head-{head_id + 1}", warmup_weight)
     if heads:
         add_scalar_ddp("warmup_weights/main", warmup_weights[-1])
 
-    if shared_head_acc is not None and model_config.shared_head_weight > 0.:
+    if shared_head_acc is not None and model_config.shared_head_weight > 0.0:
         add_scalar_ddp("accuracy/shared_head_accuracy", shared_head_acc[-1])
 
     # Variable prototype
@@ -400,9 +414,9 @@ def _calculate_loss(
             # The maximum difference per pixel is 1 (feature map normalized)
             # There are a total of C×H×W positions
             max_dist = (
-                p_layer.prototype_shape[1] * \
-                p_layer.prototype_shape[2] * \
-                p_layer.prototype_shape[3]
+                p_layer.prototype_shape[1]
+                * p_layer.prototype_shape[2]
+                * p_layer.prototype_shape[3]
             )
 
             # Calculate cluster cost
@@ -417,7 +431,7 @@ def _calculate_loss(
             # The larger the score in the similarity style, the better,
             # so the distance must be reversed
             inverted_distances, _ = torch.max(
-                (max_dist-min_distances) * p_of_correct_class,
+                (max_dist - min_distances) * p_of_correct_class,
                 dim=1,
             )
             cluster_cost = torch.mean(max_dist - inverted_distances)
@@ -426,12 +440,10 @@ def _calculate_loss(
             # Calculate separation cost
             p_of_wrong_class = 1 - p_of_correct_class
             inverted_dists_to_nontarget_p, _ = torch.max(
-                (max_dist-min_distances) * p_of_wrong_class,
+                (max_dist - min_distances) * p_of_wrong_class,
                 dim=1,
             )
-            separation_cost = torch.mean(
-                max_dist - inverted_dists_to_nontarget_p
-            )
+            separation_cost = torch.mean(max_dist - inverted_dists_to_nontarget_p)
             add_scalar_ddp("loss/separation_cost", separation_cost)
 
             # Calculate avg cluster cost
@@ -451,7 +463,7 @@ def _calculate_loss(
             if model_config.use_l_mask:
                 # Punish the connections of the prototype to **incorrect** categories by using L2 regularization to make the cross-category connections -> 0
                 # Preserve the connections of the prototype to **correct** categories (without punishing)
-                # 
+                #
                 # p_class_identity -> [num_prototypes, num_classes] -> [num_classes, num_prototypes]
                 l2_mask = 1 - torch.t(p_class_identity).cuda()
                 # last_linear_weight -> [num_prototypes, num_classes] -> [num_classes, num_prototypes]
@@ -504,7 +516,9 @@ def _calculate_loss(
                 total_loss = total_loss + 0.8 * cluster_cost + 1e-3 * l21 + 1e-4 * l22
 
         assert p_layer.cached_prototype_vectors is not None
-        cached_p = p_layer.cached_prototype_vectors.view(p_layer.num_prototypes, -1).cpu()
+        cached_p = p_layer.cached_prototype_vectors.view(
+            p_layer.num_prototypes, -1
+        ).cpu()
         with torch.no_grad():
             p_pair_dist = list_of_distances(cached_p, cached_p)
             p_avg_pair_dist = p_pair_dist[
@@ -517,6 +531,7 @@ def _calculate_loss(
     state.small_summaries["loss/total_loss"] = total_loss
     return total_loss, acc_dict
 
+
 def train(
     train_config: TrainConfig,
     model_config: "common_ht.LayerwiseModelConfig",
@@ -525,7 +540,7 @@ def train(
     state: TrainState,
     batch_provider: tuple[
         Callable[[], "common_ht.DatasetSamples"],
-        Callable[[], "common_ht.DatasetSamples"]
+        Callable[[], "common_ht.DatasetSamples"],
     ],
 ) -> tuple[
     bool,
@@ -549,7 +564,9 @@ def train(
                 ...
             }
     """
-    assert state.summary_writer is not None, "Must run `common.init_training(state)` before start training!"
+    assert state.summary_writer is not None, (
+        "Must run `common.init_training(state)` before start training!"
+    )
 
     local_rank = None
     global_rank = None
@@ -557,7 +574,9 @@ def train(
     if FLAGS.use_ddp:
         local_rank = int(os.environ["LOCAL_RANK"])
         global_rank = dist.get_rank()
-        device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+        device = torch.device(
+            f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
+        )
     state.model = state.model.to(device)
     if not FLAGS.use_ddp or global_rank == 0:
         for name, param in state.model.named_parameters():
@@ -585,7 +604,7 @@ def train(
             state.model,
             device_ids=[local_rank],
             output_device=local_rank,
-            find_unused_parameters=True, # Speed up
+            find_unused_parameters=True,  # Speed up
         )
         state.optimizer, state.scheduler = util.make_optimizer(
             train_config,
@@ -604,7 +623,7 @@ def train(
     p_ids_per_class = None
 
     starting_time = time.time()
-    while state.global_step <= train_config.train_steps-step_updated:
+    while state.global_step <= train_config.train_steps - step_updated:
         if state.vp_state is not None:
             writer_name = f"train-{step_updated}"
         else:
@@ -642,7 +661,9 @@ def train(
                 enable_fe_dropout=True,
                 only_shared_feature=True,
             )
-            shared_head_loss, shared_head_acc = unwrapped_model.shared_head_outputs.values()
+            shared_head_loss, shared_head_acc = (
+                unwrapped_model.shared_head_outputs.values()
+            )
             assert shared_head_loss is not None and shared_head_acc is not None
             total_loss = shared_head_loss
 
@@ -650,9 +671,7 @@ def train(
             state.small_summaries["accuracy/shared_head_accuracy"] = shared_head_acc
         else:
             if model_config.use_variable_proto:
-                if (
-                    state.global_step >= variable_proto_config.push_warmup_steps
-                ):
+                if state.global_step >= variable_proto_config.push_warmup_steps:
                     unwrapped_model.joint()
                 else:
                     unwrapped_model.warm()
@@ -675,14 +694,15 @@ def train(
                 predictions,
                 add_scalar_ddp,
             )
-            if (
-                (state.global_step-start_step) % 100 == 1 and
-                (not FLAGS.use_ddp or global_rank == 0)
+            if (state.global_step - start_step) % 100 == 1 and (
+                not FLAGS.use_ddp or global_rank == 0
             ):
                 per_class_acc_msg = " | ".join(
                     [f"class_{k}: {v.item():.4f}" for k, v in acc_dict.items()]
                 )
-                logging.info(f"{util.get_ddp_msg()} per_class_acc: {per_class_acc_msg}\n")
+                logging.info(
+                    f"{util.get_ddp_msg()} per_class_acc: {per_class_acc_msg}\n"
+                )
 
         # if not model_config.use_variable_proto:
         state.optimizer.zero_grad()
@@ -711,12 +731,11 @@ def train(
         # Push prototype
         if model_config.use_variable_proto:
             push_epochs = [
-                i for i in range(train_config.train_steps)
+                i
+                for i in range(train_config.train_steps)
                 if i % variable_proto_config.push_freq == 0
             ]
-            if (
-                state.global_step >= variable_proto_config.push_start
-            ) and (
+            if (state.global_step >= variable_proto_config.push_start) and (
                 state.global_step in push_epochs
             ):
                 assert state.vp_state is not None
@@ -730,8 +749,10 @@ def train(
                     train_batch,
                     model_ddp=state.model,
                     prototype_layer_stride=1,
-                    root_dir_for_saving_prototypes=os.path.join(state.checkpoint_dir, "prototypes"),
-                    epoch_number=step_updated+state.global_step,
+                    root_dir_for_saving_prototypes=os.path.join(
+                        state.checkpoint_dir, "prototypes"
+                    ),
+                    epoch_number=step_updated + state.global_step,
                     prototype_img_filename_prefix="prototype-img",
                     prototype_self_act_filename_prefix="prototype-self-act",
                     proto_bound_boxes_filename_prefix="bb",
@@ -763,7 +784,7 @@ def train(
                 if p_layer.prototype_activation_func != "linear":
                     unwrapped_model.last_only()
 
-                    for i in range(1, variable_proto_config.push_last_steps+1):
+                    for i in range(1, variable_proto_config.push_last_steps + 1):
                         logging.info(f"Last Only Iteration: {i}")
                         lastp_batch = batch_provider[0]()
                         lastp_batch.to(device)
@@ -786,14 +807,18 @@ def train(
                             lastp_predictions,
                             add_scalar_ddp,
                         )
-                        if (
-                            (state.global_step-start_step) % 100 == 1 and
-                            (not FLAGS.use_ddp or global_rank == 0)
+                        if (state.global_step - start_step) % 100 == 1 and (
+                            not FLAGS.use_ddp or global_rank == 0
                         ):
                             lastp_per_class_acc_msg = " | ".join(
-                                [f"class_{k}: {v.item():.4f}" for k, v in lastp_acc_dict.items()]
+                                [
+                                    f"class_{k}: {v.item():.4f}"
+                                    for k, v in lastp_acc_dict.items()
+                                ]
                             )
-                            logging.info(f"{util.get_ddp_msg()} lastp_per_class_acc: {lastp_per_class_acc_msg}\n")
+                            logging.info(
+                                f"{util.get_ddp_msg()} lastp_per_class_acc: {lastp_per_class_acc_msg}\n"
+                            )
 
                         state.optimizer.zero_grad()
                         lastp_total_loss.backward()
@@ -812,27 +837,23 @@ def train(
                 )
             test_pred_labels = torch.argmax(test_predictions, dim=-1)
             test_accuracy = (
-                (test_pred_labels == test_batch.cnn_labels)
-                .float()
-                .sum()
-                / train_batch.cnn_labels.numel()
-            )
+                test_pred_labels == test_batch.cnn_labels
+            ).float().sum() / train_batch.cnn_labels.numel()
             state.small_summaries["accuracy/test_accuracy"] = test_accuracy
 
-        if (
-            (state.global_step-start_step) % 100 == 1 and
-            (not FLAGS.use_ddp or global_rank == 0)
+        if (state.global_step - start_step) % 100 == 1 and (
+            not FLAGS.use_ddp or global_rank == 0
         ):
             logging.info(
                 f"{util.get_ddp_msg()}"
                 f"Step: {state.global_step}, "
-                f"Time Per Step: {(time.time()-starting_time) / (state.global_step-start_step)}, "
+                f"Time Per Step: {(time.time() - starting_time) / (state.global_step - start_step)}, "
                 f"Push Step Updated: {step_updated}"
             )
 
         if (
-            train_config.steps_between_saves > 0 and
-            state.global_step % train_config.steps_between_saves == 0
+            train_config.steps_between_saves > 0
+            and state.global_step % train_config.steps_between_saves == 0
         ):
             if not update_kurt:
                 state.save()
@@ -875,5 +896,7 @@ def init_training(state: TrainState, updating_vp: bool = False) -> bool:
     if not restored:
         logging.info(f"{util.get_ddp_msg()}No checkpoint found.")
     else:
-        logging.info(f"{util.get_ddp_msg()}Restored from {ckpt_path}, step {state.global_step}")
+        logging.info(
+            f"{util.get_ddp_msg()}Restored from {ckpt_path}, step {state.global_step}"
+        )
     return restored

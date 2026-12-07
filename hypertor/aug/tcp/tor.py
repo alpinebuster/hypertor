@@ -26,18 +26,19 @@ class TCPAugmentationConfig:
 
     # random.random() > random.random()*max_rate
     # X ~ Uniform(a, b) -> E[X]=(a+b)/2 -> E[X]=E[X]/2
-    max_rate: float = 0.365 # 0.404
-    max_rtt: float = 0.011 # seconds
+    max_rate: float = 0.365  # 0.404
+    max_rtt: float = 0.011  # seconds
     mss: int = 1460
     seed: Optional[int] = None
-    anomaly_delay: float = 0.3 # 300 ms, normal RTT: 10-50 ms, peak RTT: 150-300+ ms
-    loc: float = 6e-06 # 6 μs
-    scale: float = 0.012 # 12 ms
+    anomaly_delay: float = 0.3  # 300 ms, normal RTT: 10-50 ms, peak RTT: 150-300+ ms
+    loc: float = 6e-06  # 6 μs
+    scale: float = 0.012  # 12 ms
     target_seq_len: int = 100
     drop_seq_len: int = 3
     num_newold_flows: int = 1
     simulation_seeds: tuple[int, int] = (2000, 2026)
     simulation_samples_perclass: int = 6
+
 
 def make_tcp_augmentation_config():
     return TCPAugmentationConfig(
@@ -109,17 +110,19 @@ class TCPSequenceSimulator:
 
         if labels is not None:
             self.len = len(labels)
-        self.labels = labels # [num_samples,]
-        self.data = data # [num_samples, num_features, seq_len] or [all_classes, all_samples, F, C, T]
+        self.labels = labels  # [num_samples,]
+        self.data = data  # [num_samples, num_features, seq_len] or [all_classes, all_samples, F, C, T]
 
         self.delays: Optional[list[float]] = None
         self.relative_send_times: Optional[list[float]] = None
 
-    def random_delay_distribution(self, seq_length: int) -> tuple[list[float], list[float]]:
+    def random_delay_distribution(
+        self, seq_length: int
+    ) -> tuple[list[float], list[float]]:
         delays: list[float] = []
 
         while len(delays) < seq_length:
-            t = random.random() # Uniform distribution: [0.0, 1.0) in seconds
+            t = random.random()  # Uniform distribution: [0.0, 1.0) in seconds
 
             if t < 0.1:
                 delays.append(self.anomaly_delay)
@@ -166,7 +169,9 @@ class TCPSequenceSimulator:
         res.append(seq_t.pop(0))
 
         # In seconds
-        self.delays, self.relative_send_times = self.random_delay_distribution(len(seq_t))
+        self.delays, self.relative_send_times = self.random_delay_distribution(
+            len(seq_t)
+        )
         assert self.delays is not None
         delay_iter = iter(self.delays)
         time_offset_usec = 0
@@ -194,7 +199,7 @@ class TCPSequenceSimulator:
                     buf -= mss
 
                     # Send MSS-sized packet
-                    to_send = pkt.copy() # copy packet's features
+                    to_send = pkt.copy()  # copy packet's features
                     to_send[1] = mss  # set length to MSS
 
                     # Simulate the sending delay of duplication
@@ -276,7 +281,7 @@ class TCPSequenceSimulator:
                 res.append(dup_pkt)
 
                 dup_count += 1
-                cur_rate *= .5
+                cur_rate *= 0.5
 
         return np.array(res).T
 
@@ -287,11 +292,12 @@ class TCPSequenceSimulator:
         :param in_seq: [num_features, seq_len] -> Example feature: [1, 2, 3, 4, 5]
         :return: e.g., [1, 3, 5, 2, 4], [1, 2, 4, 3, 5] or [1, 3, 2, 4, 5], etc.
         """
+
         def _generate_shifted_indices(max_rate, seq_len: int) -> list[int]:
             indices = list(range(seq_len))
 
             res = [indices.pop(0)]  # always keep first
-            shift_rate = random.random()*max_rate
+            shift_rate = random.random() * max_rate
 
             while indices:
                 for i in range(len(indices)):
@@ -336,14 +342,13 @@ class TCPSequenceSimulator:
         ops = [
             (self.simulate_packet_shift, self.aug_config.simulate_packet_shift),
             (self.simulate_packet_loss, self.aug_config.simulate_packet_loss),
-            (self.simulate_packet_duplication, self.aug_config.simulate_packet_duplication),
+            (
+                self.simulate_packet_duplication,
+                self.aug_config.simulate_packet_duplication,
+            ),
         ]
         # Keep only enabled operations
-        enabled_ops = [
-            func
-            for func, enabled in ops
-            if enabled
-        ]
+        enabled_ops = [func for func, enabled in ops if enabled]
         # Shuffle order
         random.shuffle(enabled_ops)
         # Apply in random order
@@ -358,23 +363,27 @@ class TCPSequenceSimulator:
 
         if current_seq_len > self.target_seq_len:
             # If it's too long, cut it out first
-            seq_x = seq_x[:, :self.target_seq_len]
+            seq_x = seq_x[:, : self.target_seq_len]
         else:
             # Pad to the specified length
-            pad_width = ((0, 0), (0, self.target_seq_len-current_seq_len))
-            seq_x = np.pad(seq_x, pad_width=pad_width, mode='constant', constant_values=0)
+            pad_width = ((0, 0), (0, self.target_seq_len - current_seq_len))
+            seq_x = np.pad(
+                seq_x, pad_width=pad_width, mode="constant", constant_values=0
+            )
 
         return seq_x
 
 
 if __name__ == "__main__":
-    base_features = np.array([
-        [1, -1, 1, 1, 1, 1, -1], # pkt_dir_seq
-        [1200, 1190, 1180, 1170, 1160, 1150, 1140], # pkt_len_seq
-        [0, 115135, 115158, 115177, 115359, 233595, 233616], # pkt_usec_seq
-        # ...
-    ])
-    features = np.stack([base_features, base_features+1000], axis=0)
+    base_features = np.array(
+        [
+            [1, -1, 1, 1, 1, 1, -1],  # pkt_dir_seq
+            [1200, 1190, 1180, 1170, 1160, 1150, 1140],  # pkt_len_seq
+            [0, 115135, 115158, 115177, 115359, 233595, 233616],  # pkt_usec_seq
+            # ...
+        ]
+    )
+    features = np.stack([base_features, base_features + 1000], axis=0)
     args = {
         "simulate_nagle": True,
         "simulate_packet_shift": False,
@@ -384,7 +393,7 @@ if __name__ == "__main__":
         "max_rtt": 0.011,
         "target_seq_len": 30,
     }
-    config = TCPAugmentationConfig(seed=None, **args) # type: ignore
+    config = TCPAugmentationConfig(seed=None, **args)  # type: ignore
     simulator = TCPSequenceSimulator(config, features)
     assert simulator.data is not None
     res = simulator.augment_tcp_sequence(simulator.data[0])

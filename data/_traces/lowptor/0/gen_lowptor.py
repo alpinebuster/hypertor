@@ -11,11 +11,7 @@ from datetime import datetime
 from threading import Thread, Event
 
 
-####################################################
 # Utilities
-####################################################
-
-
 def run(cmd: list[str], check=True, shell=False, silent=True):
     print(f"[CMD] {cmd}")
     if silent:
@@ -51,11 +47,7 @@ def is_root() -> bool:
     return os.geteuid() == 0
 
 
-####################################################
 # Argument parsing
-####################################################
-
-
 if not is_root():
     print("Please run as root: sudo python3 gen_lowptor.py")
     sys.exit(1)
@@ -73,11 +65,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 OUTPUT_BASE_DIR = normalize_path(args.o, SCRIPT_DIR)
 
 
-####################################################
 # Logging
-####################################################
-
-
 class Tee:
     def __init__(self, *files):
         self.files = files
@@ -104,11 +92,7 @@ sys.stderr = Tee(orig_stderr, log_f)
 print(f"[INFO] Log file: {logfile}")
 
 
-####################################################
 # Check dependencies
-####################################################
-
-
 INSTALL_SCRIPT = SCRIPT_DIR / "install_deps.sh"
 missing_tools = [tool for tool in ["tcpreplay", "tcpdump", "ip"] if not which(tool)]
 if missing_tools:
@@ -133,11 +117,7 @@ if missing_tools:
 print("[INFO] All dependencies are installed")
 
 
-####################################################
 # Dataset paths
-####################################################
-
-
 if args.d == "cicdarknet":
     TOR_PCAP_DIR = SCRIPT_DIR / "ISCX-Tor-NonTor-2017" / "Tor"
 elif args.d == "tcub":
@@ -170,22 +150,14 @@ for f in NON_TOR_FILES:
     print(f"  {f}")
 
 
-####################################################
 # Bandwidth
-####################################################
-
-
 TOR_MBPS = args.m * args.r
 OTHER_MBPS = args.m * (1 - args.r)
 
 print(f"[INFO] TOR_MBPS={TOR_MBPS:.4f}, OTHER_MBPS={OTHER_MBPS:.4f}")
 
 
-####################################################
 # veth setup
-####################################################
-
-
 def ensure_veth():
     if subprocess.run(
         ["ip", "link", "show", "veth_tcpreplay"],
@@ -217,11 +189,7 @@ def cleanup_veth():
 ensure_veth()
 
 
-####################################################
 # Main loop
-####################################################
-
-
 TOR_CLASS_PATTERNS = {
     "browsing": ["browsing_*.pcap"],
     "chat": ["chat_*.pcap"],
@@ -376,11 +344,7 @@ for cls, patterns in TOR_CLASS_PATTERNS.items():
     time.sleep(2)
 
 
-####################################################
 # Cleanup
-####################################################
-
-
 print("[CLEANUP] killing leftover processes")
 subprocess.run(["sudo", "pkill", "-TERM", "tcpreplay"], check=False)
 subprocess.run(["sudo", "pkill", "-INT", "tcpdump"], check=False)

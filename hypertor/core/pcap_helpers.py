@@ -18,6 +18,7 @@ class PacketDirection(Enum):
     """Packet Direction creates an enumeration with the constant values \
     `UPSTREAM` and `DOWNSTREAM` for the direction of the packets.
     """
+
     UPSTREAM = auto()
     DOWNSTREAM = auto()
 
@@ -193,11 +194,7 @@ def get_sign(curr_flow, pkt_num_threshold: int = 30) -> list:
 
     for idx, pkt in enumerate(curr_flow):
         if idx < pkt_num_threshold:
-            sign_pkt_list.append(
-                1
-                if pkt.direction == PacketDirection.UPSTREAM
-                else -1
-            )
+            sign_pkt_list.append(1 if pkt.direction == PacketDirection.UPSTREAM else -1)
         else:
             break
 
@@ -222,9 +219,7 @@ def get_sign_pktlength(curr_flow, pkt_num: int = 30) -> list:
     for idx, pkt in enumerate(curr_flow):
         if idx < pkt_num:
             sign_pkt_length_list.append(
-                len(pkt)
-                if pkt.direction == PacketDirection.UPSTREAM
-                else -len(pkt)
+                len(pkt) if pkt.direction == PacketDirection.UPSTREAM else -len(pkt)
             )
         else:
             break
@@ -242,7 +237,7 @@ def get_sign_inter_iat(
     # The first value, 0, is used for padding to the length of the flow
     iats_up: List[float] = []
     iats_down: List[float] = []
-    iats_global: List[float] = [0.]
+    iats_global: List[float] = [0.0]
 
     for idx, pkt in enumerate(curr_flow):
         if idx < pkt_num_threshold:
@@ -252,10 +247,10 @@ def get_sign_inter_iat(
             # print(f"pkt.direction: {pkt.direction}")
             if pkt.direction == PacketDirection.UPSTREAM:
                 pkts_up.append(pkt.time)
-                pkts_down.append(0.)
+                pkts_down.append(0.0)
             else:
                 pkts_down.append(pkt.time)
-                pkts_up.append(0.)
+                pkts_up.append(0.0)
 
     iats_up = get_inter_diff_by_stream(pkts_up)
     iats_down = get_inter_diff_by_stream(pkts_down)
@@ -274,7 +269,7 @@ def get_sign_inter_payload_diff(
     # The first value, 0, is used for padding to the length of the flow
     pdiff_up: List[float] = []
     pdiff_down: List[float] = []
-    pdiff_global: List[float] = [0.]
+    pdiff_global: List[float] = [0.0]
 
     for idx, pkt in enumerate(curr_flow):
         if idx < pkt_num_threshold:
@@ -282,10 +277,10 @@ def get_sign_inter_payload_diff(
 
             if pkt.direction == PacketDirection.UPSTREAM:
                 pkts_up.append(len(pkt))
-                pkts_down.append(0.)
+                pkts_down.append(0.0)
             else:
                 pkts_down.append(len(pkt))
-                pkts_up.append(0.)
+                pkts_up.append(0.0)
 
     pdiff_up = get_inter_diff_by_stream(pkts_up)
     pdiff_down = get_inter_diff_by_stream(pkts_down)

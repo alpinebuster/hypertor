@@ -38,15 +38,21 @@ def maxpool_model(
                 head_builder=LogitsLayer,
                 **conv_args,
             ),
-            VariableProtoLayer(name=f"layer_{num_layers+1}", model_config=model_config),
-            ProtoLogitsLayer(name=f"layer_{num_layers+2}", model_config=model_config),
+            VariableProtoLayer(
+                name=f"layer_{num_layers + 1}", model_config=model_config
+            ),
+            ProtoLogitsLayer(name=f"layer_{num_layers + 2}", model_config=model_config),
         ]
     else:
         layers += [
             ConvLayer(name=f"layer_{num_layers}", **conv_args),
-            FlattenLogitsLayer(name=f"layer_{num_layers+1}", model_config=model_config),
+            FlattenLogitsLayer(
+                name=f"layer_{num_layers + 1}", model_config=model_config
+            ),
         ]
-    return layerwise.LayerwiseModel(layers=layers, model_config=model_config, dataset=dataset)
+    return layerwise.LayerwiseModel(
+        layers=layers, model_config=model_config, dataset=dataset
+    )
 
 
 def avgpool_model(
@@ -72,15 +78,19 @@ def avgpool_model(
                 head_builder=LogitsLayer,
                 model_config=model_config,
             ),
-            VariableProtoLayer(name=f"layer_{num_layers+1}", model_config=model_config),
-            ProtoLogitsLayer(name=f"layer_{num_layers+2}", model_config=model_config),
+            VariableProtoLayer(
+                name=f"layer_{num_layers + 1}", model_config=model_config
+            ),
+            ProtoLogitsLayer(name=f"layer_{num_layers + 2}", model_config=model_config),
         ]
     else:
         layers += [
             ConvLayer(name=f"layer_{num_layers}", model_config=model_config),
-            LogitsLayer(name=f"layer_{num_layers+1}", model_config=model_config),
+            LogitsLayer(name=f"layer_{num_layers + 1}", model_config=model_config),
         ]
-    return layerwise.LayerwiseModel(layers=layers, model_config=model_config, dataset=dataset)
+    return layerwise.LayerwiseModel(
+        layers=layers, model_config=model_config, dataset=dataset
+    )
 
 
 def register():

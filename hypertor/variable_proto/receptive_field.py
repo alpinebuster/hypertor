@@ -11,7 +11,7 @@ def _compute_layer_rf_info_2d(
     rf_h = _compute_layer_rf_info(
         layer_filter_size=(layer_filter_size[0], layer_filter_size[0]),
         layer_stride=(layer_stride[0], layer_stride[0]),
-        layer_padding=(layer_padding[0], layer_padding[0]), # type: ignore
+        layer_padding=(layer_padding[0], layer_padding[0]),  # type: ignore
         previous_layer_rf_info=[
             previous_layer_rf_info["n_h"],
             previous_layer_rf_info["j_h"],
@@ -22,7 +22,7 @@ def _compute_layer_rf_info_2d(
     rf_w = _compute_layer_rf_info(
         layer_filter_size=(layer_filter_size[1], layer_filter_size[1]),
         layer_stride=(layer_stride[1], layer_stride[1]),
-        layer_padding=(layer_padding[1], layer_padding[1]), # type: ignore
+        layer_padding=(layer_padding[1], layer_padding[1]),  # type: ignore
         previous_layer_rf_info=[
             previous_layer_rf_info["n_w"],
             previous_layer_rf_info["j_w"],
@@ -41,6 +41,7 @@ def _compute_layer_rf_info_2d(
         "start_h": rf_h[3],
         "start_w": rf_w[3],
     }
+
 
 def _compute_layer_rf_info(
     layer_filter_size: tuple[int, int],
@@ -83,8 +84,9 @@ def _compute_layer_rf_info(
 
     return [n_out, j_out, r_out, start_out]
 
+
 def compute_proto_layer_rf_info(
-    input_size: tuple[int, int], # [h, w]
+    input_size: tuple[int, int],  # [h, w]
     layer_filter_sizes: list[tuple[int, int]],
     layer_strides: list[tuple[int, int]],
     layer_paddings: list[tuple[str, str]],
@@ -199,6 +201,7 @@ def _compute_rf_protoL_at_spatial_location(
         rf_start_width_index,
         rf_end_width_index,
     ]
+
 
 def compute_rf_prototype(
     size: int,

@@ -8,7 +8,7 @@ flags.DEFINE_integer("push_start", 10000, "Steps to start pushing prototypes.")
 flags.DEFINE_integer("push_last_steps", 2000, "Steps to train last layer only.")
 flags.DEFINE_integer(
     "push_warmup_steps",
-    3000, 
+    3000,
     "Number of steps for the warmup of prototype pushing (0 disables warmup).",
 )
 
@@ -18,13 +18,21 @@ flags.DEFINE_float("lr_last_layer", 1e-3, "Learning rate for last layer.")
 flags.DEFINE_float("lr_proto_layer", 3e-4, "Learning rate for prototype layer.")
 # NOTE: [1e-4, 3e-5]
 flags.DEFINE_float("lr_conv_layer", 5e-4, "Learning rate for convolution layer.")
-flags.DEFINE_integer("joint_lr_step_size", 100, "Step size of joint learning rate in joint training.")
-flags.DEFINE_float("joint_lr_gamma", 5e-1, "Allow the generator to move to a certain extent in joint training.")
+flags.DEFINE_integer(
+    "joint_lr_step_size", 100, "Step size of joint learning rate in joint training."
+)
+flags.DEFINE_float(
+    "joint_lr_gamma",
+    5e-1,
+    "Allow the generator to move to a certain extent in joint training.",
+)
 
 # Prototype parameters
 flags.DEFINE_integer("prototypes", 1, "Number of prototypes per class.")
 flags.DEFINE_list("prototype_size", ["1", "1"], "Prototype size as [height, width].")
-flags.DEFINE_string("prototype_activation_func", "log", "Activation function for prototype layers.")
+flags.DEFINE_string(
+    "prototype_activation_func", "log", "Activation function for prototype layers."
+)
 
 # Loss coefficients
 flags.DEFINE_float("coef_cross_entropy", 1.0, "Coefficient for cross-entropy loss.")

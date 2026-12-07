@@ -5,23 +5,31 @@ from collections import namedtuple
 import pytest
 import torch
 
-from hypertor.core.util import SimpleTransformerIO, \
-    SeparateTransformerIO, JointTransformerIO
+from hypertor.core.util import (
+    SimpleTransformerIO,
+    SeparateTransformerIO,
+    JointTransformerIO,
+)
 
-IOParams = namedtuple("IOParams", [
-    "batch_size",
-    "embedding_dim",
-    "num_weights",
-    "num_labels",
-    "flows_shape",
-])
+IOParams = namedtuple(
+    "IOParams",
+    [
+        "batch_size",
+        "embedding_dim",
+        "num_weights",
+        "num_labels",
+        "flows_shape",
+    ],
+)
 
 
-@pytest.fixture(params=[
-    (1, 4, 16, 4, 32),
-    (8, 8, 128, 6, 64),
-    (16, 16, 256, 8, 128),
-])
+@pytest.fixture(
+    params=[
+        (1, 4, 16, 4, 32),
+        (8, 8, 128, 6, 64),
+        (16, 16, 256, 8, 128),
+    ]
+)
 def transformer_io_params(request) -> IOParams:
     """
     Fixture for `*TransformerIO` test parameters.
@@ -30,6 +38,7 @@ def transformer_io_params(request) -> IOParams:
         batch_size, embedding_dim, num_weights, num_labels, flows_shape
     """
     return IOParams(*request.param)
+
 
 class TestUtil:
     """Tests for util.py (PyTorch version)."""
@@ -81,9 +90,7 @@ class TestUtil:
             embedding_dim=embedding_dim,
             weight_block_size=flows_shape**2,
         )
-        encoded: torch.Tensor = self._encode_samples(
-            batch_size, flows_shape, io
-        )
+        encoded: torch.Tensor = self._encode_samples(batch_size, flows_shape, io)
 
         assert encoded.shape == (
             batch_size,
@@ -113,9 +120,7 @@ class TestUtil:
             embedding_dim=embedding_dim,
             weight_block_size=flows_shape**2,
         )
-        encoded: torch.Tensor = self._encode_samples(
-            batch_size, flows_shape, io
-        )
+        encoded: torch.Tensor = self._encode_samples(batch_size, flows_shape, io)
 
         expected_shape: tuple[int, int] = (
             batch_size + num_weights,

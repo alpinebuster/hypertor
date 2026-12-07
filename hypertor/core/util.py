@@ -69,9 +69,9 @@ class _TransformerIO(nn.Module):
         self,
         num_labels: int,
         num_weights: int,
-        weight_block_size: int, # I_w
-        embedding_dim: int = 8, # D_l
-        weight_embedding_dim: Optional[int] = None, # D_w
+        weight_block_size: int,  # I_w
+        embedding_dim: int = 8,  # D_l
+        weight_embedding_dim: Optional[int] = None,  # D_w
     ):
         super().__init__()
 
@@ -179,8 +179,8 @@ class SimpleTransformerIO(_TransformerIO):
         weights: list[torch.Tensor] = []
 
         # Split transformer outputs into keys and values
-        weight_keys: torch.Tensor = embeddings[..., :self.weight_embedding_dim]
-        weight_values: torch.Tensor = embeddings[..., self.weight_embedding_dim:]
+        weight_keys: torch.Tensor = embeddings[..., : self.weight_embedding_dim]
+        weight_values: torch.Tensor = embeddings[..., self.weight_embedding_dim :]
         for weight_emb in self.weight_embs:
             """
             mixture[i] = softmax( Σ_j weight_emb[j] * weight_keys[i, j] )
@@ -229,7 +229,7 @@ class SeparateTransformerIO(SimpleTransformerIO):
         weights: list[torch.Tensor] = []
 
         for i in range(self.num_weights):
-            weights.append(embeddings[i, self.weight_embedding_dim:])
+            weights.append(embeddings[i, self.weight_embedding_dim :])
         return weights
 
 
@@ -263,12 +263,12 @@ class JointTransformerIO(_TransformerIO):
         weight_sequence: Union[list[torch.Tensor], torch.Tensor] = []
         sample_dim: int = samples_flat.shape[1]
         for i in range(self.num_weights):
-            weight_emb: torch.Tensor = self.weight_embs[i] # [D_w]
+            weight_emb: torch.Tensor = self.weight_embs[i]  # [D_w]
             zero_emb: torch.Tensor = torch.zeros(
                 sample_dim,
                 dtype=sequence.dtype,
                 device=sequence.device,
-            ) # [I_w]
+            )  # [I_w]
 
             weight_token: torch.Tensor = torch.cat([weight_emb, zero_emb], dim=-1)
             assert isinstance(weight_sequence, list)
@@ -305,7 +305,7 @@ class JointTransformerIO(_TransformerIO):
         """Generates weight patches from Transformer outputs."""
         weights: list[torch.Tensor] = []
         for i in range(self.num_weights):
-            weights.append(embeddings[i, self.weight_embedding_dim:])
+            weights.append(embeddings[i, self.weight_embedding_dim :])
         return weights
 
 
@@ -322,6 +322,7 @@ def _parse_label_spec(label_spec: str):
         else:
             raise ValueError("Wrong label specification format.")
     return labels
+
 
 def parse_dataset_spec(dataset_spec: str):
     """Parses the dataset specification."""
@@ -359,6 +360,7 @@ def _extract_checkpoint_step(s: str) -> int:
     stem = s.rsplit(".", 1)[0]
     return int(stem.rsplit("-", 1)[-1])
 
+
 def _find_latest_checkpoint_by_step(ckpt_dir: str) -> Optional[str]:
     """Find latest checkpoint in directory by step number."""
     all_checkpoints = glob.glob(os.path.join(ckpt_dir, "*-[0-9]*.pt"))
@@ -368,6 +370,7 @@ def _find_latest_checkpoint_by_step(ckpt_dir: str) -> Optional[str]:
     latest = max(all_checkpoints, key=_extract_checkpoint_step)
     return latest
 
+
 def _find_latest_checkpoint(ckpt_dir: str) -> Optional[str]:
     """Find latest checkpoint by file modification time."""
     all_checkpoints = glob.glob(os.path.join(ckpt_dir, "*-[0-9]*.pt"))
@@ -376,6 +379,7 @@ def _find_latest_checkpoint(ckpt_dir: str) -> Optional[str]:
         return None
 
     return max(all_checkpoints, key=os.path.getmtime)
+
 
 def latest_checkpoint(dir_or_checkpoint: str) -> Optional[str]:
     """
@@ -432,11 +436,7 @@ def load_variables(
         return dict(state_dict)
 
     # Only load the specified variable
-    return {
-        name: state_dict[name]
-        for name in var_list
-        if name in state_dict
-    }
+    return {name: state_dict[name] for name in var_list if name in state_dict}
 
 
 class MultiFileWriter:
@@ -593,10 +593,12 @@ def same_pad_2d(
 
 def print_gpu_detailed_info() -> None:
     logging.info("========== GPU / CUDA INFO ==========")
-    logging.info(f"CUDA_VISIBLE_DEVICES: {os.environ.get("CUDA_VISIBLE_DEVICES", "<ALL>")}")
+    logging.info(
+        f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', '<ALL>')}"
+    )
     logging.info(f"CUDA Available: {torch.cuda.is_available()}")
     logging.info(f"PyTorch Version: {torch.__version__}")
-    logging.info(f"PyTorch CUDA Version: {torch.version.cuda}") # type: ignore[attr-defined]
+    logging.info(f"PyTorch CUDA Version: {torch.version.cuda}")  # type: ignore[attr-defined]
 
     if not torch.cuda.is_available():
         logging.info("Running on CPU only")
@@ -661,10 +663,12 @@ def _ddp_reduce_scalar(tensor: torch.Tensor) -> float:
     t /= dist.get_world_size()
     return t.item()
 
+
 def add_scalar_ddp(name: str, value: torch.Tensor, add_scalar_fn):
     scalar = _ddp_reduce_scalar(value)
     if not FLAGS.use_ddp or dist.get_rank() == 0:
         add_scalar_fn(name, scalar)
+
 
 def add_scalars_ddp(values: dict[str, torch.Tensor], add_scalar_fn):
     for tag, tensor in values.items():
@@ -694,6 +698,7 @@ def make_optimizer(
     )
 
     total_steps = int(train_config.train_steps / 50)
+
     def lr_lambda(step):
         """
         lr
@@ -704,13 +709,15 @@ def make_optimizer(
            warmup        cosine decay
         """
         if step < optim_config.push_warmup_steps:
-            return step/optim_config.push_warmup_steps
-        progress = (step-optim_config.push_warmup_steps) / (total_steps-optim_config.push_warmup_steps)
-        return 0.5 * (1+math.cos(math.pi*progress))
+            return step / optim_config.push_warmup_steps
+        progress = (step - optim_config.push_warmup_steps) / (
+            total_steps - optim_config.push_warmup_steps
+        )
+        return 0.5 * (1 + math.cos(math.pi * progress))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
-        lr_lambda, # lr(step) = base_lr × lr_lambda(step)
+        lr_lambda,  # lr(step) = base_lr × lr_lambda(step)
     )
     return optimizer, scheduler
 
@@ -726,13 +733,13 @@ def dbg_ddp(tag, **tensors):
             shape = tuple(v.shape) if hasattr(v, "shape") else "no-shape"
             logging.info(
                 f"[DDP] rank={dist.get_rank()} >>> "
-                f"{tag} {k}: device={dev}, req_grad={req}, shape={shape}, dtype={getattr(v,'dtype',None)}"
+                f"{tag} {k}: device={dev}, req_grad={req}, shape={shape}, dtype={getattr(v, 'dtype', None)}"
             )
         except Exception as e:
             logging.info(
-                f"[DDP] rank={dist.get_rank()} >>> "
-                f"{tag} {k}: cannot inspect ({e})"
+                f"[DDP] rank={dist.get_rank()} >>> {tag} {k}: cannot inspect ({e})"
             )
+
 
 def normalize_absl_list(flows_shape: list[str]) -> tuple[int, int]:
     values = [int(v) for v in flows_shape]
@@ -742,6 +749,4 @@ def normalize_absl_list(flows_shape: list[str]) -> tuple[int, int]:
     elif len(values) >= 2:
         return (values[0], values[1])
     else:
-        raise ValueError(
-            f"`flows_shape` must have length 1 or 2+, got {values!r}"
-        )
+        raise ValueError(f"`flows_shape` must have length 1 or 2+, got {values!r}")

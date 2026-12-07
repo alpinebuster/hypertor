@@ -42,6 +42,7 @@ if __name__ == "__main__":
         --train_dataset=tcub \
         --data_pcap_dir=./data/_traces/_raw/darknet-dataset-2020/tor \
         --data_numpy_dir=./data/tcub/cache \
+        --pcap_label_map=./label_map.json \
         --num_samples_per_label=100 \
         --num_newold_flows=1 \
         --flows_shape=15,30 \

@@ -1,0 +1,18 @@
+{
+    "Browsing.pcap": 0,
+    "Chat.pcap": 1,
+    "Email.pcap": 2,
+    "FileTransfer.pcap": 3,
+    "FTP.pcap": 3,
+    "P2P.pcap": 4,
+    "Torrent.pcap": 4,
+    "Spotify.pcap": 5,
+    "Audio.pcap": 5,
+    "YouTube.pcap": 6,
+    "Vimeo.pcap": 6,
+    "Video.pcap": 6,
+    "VoIP.pcap": 7,
+    "torFacebook.pcap": null,
+    "torGoogle.pcap": null,
+    "torTwitter.pcap": null
+}

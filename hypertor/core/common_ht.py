@@ -82,50 +82,50 @@ class ModelConfig:
 
 class WeightAllocation(enum.Enum):
     """Type of the weight allocation by the Transformer.
-        e.g. For a kernel with size: [k_H, k_W, C_in, C_out] -> [3, 3, 2, 4]
+    e.g. For a kernel with size: [k_H, k_W, C_in, C_out] -> [3, 3, 2, 4]
 
-        1. Spatial
-          a) The Transformer outputs 9 embeddings (because of k_H*k_W -> 3*3):
-            E(0, 0), E(0, 1), ..., E(2, 2)
-          b) The length of each embedding is:
-            C_in * C_out = 2 * 4 = 8
-          c) Each embedding corresponds to:
-            E(i,j) → kernel[i, j, :, :]
-                |
-                V
-            kernel[0, 0, :, :] ← E(0, 0)
-            kernel[0, 1, :, :] ← E(0, 1)
-                ...
-            kernel[2, 2, :, :] ← E(2, 2)
-                |
-                V
-            ┌─────┬─────┬─────┐
-            │ E00 │ E01 │ E02 │
-            ├─────┼─────┼─────┤
-            │ E10 │ E11 │ E12 │
-            ├─────┼─────┼─────┤
-            │ E20 │ E21 │ E22 │
-            └─────┴─────┴─────┘
+    1. Spatial
+      a) The Transformer outputs 9 embeddings (because of k_H*k_W -> 3*3):
+        E(0, 0), E(0, 1), ..., E(2, 2)
+      b) The length of each embedding is:
+        C_in * C_out = 2 * 4 = 8
+      c) Each embedding corresponds to:
+        E(i,j) → kernel[i, j, :, :]
+            |
+            V
+        kernel[0, 0, :, :] ← E(0, 0)
+        kernel[0, 1, :, :] ← E(0, 1)
+            ...
+        kernel[2, 2, :, :] ← E(2, 2)
+            |
+            V
+        ┌─────┬─────┬─────┐
+        │ E00 │ E01 │ E02 │
+        ├─────┼─────┼─────┤
+        │ E10 │ E11 │ E12 │
+        ├─────┼─────┼─────┤
+        │ E20 │ E21 │ E22 │
+        └─────┴─────┴─────┘
 
-        2. Output Channel
-          a) The Transformer outputs 4 embeddings (because C_out = 4)
-            E_0, E_1, E_2, E_3
-          b) The length of each embedding is:
-            length = k_H * k_W * C_in = 3 * 3 * 2 = 18
-          c) Each embedding corresponds to:
-            E_out → kernel[C_out, :, :, :]
-                |
-                V
-            kernel[0, :, :, :] ← E_0
-            kernel[1, :, :, :] ← E_1
-            kernel[2, :, :, :] ← E_2
-            kernel[3, :, :, :] ← E_3
-                |
-                V
-            Filter 0 ← E_0
-            Filter 1 ← E_1
-            Filter 2 ← E_2
-            Filter 3 ← E_3
+    2. Output Channel
+      a) The Transformer outputs 4 embeddings (because C_out = 4)
+        E_0, E_1, E_2, E_3
+      b) The length of each embedding is:
+        length = k_H * k_W * C_in = 3 * 3 * 2 = 18
+      c) Each embedding corresponds to:
+        E_out → kernel[C_out, :, :, :]
+            |
+            V
+        kernel[0, :, :, :] ← E_0
+        kernel[1, :, :, :] ← E_1
+        kernel[2, :, :, :] ← E_2
+        kernel[3, :, :, :] ← E_3
+            |
+            V
+        Filter 0 ← E_0
+        Filter 1 ← E_1
+        Filter 2 ← E_2
+        Filter 3 ← E_3
     """
 
     SPATIAL = 1
@@ -144,7 +144,7 @@ class LayerwiseModelConfig(ModelConfig):
     shared_input_dim: int = 3
     shared_features_dim: int = 32
     shared_feature_extractor_padding: str = "valid"
-    label_smoothing: float = 0.
+    label_smoothing: float = 0.0
     number_of_trained_cnn_layers: int = 0
     # By default, the logits feature extractor is identical to the convolutional
     # layer feature extractor (typically, based on one or two convolutions applied
@@ -189,7 +189,9 @@ class LayerwiseModelConfig(ModelConfig):
     use_class_specific: bool = True
     prototype_shape: tuple[int, int, int, int] = (0, 0, 0, 0)
     prototype_class_identity: torch.Tensor = torch.zeros(0, 0)
-    prototype_ids_per_class: dict[int, list[int]] = dataclasses.field(default_factory=dict)
+    prototype_ids_per_class: dict[int, list[int]] = dataclasses.field(
+        default_factory=dict
+    )
     proto_layer_rf_info: dict[str, float] = dataclasses.field(default_factory=dict)
     prototype_activation_func: Union[
         Literal["log", "linear"],
@@ -221,9 +223,9 @@ class LayerwiseModelConfig(ModelConfig):
 class DatasetSamples:
     """Dataset samples."""
 
-    transformer_samples: torch.Tensor # Support set
+    transformer_samples: torch.Tensor  # Support set
     transformer_labels: torch.Tensor
-    cnn_samples: torch.Tensor # Query set
+    cnn_samples: torch.Tensor  # Query set
     cnn_labels: torch.Tensor
     transformer_real_classes: Optional[torch.Tensor] = None
     cnn_real_classes: Optional[torch.Tensor] = None
@@ -240,7 +242,7 @@ class DatasetSamples:
 
 
 def get_cnn_activation(
-    config: LayerwiseModelConfig
+    config: LayerwiseModelConfig,
 ) -> Callable[[torch.Tensor], torch.Tensor]:
     if config.cnn_activation == "relu":
         return F.relu
@@ -252,7 +254,7 @@ def get_cnn_activation(
 
 
 def get_transformer_activation(
-    config: LayerwiseModelConfig
+    config: LayerwiseModelConfig,
 ) -> Callable[[torch.Tensor], torch.Tensor]:
     if config.transformer_activation == "softmax":
         # Note: PyTorch's `softmax` requires specifying dimensions

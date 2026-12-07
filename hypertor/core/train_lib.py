@@ -72,6 +72,7 @@ def _get_cached_npy_filename_prefix(data_config: DatasetConfig) -> tuple[str, st
     )
     return simnone_prefix, prefix, sim_name
 
+
 def merge_npy_files(data_config: DatasetConfig):
     """
     Merge files for seeds 2020-2026 based on current configuration.
@@ -103,10 +104,7 @@ def merge_npy_files(data_config: DatasetConfig):
             # `seed` only used in simulation, so we fix it to 2026 here!
             f"{simnone_prefix}_seed2026_5d.npy",
         )
-        logging.info(
-            f"{util.get_ddp_msg()}"
-            f"Loading {simnone_file_path}"
-        )
+        logging.info(f"{util.get_ddp_msg()}Loading {simnone_file_path}")
         if os.path.exists(simnone_file_path):
             simnone_arr: np.ndarray = np.load(simnone_file_path)
             if simnone_arr.ndim != 5:
@@ -114,32 +112,34 @@ def merge_npy_files(data_config: DatasetConfig):
             arrays.append(simnone_arr)
 
         simulation_seeds = data_config.tcp_aug_config.simulation_seeds
-        for seed in range(simulation_seeds[0], simulation_seeds[1]+1):
+        for seed in range(simulation_seeds[0], simulation_seeds[1] + 1):
             file_path = os.path.join(
                 data_config.cache_path,
                 f"{prefix}_seed{seed}_5d.npy",
             )
 
             if not os.path.exists(file_path):
-                logging.info(
-                    f"{util.get_ddp_msg()}"
-                    f"[WARNING] Missing {file_path}"
-                )
+                logging.info(f"{util.get_ddp_msg()}[WARNING] Missing {file_path}")
                 continue
 
-            logging.info(
-                f"{util.get_ddp_msg()}"
-                f"Loading {file_path}"
-            )
+            logging.info(f"{util.get_ddp_msg()}Loading {file_path}")
             if os.path.exists(file_path):
                 arr: np.ndarray = np.load(file_path)
                 if arr.ndim != 5:
                     raise ValueError(f"Expected 5D array, got shape {arr.shape}")
                 if (
                     data_config.tcp_aug_config.simulation_samples_perclass is not None
-                    and data_config.tcp_aug_config.simulation_samples_perclass>0
+                    and data_config.tcp_aug_config.simulation_samples_perclass > 0
                 ):
-                    arrays.append(arr[:, :data_config.tcp_aug_config.simulation_samples_perclass, :, :, :])
+                    arrays.append(
+                        arr[
+                            :,
+                            : data_config.tcp_aug_config.simulation_samples_perclass,
+                            :,
+                            :,
+                            :,
+                        ]
+                    )
                 else:
                     arrays.append(arr)
             else:
@@ -148,62 +148,42 @@ def merge_npy_files(data_config: DatasetConfig):
         if len(arrays) == 0:
             raise RuntimeError("No matching npy files found.")
         merged = np.concatenate(arrays, axis=1)
-        save_path = os.path.join(
-            data_config.cache_path,
-            f"_merged_{prefix}_5d.npy"
-        )
+        save_path = os.path.join(data_config.cache_path, f"_merged_{prefix}_5d.npy")
         np.save(save_path, merged)
-        logging.info(
-            f"{util.get_ddp_msg()}"
-            f"[MERGED] Saved → {save_path}"
-        )
+        logging.info(f"{util.get_ddp_msg()}[MERGED] Saved → {save_path}")
 
-def _load_cache(data_config: DatasetConfig, flows_shape: tuple[int, int]) -> Optional[dict[int, np.ndarray]]:
+
+def _load_cache(
+    data_config: DatasetConfig, flows_shape: tuple[int, int]
+) -> Optional[dict[int, np.ndarray]]:
     """Loads cached dataset from a saved NumPy array."""
     logging.info(
-        f"{util.get_ddp_msg()}"
-        f'Looking for cache in "{data_config.cache_path}..."'
+        f'{util.get_ddp_msg()}Looking for cache in "{data_config.cache_path}..."'
     )
     _, prefix, sim_name = _get_cached_npy_filename_prefix(data_config)
 
     if sim_name == "none":
-        _npy_path = os.path.join(
-            data_config.cache_path,
-            f"{prefix}_seed2026_5d.npy"
-        )
+        _npy_path = os.path.join(data_config.cache_path, f"{prefix}_seed2026_5d.npy")
         logging.info(
             f"{util.get_ddp_msg()}"
             f"Loading not simulated data with seed 2026 {_npy_path}..."
         )
     else:
-        _npy_path = os.path.join(
-            data_config.cache_path,
-            f"{prefix}_merged_5d.npy"
-        )
+        _npy_path = os.path.join(data_config.cache_path, f"{prefix}_merged_5d.npy")
         if not os.path.exists(_npy_path):
             merge_npy_files(data_config)
 
-        logging.info(
-            f"{util.get_ddp_msg()}"
-            f"Loading merged {_npy_path}..."
-        )
+        logging.info(f"{util.get_ddp_msg()}Loading merged {_npy_path}...")
     arr: np.ndarray = np.load(_npy_path)
     num_classes = arr.shape[0]
     assert data_config.tcp_aug_config is not None
 
-    if (
-        flows_shape[0] is not None
-        and flows_shape[0]>0
-    ):
+    if flows_shape[0] is not None and flows_shape[0] > 0:
         data: dict[int, np.ndarray] = {
-            label: arr[label][:, :, :flows_shape[0], :]
-            for label in range(num_classes)
+            label: arr[label][:, :, : flows_shape[0], :] for label in range(num_classes)
         }
     else:
-        data = {
-            label: arr[label]
-            for label in range(num_classes)
-        }
+        data = {label: arr[label] for label in range(num_classes)}
 
     if data is None:
         logging.info(
@@ -217,12 +197,12 @@ def _load_cache(data_config: DatasetConfig, flows_shape: tuple[int, int]) -> Opt
 
 
 def _resize(samples: torch.Tensor, flows_shape: tuple[int, int]) -> torch.Tensor:
-    if samples.dim() == 2: # HW
+    if samples.dim() == 2:  # HW
         samples = samples.unsqueeze(0).unsqueeze(0)
     elif samples.dim() == 3:
-        if samples.shape[-1] <= 4: # HWC (TF Style)
+        if samples.shape[-1] <= 4:  # HWC (TF Style)
             samples = samples.permute(2, 0, 1).unsqueeze(0)
-        else: # CHW
+        else:  # CHW
             samples = samples.unsqueeze(0)
     elif samples.dim() == 4:
         if samples.shape[-1] <= 4:  # BHWC
@@ -441,6 +421,7 @@ def make_dataset(
 
     if getattr(data_config, "pcap_path", ""):
         from hypertor.core.pcap_cache import validate_episode
+
         validate_episode(data_config, model_config, numpy_arr)
 
     if data_config.balanced_batches:
@@ -475,11 +456,14 @@ def make_numpy_array(
 
     if getattr(data_config, "pcap_path", ""):
         from hypertor.core.pcap_cache import load_pcap_dataset
+
         output = load_pcap_dataset(data_config, flows_shape)
     elif output is None:
         output = _load_cache(data_config, flows_shape)
 
-    assert output is not None f"Dataset {data_config.dataset_name} not found and no cache available."
+    assert output is not None, (
+        f"Dataset {data_config.dataset_name} not found and no cache available."
+    )
     if data_config.shuffle_labels_seed > 0:
         keys = list(output.keys())
         orig_keys = keys[:]

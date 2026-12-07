@@ -3,10 +3,17 @@
 import pytest
 import torch
 
-from hypertor.core.transformer import attention, PWFeedForward, \
-    MultiHeadAttention, TransformerParams, \
-    EncoderDecoderModel, EncoderModel, SeparateEncoderDecoderModel, \
-    EncoderLayer, DecoderLayer
+from hypertor.core.transformer import (
+    attention,
+    PWFeedForward,
+    MultiHeadAttention,
+    TransformerParams,
+    EncoderDecoderModel,
+    EncoderModel,
+    SeparateEncoderDecoderModel,
+    EncoderLayer,
+    DecoderLayer,
+)
 
 
 @pytest.mark.parametrize(
@@ -64,8 +71,8 @@ def test_pwfeedforward(
 @pytest.mark.parametrize(
     "batch_size,s_q,s_k,d_qk,d_v,heads",
     [
-        (2, 4, 4, 32, 32, 1),    # Sinle head self-attention
-        (2, 8, 8, 64, 64, 4),    # Multi heads self-attention
+        (2, 4, 4, 32, 32, 1),  # Sinle head self-attention
+        (2, 8, 8, 64, 64, 4),  # Multi heads self-attention
         (1, 5, 7, 128, 128, 8),  # Multi heads cross-attention
     ],
 )
@@ -126,8 +133,8 @@ def test_multi_head_attention_shapes(
 @pytest.mark.parametrize(
     "query_key_dim,value_dim,num_layers,heads,internal_dim",
     [
-        (128,  64, 1, 4, 1024), # params.internal_dim > 0  -> Has FFN
-        (256, 128, 2, 8, 0),    # params.internal_dim <= 0 -> NO FFN
+        (128, 64, 1, 4, 1024),  # params.internal_dim > 0  -> Has FFN
+        (256, 128, 2, 8, 0),  # params.internal_dim <= 0 -> NO FFN
     ],
 )
 @pytest.mark.parametrize(
@@ -187,8 +194,8 @@ def test_encoder_layer(
 @pytest.mark.parametrize(
     "query_key_dim,value_dim,num_layers,heads,internal_dim",
     [
-        (128,  64, 1, 4, 1024), # params.internal_dim > 0  -> Has FFN
-        (256, 128, 2, 8, 0),    # params.internal_dim <= 0 -> NO FFN
+        (128, 64, 1, 4, 1024),  # params.internal_dim > 0  -> Has FFN
+        (256, 128, 2, 8, 0),  # params.internal_dim <= 0 -> NO FFN
     ],
 )
 @pytest.mark.parametrize(
@@ -235,9 +242,9 @@ def test_decoder_layer(
     enc_output = torch.randn(batch_size, seq_len, d_model)
 
     # look-ahead mask: [B, 1, S, S]
-    look_ahead_mask = torch.tril(
-        torch.ones(seq_len, seq_len)
-    ).unsqueeze(dim=0).unsqueeze(dim=1)
+    look_ahead_mask = (
+        torch.tril(torch.ones(seq_len, seq_len)).unsqueeze(dim=0).unsqueeze(dim=1)
+    )
     look_ahead_mask = look_ahead_mask.expand(batch_size, 1, seq_len, seq_len)
     # padding mask: [B, 1, 1, S]
     padding_mask = torch.ones(batch_size, 1, 1, seq_len)
@@ -263,41 +270,44 @@ def test_decoder_layer(
     assert attn_w2.shape == (batch_size, heads, seq_len, seq_len)
 
 
-@pytest.fixture(params=[
-    {
-        "mha_output_dim": 512,
-        "query_key_dim": 32,
-        "value_dim": 32,
-        "internal_dim": 1024,
-        "num_layers": 2,
-        "heads": 8,
-    },
-    {
-        "mha_output_dim": 256,
-        "query_key_dim": 64,
-        "value_dim": 64,
-        "internal_dim": 512, # params.internal_dim > 0  -> Has FFN
-        "num_layers": 4,
-        "heads": 4,
-    },
-    {
-        "mha_output_dim": 256,
-        "query_key_dim": 64,
-        "value_dim": 64,
-        "internal_dim": 0, # params.internal_dim <= 0 -> NO FFN
-        "num_layers": 4,
-        "heads": 4,
-    },
-])
+@pytest.fixture(
+    params=[
+        {
+            "mha_output_dim": 512,
+            "query_key_dim": 32,
+            "value_dim": 32,
+            "internal_dim": 1024,
+            "num_layers": 2,
+            "heads": 8,
+        },
+        {
+            "mha_output_dim": 256,
+            "query_key_dim": 64,
+            "value_dim": 64,
+            "internal_dim": 512,  # params.internal_dim > 0  -> Has FFN
+            "num_layers": 4,
+            "heads": 4,
+        },
+        {
+            "mha_output_dim": 256,
+            "query_key_dim": 64,
+            "value_dim": 64,
+            "internal_dim": 0,  # params.internal_dim <= 0 -> NO FFN
+            "num_layers": 4,
+            "heads": 4,
+        },
+    ]
+)
 def transformer_params(request):
     return TransformerParams(**request.param)
+
 
 @pytest.mark.parametrize(
     "batch_size,seq_len",
     [
         # hidden_dim == mha_output_dim
-        (2, 8), # [batch_size, seq_len, hidden_dim] ← Normal conditions
-        (None, 8), # [seq_len, hidden_dim] ← NO batch dimension
+        (2, 8),  # [batch_size, seq_len, hidden_dim] ← Normal conditions
+        (None, 8),  # [seq_len, hidden_dim] ← NO batch dimension
     ],
 )
 def test_encoderdecodermodel(
@@ -326,8 +336,8 @@ def test_encoderdecodermodel(
 @pytest.mark.parametrize(
     "batch_size,seq_len",
     [
-        (2, 8), # [batch_size, seq_len, hidden_dim] ← Normal conditions
-        (None, 8), # [seq_len, hidden_dim] ← NO batch dimension
+        (2, 8),  # [batch_size, seq_len, hidden_dim] ← Normal conditions
+        (None, 8),  # [seq_len, hidden_dim] ← NO batch dimension
     ],
 )
 def test_encodermodel(
@@ -356,8 +366,8 @@ def test_encodermodel(
 @pytest.mark.parametrize(
     "batch_size,seq_len",
     [
-        (2, 8), # [batch_size, seq_len, hidden_dim] ← Normal conditions
-        (None, 8), # [seq_len, hidden_dim] ← NO batch dimension
+        (2, 8),  # [batch_size, seq_len, hidden_dim] ← Normal conditions
+        (None, 8),  # [seq_len, hidden_dim] ← NO batch dimension
     ],
 )
 def test_separateencoderdecoder_model(
@@ -373,12 +383,14 @@ def test_separateencoderdecoder_model(
     assert transformer_params.mha_output_dim is not None
     if batch_size is None:
         x = torch.randn(seq_len, transformer_params.mha_output_dim)
-        weight_sequence = torch.randn(seq_len*2, transformer_params.mha_output_dim)
-        expected_shape = (seq_len*2, transformer_params.mha_output_dim)
+        weight_sequence = torch.randn(seq_len * 2, transformer_params.mha_output_dim)
+        expected_shape = (seq_len * 2, transformer_params.mha_output_dim)
     else:
         x = torch.randn(batch_size, seq_len, transformer_params.mha_output_dim)
-        weight_sequence = torch.randn(batch_size, seq_len*2, transformer_params.mha_output_dim)
-        expected_shape = (batch_size, seq_len*2, transformer_params.mha_output_dim)
+        weight_sequence = torch.randn(
+            batch_size, seq_len * 2, transformer_params.mha_output_dim
+        )
+        expected_shape = (batch_size, seq_len * 2, transformer_params.mha_output_dim)
 
     model = SeparateEncoderDecoderModel(
         encoder_params=encoder_params,

@@ -32,7 +32,7 @@ class TransformerParams:
        activation_fn: activation to use in feed forward blocks.
        attention_activation_fn: activation function to use in the attention
          module (default is softmax).
-       
+
        e.g. Multi-Head Attention (MHA)
        1. Input (S_q/S_k/S_v: the sequence length of query/key/value, and for self-attention: `S_q = S_k = S_v = S`)
         X_q ∈ ℝ[B, S_q, D_model] (D_model is the embedding / hidden dimension of the model)
@@ -52,7 +52,7 @@ class TransformerParams:
        4. Attention scores (QK^T)
         scores = [B, H, S_q, d_qk] × [B, H, d_qk, S_k] → [B, H, S_q, S_k] → scores /= √d_qk
             ↓
-       5. Attention Activation (Softmax) 
+       5. Attention Activation (Softmax)
         α = Softmax(scores, axis=S_k) → [B, H, S_q, S_k]
             ↓
        6. Weighted sum (·V)
@@ -92,7 +92,7 @@ def attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    mask: Optional[torch.Tensor]=None,
+    mask: Optional[torch.Tensor] = None,
     act_fn: ActivationFn = lambda x: torch.softmax(x, dim=-1),
 ) -> TwoTensors:
     """Simple attention module.
@@ -147,7 +147,7 @@ class PWFeedForward(nn.Module):
 
     def __init__(
         self,
-        output_dim: Optional[int], # mha_output_dim
+        output_dim: Optional[int],  # mha_output_dim
         internal_dim: int,
         name: Optional[str] = None,
         activation: ActivationFn = torch.relu,
@@ -174,11 +174,7 @@ class PWFeedForward(nn.Module):
 class MultiHeadAttention(nn.Module):
     """Multi-head attention layer."""
 
-    def __init__(
-        self,
-        params: TransformerParams,
-        name: Optional[str] = None
-    ):
+    def __init__(self, params: TransformerParams, name: Optional[str] = None):
         super().__init__()
 
         self.name = name
@@ -198,7 +194,9 @@ class MultiHeadAttention(nn.Module):
         self.dense = nn.Linear(params.value_dim, params.mha_output_dim)
         self.attn_act_fn = params.attention_activation_fn
 
-    def _split_heads(self, x: torch.Tensor, batch_size: int, depth: int) -> torch.Tensor:
+    def _split_heads(
+        self, x: torch.Tensor, batch_size: int, depth: int
+    ) -> torch.Tensor:
         """
         x: [B, S, D]
         return: [B, H, S, depth]
@@ -302,9 +300,7 @@ class EncoderLayer(nn.Module):
         self.dropout_2 = nn.Dropout(params.dropout_rate)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        mask: Optional[torch.Tensor] = None
+        self, x: torch.Tensor, mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         """
         x: [B, S, D], D_model => Transformer hidden size（embedding dim）
@@ -413,10 +409,10 @@ class DecoderLayer(nn.Module):
         # Encoder–Decoder Attention (Cross Attention)
         # The Decoder "queries" the output of the Encoder based on the current generation status
         attn_2, attn_weights_block_2 = self.mha_2(
-            enc_output,   # v
-            enc_output,   # k
-            out_1,        # q
-            padding_mask, # padding_mask -> Prevent focusing on padding in the Encoder `enc_output`
+            enc_output,  # v
+            enc_output,  # k
+            out_1,  # q
+            padding_mask,  # padding_mask -> Prevent focusing on padding in the Encoder `enc_output`
         )
         attn_2 = self.dropout_2(attn_2)
         out_2 = self.layer_norm_2(attn_2 + out_1)
@@ -457,7 +453,7 @@ class Encoder(nn.Module):
     def __init__(
         self,
         params: TransformerParams,
-        layer_dropout_prob: float = 0.,
+        layer_dropout_prob: float = 0.0,
         skip_last_nonlinearity: bool = False,
         name: Optional[str] = None,
     ):
@@ -468,13 +464,11 @@ class Encoder(nn.Module):
         self.layer_dropout_prob = layer_dropout_prob
 
         layers = [
-            EncoderLayer(params, name=f"layer_{i+1}")
+            EncoderLayer(params, name=f"layer_{i + 1}")
             for i in range(params.num_layers - 1)
         ]
         if skip_last_nonlinearity:
-            params = dataclasses.replace(
-                params, activation_fn=None
-            )
+            params = dataclasses.replace(params, activation_fn=None)
         layers.append(EncoderLayer(params, name=f"layer_{params.num_layers}"))
         self.enc_layers = nn.ModuleList(layers)
 
@@ -528,7 +522,7 @@ class Decoder(nn.Module):
         self,
         params: TransformerParams,
         skip_last_nonlinearity=False,
-        name: Optional[str] = None
+        name: Optional[str] = None,
     ):
         super().__init__()
 
@@ -536,13 +530,11 @@ class Decoder(nn.Module):
         self.num_layers = params.num_layers
 
         self.dec_layers = [
-            DecoderLayer(params, name=f"layer_{i+1}")
+            DecoderLayer(params, name=f"layer_{i + 1}")
             for i in range(params.num_layers - 1)
         ]
         if skip_last_nonlinearity:
-            params = dataclasses.replace(
-                params, activation_fn=None
-            )
+            params = dataclasses.replace(params, activation_fn=None)
         self.dec_layers.append(DecoderLayer(params, name=f"layer_{params.num_layers}"))
 
     def forward(
@@ -558,9 +550,7 @@ class Decoder(nn.Module):
         *_mask: Broadcastable to [B, H, S, S] (For MHA)
         """
         for i in range(self.num_layers):
-            x, _, _ = self.dec_layers[i](
-                x, enc_output, look_ahead_mask, padding_mask
-            )
+            x, _, _ = self.dec_layers[i](x, enc_output, look_ahead_mask, padding_mask)
         return x
 
 
@@ -571,7 +561,7 @@ class EncoderDecoderModel(nn.Module):
         self,
         params: TransformerParams,
         skip_last_nonlinearity=False,
-        name: Optional[str] = None
+        name: Optional[str] = None,
     ):
         super().__init__()
 

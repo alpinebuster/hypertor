@@ -23,4 +23,3 @@ __pycache__
 *.tar
 *.out
 *.bak
-*.before_pcap_cache

@@ -30,7 +30,7 @@ class ProtoTrainConfig:
     joint_lr_gamma: float
 
     # Prototype parameters
-    prototypes: int # number of prototypes per class
+    prototypes: int  # number of prototypes per class
     prototype_size: list[int]  # [height, width]
     prototype_activation_func: str
 
@@ -62,13 +62,14 @@ class ProtoTrainConfig:
             )
 
 
-
 @dataclasses.dataclass
 class VariableProtoState:
     step_updated: int = 0
     prototype_shape: tuple[int, int, int, int] = (0, 0, 0, 0)
     prototype_class_identity: torch.Tensor = torch.zeros(0, 0)
-    prototype_ids_per_class: dict[int, list[int]] = dataclasses.field(default_factory=dict)
+    prototype_ids_per_class: dict[int, list[int]] = dataclasses.field(
+        default_factory=dict
+    )
 
     def __post_init__(self):
         try:
@@ -82,7 +83,9 @@ class VariableProtoState:
             raise ValueError("`prototype_shape` must be a tuple of 4 ints")
 
         try:
-            num_prototypes, channels, prototype_size_h, prototype_size_w = self.prototype_shape
+            num_prototypes, channels, prototype_size_h, prototype_size_w = (
+                self.prototype_shape
+            )
             self.prototype_shape = (
                 int(num_prototypes),
                 int(channels),

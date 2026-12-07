@@ -5,8 +5,7 @@ import functools
 import random
 import math
 
-from typing import Any, Callable, Generator, \
-    Optional, Tuple, Union, Mapping
+from typing import Any, Callable, Generator, Optional, Tuple, Union, Mapping
 
 import numpy as np
 import torch
@@ -18,7 +17,7 @@ from hypertor.core import common_ht
 DatasetInfo = common_ht.DatasetInfo
 
 UseLabelSubset = Union[list[int], Callable[[], list[int]]]
-LabelGenerator = Generator[Tuple[int|np.ndarray, int], None, None]
+LabelGenerator = Generator[Tuple[int | np.ndarray, int], None, None]
 SupervisedSamplesNumpy = Tuple[
     list[np.ndarray],
     list[np.ndarray],
@@ -68,6 +67,7 @@ class RandomizedAugmentationConfig:
     smooth_probability: float = 0.3
     negate_probability: float = 0.0
 
+
 @dataclasses.dataclass
 class _RandomValue:
     value: Optional[float] = None
@@ -83,17 +83,17 @@ class _RandomValue:
 class AugmentationConfig:
     """Configuration of the sample augmentation generator.
 
-           TF1:                    PyTorch:
-       +----------------+      +----------------+
-       | randomize_op() | ---> | randomize()    |  ← Step-level randomization
-       +----------------+      +----------------+
-               |                       |
-               v                       v
-       +-----------------+     +-----------------+
-       | process(samples)| --> | process(samples)|  ← Read the random state
-       +-----------------+     +-----------------+
-               |                       |
-          output samples          output samples
+        TF1:                    PyTorch:
+    +----------------+      +----------------+
+    | randomize_op() | ---> | randomize()    |  ← Step-level randomization
+    +----------------+      +----------------+
+            |                       |
+            v                       v
+    +-----------------+     +-----------------+
+    | process(samples)| --> | process(samples)|  ← Read the random state
+    +-----------------+     +-----------------+
+            |                       |
+       output samples          output samples
     """
 
     random_config: Optional[RandomizedAugmentationConfig] = None
@@ -112,7 +112,7 @@ class AugmentationConfig:
         for name in ["smooth", "negate"]:
             attr = getattr(self, name)
             if attr.value is None:
-                attr.value = False # Default bool: False
+                attr.value = False  # Default bool: False
         for name in ["size"]:
             attr = getattr(self, name)
             if attr.value is None:
@@ -140,11 +140,11 @@ class AugmentationConfig:
         if cfg is None:
             return T.Compose(transforms)
 
-        if cfg.smooth_probability > 0. and self.smooth.value:
+        if cfg.smooth_probability > 0.0 and self.smooth.value:
             transforms.append(T.GaussianBlur(kernel_size=3))
 
-        if cfg.negate_probability > 0. and self.negate.value:
-            transforms.append(T.RandomInvert(p=1.))
+        if cfg.negate_probability > 0.0 and self.negate.value:
+            transforms.append(T.RandomInvert(p=1.0))
 
         return T.Compose(transforms)
 
@@ -219,7 +219,7 @@ class TaskGenerator:
             same_labels = self.always_same_labels
 
         if same_labels:
-            chosen_labels = labels[:self.num_labels]
+            chosen_labels = labels[: self.num_labels]
         else:
             chosen_labels = np.random.choice(
                 labels, size=self.num_labels, replace=False
@@ -270,7 +270,7 @@ class TaskGenerator:
             use_labels = use_labels()
         if not self.always_same_labels:
             # Copying to avoid changing the original list
-            use_labels = use_labels[:] # type: ignore
+            use_labels = use_labels[:]  # type: ignore
             np.random.shuffle(use_labels)
 
         for batch_size, unlabeled in zip(batch_sizes, num_unlabeled_per_class):
@@ -302,8 +302,7 @@ class TaskGenerator:
         return tuple(output)
 
     def _make_supervised_batch(
-        self,
-        batch_size: int
+        self, batch_size: int
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Creates a batch of supervised samples."""
         batches = self._make_semisupervised_samples([batch_size], [0])
@@ -354,11 +353,11 @@ class TaskGenerator:
         flow_labels: list[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         offs = 0
         for _ in batch_sizes:
-            samples = output[offs: offs+self.num_labels]
+            samples = output[offs : offs + self.num_labels]
             offs += self.num_labels
-            labels = output[offs: offs+self.num_labels]
+            labels = output[offs : offs + self.num_labels]
             offs += self.num_labels
-            classes = output[offs: offs+self.num_labels]
+            classes = output[offs : offs + self.num_labels]
             offs += self.num_labels
 
             samples = [torch.from_numpy(s) for s in samples]
@@ -367,19 +366,24 @@ class TaskGenerator:
             # Processing and combining in batches
             if config.children:
                 samples = [
-                    config.process(sample_mat, idx, self.data_config.augment_individually)
+                    config.process(
+                        sample_mat, idx, self.data_config.augment_individually
+                    )
                     for idx, sample_mat in enumerate(samples)
                 ]
             else:
                 samples = [
-                    config.process(sample_mat, augment_individually=self.data_config.augment_individually)
+                    config.process(
+                        sample_mat,
+                        augment_individually=self.data_config.augment_individually,
+                    )
                     for sample_mat in samples
                 ]
             flow_labels.append(
                 (
-                    torch.cat(samples, dim=0), # (batch_size, H, W)
-                    torch.cat(labels, dim=0), # (batch_size,)
-                    torch.cat(classes, dim=0), # (batch_size,)
+                    torch.cat(samples, dim=0),  # (batch_size, H, W)
+                    torch.cat(labels, dim=0),  # (batch_size,)
+                    torch.cat(classes, dim=0),  # (batch_size,)
                 )
             )
 
@@ -403,18 +407,17 @@ class TaskGenerator:
         """Generator producing a single batch of data (meta-train + meta-test)."""
         if num_unlabeled_per_class > 0:
             raise ValueError(
-                "Unlabeled samples are currently only supported in "
-                "balanced inputs."
+                "Unlabeled samples are currently only supported in balanced inputs."
             )
 
-        samples, labels, classes = self._make_supervised_batch(
-            batch_size=batch_size
-        )
+        samples, labels, classes = self._make_supervised_batch(batch_size=batch_size)
         samples = torch.from_numpy(samples)
         labels = torch.from_numpy(labels)
         classes = torch.from_numpy(classes)
         # Augmentation
-        samples = config.process(samples, augment_individually=self.data_config.augment_individually)
+        samples = config.process(
+            samples, augment_individually=self.data_config.augment_individually
+        )
 
         # NOTE:
         # Here, a full-batch random shuffle is performed, followed by the subsequent steps:
@@ -497,11 +500,11 @@ def make_numpy_data(
        Dictionary mapping labels to tensors containing all samples (num_samples_per_label, C, H, W).
     """
     loader: DataLoader[Mapping[str, Any]] = DataLoader(
-        ds, batch_size=batch_size, shuffle=False,
+        ds,
+        batch_size=batch_size,
+        shuffle=False,
     )
-    examples: dict[int, list[np.ndarray]] = {
-        i: [] for i in range(num_labels)
-    }
+    examples: dict[int, list[np.ndarray]] = {i: [] for i in range(num_labels)}
     batch_index: int = 0
 
     for batch in loader:
@@ -549,9 +552,6 @@ def make_numpy_data(
 
     # Optional transpose: [N, C, H, W] -> [N, C, W, H]
     if transpose:
-        stacked = {
-            k: np.transpose(v, axes=(0, 1, 3, 2))
-            for k, v in stacked.items()
-        }
+        stacked = {k: np.transpose(v, axes=(0, 1, 3, 2)) for k, v in stacked.items()}
 
     return stacked
