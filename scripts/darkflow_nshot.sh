@@ -9,7 +9,7 @@
   --train_dataset='cicdarknet:0-6' --test_dataset='cicdarknet:0-6' --eval_datasets='cicdarknet' \
   --use_variable_proto \
   --use_darkflow --flows_shape=3,30 --shared_input_dim=3 \
-  --num_newold_flows=1 \
+  --newold_flows=1 \
   --nosimulate_nagle --nosimulate_packet_shift --nosimulate_packet_loss \
   --tcpsim_target_seq_len=30 --simulation_seeds=2000,2026 --simulation_samples_perclass=6 \
   --gpus=0 $@

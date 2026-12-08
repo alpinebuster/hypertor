@@ -8,7 +8,7 @@ Extraction code：2rfw
 
 The tree structure of the dataset is:
 
-```
+```txt
 dataset_Obfs4-MingAn
 ├── log
 │   ├── client0_server0
@@ -38,7 +38,7 @@ For each trace, there is a txt file recording the TCP sequence in the tcp folder
 
 For example, the following **TCP sequence file** and  **Tor log file** come from the same trace, and the target domain is clientdata.
 
-```
+```txt
 TCP sequence file:
 0-1.txt
 

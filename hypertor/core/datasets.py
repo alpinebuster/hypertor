@@ -30,36 +30,6 @@ SupervisedSample = Tuple[
 ]
 
 
-def get_dataset_info(dataset_name: str, num_samples_per_label: int) -> DatasetInfo:
-    """Returns basic information about the dataset."""
-    if dataset_name == "cicdarknet":
-        return DatasetInfo(
-            num_labels=7,
-            num_samples_per_label=num_samples_per_label,
-            transpose_samples=False,
-        )
-    elif dataset_name == "safesurf2025":
-        return DatasetInfo(
-            num_labels=6,
-            num_samples_per_label=num_samples_per_label,
-            transpose_samples=False,
-        )
-    elif dataset_name == "sc":
-        return DatasetInfo(
-            num_labels=6,
-            num_samples_per_label=num_samples_per_label,
-            transpose_samples=False,
-        )
-    elif dataset_name == "tcub":
-        return DatasetInfo(
-            num_labels=7,
-            num_samples_per_label=num_samples_per_label,
-            transpose_samples=False,
-        )
-    else:
-        raise ValueError(f'Dataset "{dataset_name}" is not supported.')
-
-
 @dataclasses.dataclass
 class RandomizedAugmentationConfig:
     """Specification of random augmentations applied to the samples."""
@@ -251,7 +221,7 @@ class TaskGenerator:
             samples.append(sample[chosen, :, :])
             chosen_labels = np.array([consecutive_label] * num_samples)
             remove_label = [(i < unlabeled) for i in range(num_samples)]
-            # This indicates that the sample does not have a label.
+            # One additional class is reserved for "no label" class
             chosen_labels[remove_label] = self.num_labels
             classes.append(np.array([label] * num_samples))
             labels.append(chosen_labels)

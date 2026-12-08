@@ -22,7 +22,7 @@ def main(argv):
         cache_path=FLAGS.data_numpy_dir,
         pcap_options=pcap_flags.options(),
         tcp_aug_config=tor.make_tcp_augmentation_config(),
-        num_samples_per_label=FLAGS.num_samples_per_label,
+        num_samples_per_label=FLAGS.samples_per_label,
         shuffle_labels_seed=0,
     )
     data = load_pcap_dataset(config, tuple(map(int, FLAGS.flows_shape)))
@@ -43,8 +43,8 @@ if __name__ == "__main__":
         --data_pcap_dir=./data/_traces/_raw/darknet-dataset-2020/tor \
         --data_numpy_dir=./data/tcub/cache \
         --pcap_label_map=./label_map.json \
-        --num_samples_per_label=100 \
-        --num_newold_flows=1 \
+        --samples_per_label=100 \
+        --newold_flows=1 \
         --flows_shape=15,30 \
         --tcpsim_target_seq_len=30 \
         --drop_seq_len=5 \

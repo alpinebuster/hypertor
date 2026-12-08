@@ -10,12 +10,12 @@ flags.DEFINE_integer(
 flags.DEFINE_integer("samples_cnn", 140, "Number of samples fed to the CNN.")
 flags.DEFINE_integer(
     "use_labels",
-    7,
+    8,
     "First N labels to use for training "
     "(overwritten by `train_dataset` label specification).",
 )
 flags.DEFINE_integer(
-    "num_samples_per_label", 100, "Number of samples per label for numpy array."
+    "samples_per_label", 100, "Number of samples per label for numpy array."
 )
 # NOTE: [1e-4, 3e-5]
 flags.DEFINE_float("learning_rate", 5e-4, "Learning rate.")
@@ -37,12 +37,11 @@ flags.DEFINE_integer("num_labels", 7, "Number of labels to pick for each task.")
 KERNEL_SIZE = flags.DEFINE_integer("kernel_size", 3, "Kernel size for the conv layers.")
 STRIDE = flags.DEFINE_integer("stride", 2, "Stride of the conv layers.")
 flags.DEFINE_list("flows_shape", ["15", "30"], "Flow size (h, w) or (h,).")
-flags.DEFINE_integer("num_sample_repeats", 1, "Number of repeats for each task.")
 flags.DEFINE_integer(
     "steps_between_saves", 1000, "Number of steps between model saves."
 )
 flags.DEFINE_integer(
-    "num_newold_flows",
+    "newold_flows",
     1,
     "Number of new/old flows of the flow id.",
 )

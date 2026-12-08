@@ -563,7 +563,7 @@ def _fit(sequence: np.ndarray, length: int) -> np.ndarray:
 
 @contextlib.contextmanager
 def _isolated_seed(seed: int):
-    # The existing simulator uses random and `np.random` globally. Restore both so
+    # The simulator uses random and `np.random` globally. Restore both so
     # cache misses do not change the training RNG stream relative to cache hits.
     py_state, np_state = random.getstate(), np.random.get_state()
     random.seed(seed)
@@ -699,8 +699,8 @@ def load_pcap_dataset(
 
     Changing augmentation/seed/sample count reuses raw caches. Changing the raw
     prefix cap/timeout/parser implementation invalidates raw caches as required.
-    All classes are loaded, not only train labels, matching the existing train()
-    function's reuse of numpy_arr for train and test task providers.
+    All classes are loaded, not only train labels, matching the `train()`
+    function's reuse of `numpy_arr` for train and test task providers.
     """
     from hypertor.aug.tcp import tor
 
@@ -709,7 +709,7 @@ def load_pcap_dataset(
     if augmentation is None:
         raise ValueError("tcp_aug_config is required for direct PCAP loading")
     if augmentation.num_newold_flows != 1:
-        raise ValueError("Direct PCAP adapter currently requires --num_newold_flows=1")
+        raise ValueError("Direct PCAP adapter currently requires --newold_flows=1")
     target = augmentation.target_seq_len
     if target <= 0 or options.packet_limit < target or augmentation.drop_seq_len < 1:
         raise ValueError(
@@ -757,6 +757,7 @@ def load_pcap_dataset(
     dataset = _DATASETS.get(data_config.dataset_name.lower())
     if dataset is None:
         raise ValueError(f"Unsupported direct-PCAP dataset: {data_config.dataset_name}")
+
     cache = Path(data_config.cache_path).expanduser().resolve() / "pcap" / dataset
     records = _inventory(root, options)
     try:
@@ -803,6 +804,7 @@ def load_pcap_dataset(
                     raise ValueError(
                         "No TCP flow satisfies drop_seq_len; check capture protocol and labels"
                     )
+
                 output, provenance, counts = _build_arrays(
                     selected, augmentation, tor.TCPSequenceSimulator
                 )
@@ -821,6 +823,7 @@ def load_pcap_dataset(
                 }
                 _save_view(view_path, output, provenance, metadata)
                 LOG.info("[VIEW SAVE] %s; class counts=%s", view_path, counts)
+
     LOG.info(
         "[PCAP CLASSES] %s", {label: CLASS_NAMES[label] for label in sorted(output)}
     )

@@ -23,26 +23,24 @@ from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import util
 
 FLAGS = flags.FLAGS
-
 DS_PRESETS = {
     "safesurf2025": {
-        "train": "safesurf2025:0-5",
-        "test": "safesurf2025:0-5",
+        "train": "safesurf2025",
+        "test": "safesurf2025",
     },
     "sc": {
-        "train": "sc:0-5",
-        "test": "sc:0-5",
+        "train": "sc",
+        "test": "sc",
     },
     "cicdarknet": {
-        "train": "cicdarknet:0-6",
-        "test": "cicdarknet:0-6",
+        "train": "cicdarknet",
+        "test": "cicdarknet",
     },
     "tcub": {
-        "train": "tcub:0-6",
-        "test": "tcub:0-6",
+        "train": "tcub",
+        "test": "tcub",
     },
 }
-
 SECONDS_SLEEP = 10
 SUMMARY_SUBFOLDER = "eval"
 

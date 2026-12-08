@@ -5,5 +5,5 @@
   --train_dataset='cicdarknet:0-6' --test_dataset='cicdarknet:0-6' --eval_datasets='cicdarknet' \
   --use_variable_proto \
   --use_darkflow --flows_shape=3,30 --shared_input_dim=3 \
-  --num_newold_flows=1 \
+  --newold_flows=1 \
   --gpus=0 $@
