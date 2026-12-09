@@ -1,0 +1,3 @@
+[submodule "data/tiger-tor_traffic_classification"]
+	path = data/tiger-tor_traffic_classification
+	url = https://github.com/alpinebuster/tiger-tor_traffic_classification.git

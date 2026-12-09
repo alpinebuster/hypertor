@@ -8,8 +8,9 @@ class chat(id 1)
 class email(id 2)
 class ftp(id 3)
 class p2p(id 4)
-class streaming(id 5)
-class voip(id 6)
+class audio-streaming(id 5)
+class video-streaming(id 6)
+class voip(id 7)
 ```
 
 ### safesurf2025 & sc
@@ -18,6 +19,8 @@ class browsing(id 0)
 class chat(id 1)
 class email(id 2)
 class ftp(id 3)
-class streaming(id 4)
-class voip(id 5)
+class p2p(id 4) # mocked & remapped
+class audio-streaming(id 5)
+class video-streaming(id 6)
+class voip(id 7)
 ```

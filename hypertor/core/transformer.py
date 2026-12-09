@@ -115,7 +115,7 @@ def attention(
     attention_logits = attention_product * (q.size(-1) ** -0.5)
 
     if mask is not None:
-        # mask == 0 → masked
+        # mask == 1 → masked
         # attention_logits[masked_positions] = -∞ → softmax(-∞) = 0
         attention_logits -= mask * LARGE_NUMBER
 

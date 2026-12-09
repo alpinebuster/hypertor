@@ -33,6 +33,7 @@ from hypertor.core import layerwise
 from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import train_lib
 from hypertor.core import util
+from hypertor.core import multi_flow_context
 from hypertor.variable_proto import common_vp
 from hypertor.variable_proto.receptive_field import compute_proto_layer_rf_info
 from hypertor.aug.tcp import tor
@@ -142,7 +143,9 @@ def make_layerwise_model_config():
         label_smoothing=FLAGS.label_smoothing,
         generator=FLAGS.layerwise_generator,
         train_heads=FLAGS.warmup_steps > 0,
-        max_prob_remove_unlabeled=FLAGS.max_prob_remove_unlabeled,
+        max_prob_remove_unlabeled=(
+            FLAGS.max_prob_remove_unlabeled if FLAGS.use_unlabeled else 0.0
+        ),
         max_prob_remove_labeled=FLAGS.max_prob_remove_labeled,
         number_of_trained_cnn_layers=(common_flags.NUMBER_OF_TRAINED_CNN_LAYERS.value),
         skip_last_nonlinearity=FLAGS.transformer_skip_last_nonlinearity,
@@ -177,7 +180,9 @@ def make_dataset_config(dataset_spec=""):
         balanced_batches=FLAGS.balanced_batches,
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         augment_individually=FLAGS.augment_samples_individually,
-        num_unlabeled_per_class=FLAGS.unlabeled_samples_per_class,
+        num_unlabeled_per_class=(
+            FLAGS.unlabeled_samples_per_class if FLAGS.use_unlabeled else 0
+        ),
         num_samples_per_label=FLAGS.samples_per_label,
         pcap_options=pcap_flags.options(),
     )
@@ -209,7 +214,9 @@ def make_test_dataset_config(dataset_spec=""):
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         cache_path=FLAGS.data_numpy_dir,
         pcap_path=FLAGS.data_pcap_dir,
-        num_unlabeled_per_class=FLAGS.unlabeled_samples_per_class,
+        num_unlabeled_per_class=(
+            FLAGS.unlabeled_samples_per_class if FLAGS.use_unlabeled else 0
+        ),
         num_samples_per_label=FLAGS.samples_per_label,
         pcap_options=pcap_flags.options(),
     )
@@ -361,16 +368,18 @@ def train(
         batch_size=model_config.num_transformer_samples,
         flows_shape=model_config.flows_shape,
     )
-    # Generating different episodes at initialization & per step
-    train_batch_provider = lambda: train_lib.make_dataset(
-        numpy_arr=numpy_arr,
-        model_config=model_config,
-        data_config=dataset_config,
-    )
-    test_batch_provider = lambda: train_lib.make_dataset(
-        numpy_arr=numpy_arr,
-        model_config=model_config,
-        data_config=test_dataset_config,
+
+    train_batch_provider, test_batch_provider = multi_flow_context.build_batch_providers(
+        numpy_arr,
+        model_config,
+        dataset_config,
+        test_dataset_config,
+        enabled=FLAGS.use_unlabeled,
+        train_path=FLAGS.data_unlabeled_pcap_dir,
+        test_path=FLAGS.test_unlabeled_pcap_dir,
+        train_label_map=FLAGS.unlabeled_pcap_label_map,
+        test_label_map=FLAGS.test_unlabeled_pcap_label_map,
+        pretrain_shared_feature=common_flags.PRETRAIN_SHARED_FEATURE.value,
     )
 
     # Variable prototype

@@ -61,3 +61,22 @@ def options() -> dict:
         "fingerprint": FLAGS.pcap_fingerprint,
         "sampling_seed": FLAGS.pcap_sampling_seed,
     }
+
+
+flags.DEFINE_bool("use_unlabeled", False, "Enable unlabeled multi-flow context.")
+flags.DEFINE_string("data_unlabeled_pcap_dir", "", "Training auxiliary PCAP directory.")
+flags.DEFINE_string(
+    "test_unlabeled_pcap_dir",
+    "",
+    "Evaluation auxiliary PCAP directory; empty means labeled-only evaluation.",
+)
+flags.DEFINE_string(
+    "unlabeled_pcap_label_map",
+    "",
+    "Optional label-map JSON for training auxiliary PCAPs.",
+)
+flags.DEFINE_string(
+    "test_unlabeled_pcap_label_map",
+    "",
+    "Optional label-map JSON for evaluation auxiliary PCAPs.",
+)

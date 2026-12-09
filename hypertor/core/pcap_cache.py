@@ -1,12 +1,16 @@
 """PCAP -> raw TCP-prefix cache -> configuration-specific augmented `NumPy` cache.
 
-Training output: {global_label: float32[N, 1, H, T]}.
+Training output: {global_label: normalized float32[N, 1, H, T]}.
+SQLite stores raw features; normalization is applied only to NPZ views.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import dataclasses
+from datetime import datetime, timezone
+from statistics import median
 import hashlib
 import importlib.metadata
 import json
@@ -53,6 +57,13 @@ FEATURE_NAMES = (
     "ip_mf_seq",
 )
 LEN_FEATURES = len(FEATURE_NAMES)
+NORMALIZATION = {
+    "version": "fixed-scale-log-time",
+    "packet_length_bytes": 1500.0,
+    "elapsed_time_us": 1_000_000.0,
+    "tcp_window_bytes": 65535.0,
+    "ttl": 255.0,
+}
 _ALIASES = {
     "browsing": 0,
     "chat": 1,
@@ -116,8 +127,10 @@ class _Flow:
     last_ns: int
     syn_sequence: int | None
     rows: list[list[float]] | None = dataclasses.field(default_factory=list)
-    fin_directions: set[int] = dataclasses.field(default_factory=set)
-    reset: bool = False
+    # These remain live after the feature prefix has been flushed
+    full_n: int = 0
+    min_packet_ns: int | None = None
+    max_packet_ns: int | None = None
 
 
 def _json(value: Any) -> str:
@@ -314,13 +327,23 @@ def _deduplicate(root: Path, records: list[dict[str, Any]], cache: Path, enabled
     return sorted(kept, key=lambda item: item["path"]), duplicates
 
 
-def _iter_packet_records(path: Path) -> Iterator[PacketRecord]:
+def _iter_packet_records(
+    path: Path, capture: dict[str, Any] | None = None
+) -> Iterator[PacketRecord]:
     # `scapy.all` registers Ethernet and common link-layer decoders for PcapReader.
     from scapy.all import IP, IPv6, TCP, PcapReader
     from scapy.layers.inet6 import IPv6ExtHdrFragment
 
     with PcapReader(str(path)) as packets:
         for packet in packets:
+            time_ns = int(packet.time * 1_000_000_000)
+            # Collection period refers to all captured packets, including non-TCP
+            if capture is not None:
+                capture["packet_count"] += 1
+                lo, hi = capture["first_ns"], capture["last_ns"]
+                capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
+                capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
+
             if TCP not in packet:
                 continue
             tcp = packet[TCP]
@@ -341,7 +364,7 @@ def _iter_packet_records(path: Path) -> Iterator[PacketRecord]:
                 continue
             ipflags = int(ip.flags) if ipv4 else 0
             yield PacketRecord(
-                time_ns=int(packet.time * 1_000_000_000),
+                time_ns=time_ns,
                 version=4 if ipv4 else 6,
                 src=str(ip.src),
                 dst=str(ip.dst),
@@ -364,6 +387,7 @@ def _extract_to_sqlite(
 
     Packet payloads are never cached. Idle active states are evicted. Completed
     prefixes retain only small flow-state records until session expiry.
+    A FIN or RST packet belongs to the current flow and immediately closes it.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(
@@ -373,7 +397,13 @@ def _extract_to_sqlite(
     connection = sqlite3.connect(name)
     active: OrderedDict[tuple, _Flow] = OrderedDict()
     count = 0
+    capture = {"packet_count": 0, "first_ns": None, "last_ns": None}
     watermark = 0
+    idle_ns = (
+        max(1, int(options.idle_timeout * 1_000_000_000))
+        if options.idle_timeout > 0
+        else 0
+    )
     initial_stat = _stat(path)
     if initial_stat != identity["stat"]:
         connection.close()
@@ -385,6 +415,11 @@ def _extract_to_sqlite(
             "CREATE TABLE flows (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, x BLOB NOT NULL)"
         )
         connection.execute("CREATE TABLE meta (json TEXT NOT NULL)")
+        connection.execute("CREATE TABLE capture_stats (json TEXT NOT NULL)")
+        connection.execute(
+            "CREATE TABLE flow_stats (id INTEGER PRIMARY KEY, "
+            "packet_count INTEGER NOT NULL, duration_ns INTEGER NOT NULL)"
+        )
 
         def flush(flow: _Flow) -> None:
             if flow.rows:
@@ -395,31 +430,38 @@ def _extract_to_sqlite(
                 )
                 flow.rows = None
 
-        for packet in _iter_packet_records(path):
+        def finish(flow: _Flow) -> None:
+            # A flow is finalized once; flushing a full feature prefix is not finalization
+            flush(flow)
+
+            assert flow.full_n > 0 and flow.min_packet_ns is not None
+            assert flow.max_packet_ns is not None
+            connection.execute(
+                "INSERT INTO flow_stats VALUES (?, ?, ?)",
+                (flow.identity, flow.full_n, flow.max_packet_ns - flow.min_packet_ns),
+            )
+
+        for packet in _iter_packet_records(path, capture):
             watermark = max(watermark, packet.time_ns)
-            if options.idle_timeout > 0:
-                cutoff = watermark - int(options.idle_timeout * 1_000_000_000)
-                while active and next(iter(active.values())).last_ns < cutoff:
+            if idle_ns:
+                cutoff = watermark - idle_ns
+                while active and next(iter(active.values())).last_ns <= cutoff:
                     _, old = active.popitem(last=False)
-                    flush(old)
+                    finish(old)
             src = (packet.src, packet.sport)
             dst = (packet.dst, packet.dport)
             endpoints = tuple(sorted((src, dst)))
             key = (packet.version, 6, *endpoints)
             flow = active.get(key)
             bare_syn = bool(packet.flags & 2) and not bool(packet.flags & 16)
-            # Same-ISN SYN retransmissions do not create a new connection.
+            # Same-origin, same-ISN SYN retransmissions keep the active flow.
             new_syn = (
                 flow is not None
                 and bare_syn
-                and (
-                    flow.syn_sequence != packet.sequence
-                    or flow.reset
-                    or len(flow.fin_directions) == 2
-                )
+                and (flow.syn_sequence != packet.sequence or src != flow.origin)
             )
             if new_syn:
-                flush(flow)
+                finish(flow)
                 del active[key]
                 flow = None
             if flow is None:
@@ -433,10 +475,29 @@ def _extract_to_sqlite(
                 count += 1
                 active[key] = flow
             flow.last_ns = watermark
+            flow.full_n += 1
+            lo, hi = flow.min_packet_ns, flow.max_packet_ns
+            flow.min_packet_ns = (
+                packet.time_ns if lo is None else min(lo, packet.time_ns)
+            )
+            flow.max_packet_ns = (
+                packet.time_ns if hi is None else max(hi, packet.time_ns)
+            )
             active.move_to_end(key)
             direction = 1 if src == flow.origin else -1
             if flow.rows is not None:
                 elapsed_us = max(0, packet.time_ns - flow.first_ns) / 1000.0
+                """
+                TCP Flag Decimal Mask Binary Mask Meaning
+                  FIN        1        00000001    Finish; terminate the connection
+                  SYN        2        00000010    Synchronize sequence numbers; establish a connection
+                  RST        4        00000100    Reset the connection
+                  PSH        8        00001000    Push data
+                  ACK        16       00010000    Acknowledgment
+                  URG        32       00100000    Urgent pointer is valid
+                  CWR        128      10000000    Congestion Window Reduced
+                  ECE        64       01000000    ECN-Echo (explicit congestion notification)
+                """
                 masks = (1, 2, 4, 8, 16, 32, 128, 64)
                 flow.rows.append(
                     [
@@ -452,12 +513,17 @@ def _extract_to_sqlite(
                 )
                 if len(flow.rows) >= options.packet_limit:
                     flush(flow)
-            if packet.flags & 1:
-                flow.fin_directions.add(direction)
-            if packet.flags & 4:
-                flow.reset = True
+            # End the session only after retaining the terminating packet
+            # (if the prefix is not already full). `flush()` is idempotent.
+            # The next packet with this tuple gets a new ID, even without SYN.
+            if packet.flags & (0x01 | 0x04):  # FIN or RST
+                finish(flow)
+                del active[key]
         for flow in active.values():
-            flush(flow)
+            finish(flow)
+
+        capture["flow_count"] = count
+        connection.execute("INSERT INTO capture_stats VALUES (?)", (_json(capture),))
         connection.execute("INSERT INTO meta VALUES (?)", (_json(identity),))
         connection.commit()
         if _stat(path) != initial_stat:
@@ -503,6 +569,14 @@ def _raw_cache(
                 meta = connection.execute("SELECT json FROM meta").fetchone()
                 if meta and json.loads(meta[0]) == identity:
                     connection.execute("SELECT id,n FROM flows LIMIT 1").fetchall()
+                    connection.execute(
+                        "SELECT id,packet_count,duration_ns FROM flow_stats LIMIT 1"
+                    ).fetchall()
+                    if (
+                        connection.execute("SELECT json FROM capture_stats").fetchone()
+                        is None
+                    ):
+                        raise ValueError("missing capture statistics")
                     LOG.info("[RAW HIT] %s", source["path"])
                     return output
         except (sqlite3.DatabaseError, ValueError):
@@ -542,6 +616,98 @@ def _select_flows(raw_sources, limit: int, minimum: int, seed: int):
     }, dict(counts)
 
 
+def _utc_date(ns: int) -> str:
+    return (
+        datetime.fromtimestamp(ns // 1_000_000_000, tz=timezone.utc).date().isoformat()
+    )
+
+
+def _dataset_statistics(
+    dataset, records, raw_sources, selected, candidates, duplicates, cache_key
+):
+    """Aggregate exact full-flow statistics for selected real flows, before augmentation."""
+    original = [0] * len(CLASS_NAMES)
+    eligible = [int(candidates.get(i, 0)) for i in range(len(CLASS_NAMES))]
+    retained = [len(selected.get(i, ())) for i in range(len(CLASS_NAMES))]
+    selected_ids = defaultdict(list)
+    for references in selected.values():
+        for database, identity, _ in references:
+            selected_ids[database].append(identity)
+
+    lo, hi = None, None
+    packet_counts, durations_ns = [], []
+    for source, database in raw_sources:
+        with _read_db(database) as connection:
+            capture = json.loads(
+                connection.execute("SELECT json FROM capture_stats").fetchone()[0]
+            )
+            original[source["label"]] += int(capture["flow_count"])
+            if capture["first_ns"] is not None:
+                lo = capture["first_ns"] if lo is None else min(lo, capture["first_ns"])
+                hi = capture["last_ns"] if hi is None else max(hi, capture["last_ns"])
+
+            ids = selected_ids.get(database, ())
+            for start in range(0, len(ids), 500):
+                batch = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = connection.execute(
+                    f"SELECT packet_count,duration_ns FROM flow_stats WHERE id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+
+                if len(rows) != len(batch):
+                    raise ValueError(f"Missing selected flow statistics in {database}")
+                for n, duration in rows:
+                    packet_counts.append(n)
+                    durations_ns.append(duration)
+
+    if len(packet_counts) != sum(retained) or any(
+        not 0 <= r <= e <= o for o, e, r in zip(original, eligible, retained)
+    ):
+        raise ValueError("Inconsistent dataset statistics")
+
+    bytes_total = sum(r["size"] for r in records)
+    return {
+        "dataset": dataset,
+        "cache_key": cache_key,
+        "collection_period": None if lo is None else [_utc_date(lo), _utc_date(hi)],
+        "collection_start_ns": lo,
+        "collection_end_ns": hi,
+        "number_of_pcap_files": len(records),
+        "raw_pcap_bytes": bytes_total,
+        "raw_pcap_size_gb": bytes_total / 1_000_000_000,
+        "unique_pcap_files": len(raw_sources),
+        "duplicate_pcap_files": len(duplicates),
+        "original_flows": sum(original),
+        "eligible_flows": sum(eligible),
+        "retained_flows": sum(retained),
+        "number_of_retained_classes": sum(n > 0 for n in retained),
+        "median_packets_per_flow": median(packet_counts) if packet_counts else None,
+        "median_flow_duration_s": median(durations_ns) / 1_000_000_000
+        if durations_ns
+        else None,
+        "auxiliary_traffic_used": dataset == "sc",
+        "class_distribution": {str(i): n for i, n in enumerate(retained)},
+        "class_statistics": {
+            str(i): {
+                "class_name": name,
+                "original": original[i],
+                "eligible": eligible[i],
+                "retained": retained[i],
+            }
+            for i, name in enumerate(CLASS_NAMES)
+        },
+        "statistics_scope": {
+            "files": "labelled input PCAPs before file deduplication",
+            "collection_period": "all packets in unique labelled captures; UTC",
+            "original_flows": "TCP sessions after file deduplication, before length filtering",
+            "retained_flows": "real flows after length filtering and class sampling, before augmentation",
+            "medians": "full observed TCP sessions of retained real flows; not truncated prefixes",
+            "auxiliary_traffic_used": "dataset annotation supplied by user, not inferred",
+        },
+    }
+
+
 def _load_sequence(database: Path, identity: int) -> np.ndarray:
     with _read_db(database) as connection:
         row = connection.execute(
@@ -559,6 +725,28 @@ def _fit(sequence: np.ndarray, length: int) -> np.ndarray:
     n = min(length, sequence.shape[1])
     output[:, :n] = sequence[:, :n]
     return output
+
+
+def _normalize_features(sequence: np.ndarray) -> np.ndarray:
+    """Scale a fitted (15, T) sequence for the NPZ view.
+
+    Preserve direction, binary flags and all-zero padding. Return a new
+    `float32` array so raw sequences remain available to the TCP simulator.
+    """
+    x = np.array(sequence, dtype=np.float32, copy=True)
+    if x.ndim != 2 or x.shape[0] != LEN_FEATURES:
+        raise ValueError("Expected TCP sequence with shape (15, T)")
+    if not np.isfinite(x).all() or np.any(x[2] < 0):
+        raise ValueError(
+            "Invalid TCP features: nonfinite value or negative elapsed time"
+        )
+
+    x[1] /= NORMALIZATION["packet_length_bytes"]
+    # Elapsed time (microseconds)
+    x[2] = np.log1p(x[2]) / np.log1p(NORMALIZATION["elapsed_time_us"])
+    x[3] /= NORMALIZATION["tcp_window_bytes"]
+    x[12] /= NORMALIZATION["ttl"]
+    return x
 
 
 @contextlib.contextmanager
@@ -596,7 +784,8 @@ def _build_arrays(selected, augmentation, simulator_class):
         sequences = [_load_sequence(db, identity) for db, identity, _ in references]
         base_ids = [f"{db.stem}:{identity}" for db, identity, _ in references]
         samples = [
-            _fit(sequence, augmentation.target_seq_len) for sequence in sequences
+            _normalize_features(_fit(sequence, augmentation.target_seq_len))
+            for sequence in sequences
         ]
         sources = [source for _, _, source in references]
         origins = list(base_ids)
@@ -622,7 +811,7 @@ def _build_arrays(selected, augmentation, simulator_class):
                         or not np.isfinite(sample).all()
                     ):
                         raise ValueError("TCP simulator returned invalid features")
-                    samples.append(np.asarray(sample, dtype=np.float32))
+                    samples.append(_normalize_features(sample))
                     origins.append(base_ids[index])
                     sources.append(references[index][2])
                     seeds.append(seed)
@@ -653,8 +842,9 @@ def _save_view(path: Path, arrays, provenance, metadata) -> None:
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
-    # Human-readable companion; NPZ itself is the authoritative atomic object.
+
     _atomic_json(path.with_suffix(".json"), metadata)
+    _atomic_json(path.with_suffix(".stats.json"), metadata["statistics"])
 
 
 def _load_view(path: Path, identity: str, target: int):
@@ -665,6 +855,9 @@ def _load_view(path: Path, identity: str, target: int):
             metadata = json.loads(str(stored["metadata"].item()))
             if metadata["cache_key"] != identity:
                 raise ValueError("cache key mismatch")
+            if metadata["statistics"]["cache_key"] != identity:
+                raise ValueError("statistics cache key mismatch")
+
             arrays = {
                 int(key[6:]): stored[key]
                 for key in stored.files
@@ -685,7 +878,16 @@ def _load_view(path: Path, identity: str, target: int):
                     or not np.isfinite(array).all()
                 ):
                     raise ValueError("invalid cache values")
-        LOG.info("[VIEW HIT] %s", path)
+
+        stats_path = path.with_suffix(".stats.json")
+        if not stats_path.is_file():
+            _atomic_json(stats_path, metadata["statistics"])
+        tex_path = path.with_suffix(".stats.tex")
+        if not tex_path.is_file():
+            stats = metadata["statistics"]
+            write_dataset_tables({stats["dataset"]: stats}, tex_path)
+        LOG.info("[VIEW HIT] %s; statistics=%s", path, stats_path)
+
         return arrays
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
         LOG.warning("[VIEW INVALID] %s: %s; rebuilding", path, exc)
@@ -775,6 +977,7 @@ def load_pcap_dataset(
         "sources": records,
         "classes": CLASS_NAMES,
         "features": FEATURE_NAMES,
+        "normalization": dict(NORMALIZATION),
         "pcap_options": dataclasses.asdict(options),
         "tcp_augmentation": dataclasses.asdict(augmentation),
         "num_samples_per_label": data_config.num_samples_per_label,
@@ -805,6 +1008,34 @@ def load_pcap_dataset(
                         "No TCP flow satisfies drop_seq_len; check capture protocol and labels"
                     )
 
+                statistics = _dataset_statistics(
+                    dataset,
+                    records,
+                    raw_sources,
+                    selected,
+                    candidates,
+                    duplicates,
+                    identity,
+                )
+                # Publish extraction statistics before augmentation begins
+                if _inventory(root, options) != records:
+                    raise RuntimeError(
+                        "Source inventory changed during statistics collection"
+                    )
+                _atomic_json(view_path.with_suffix(".stats.json"), statistics)
+                write_dataset_tables(
+                    {dataset: statistics}, view_path.with_suffix(".stats.tex")
+                )
+                LOG.info("[DATASET STATS] %s", view_path.with_suffix(".stats.json"))
+                LOG.info(
+                    "[DATASET STATS] %s: original=%d eligible=%d retained=%d classes=%d",
+                    dataset,
+                    statistics["original_flows"],
+                    statistics["eligible_flows"],
+                    statistics["retained_flows"],
+                    statistics["number_of_retained_classes"],
+                )
+
                 output, provenance, counts = _build_arrays(
                     selected, augmentation, tor.TCPSequenceSimulator
                 )
@@ -816,6 +1047,7 @@ def load_pcap_dataset(
                     "cache_key": identity,
                     "signature": signature,
                     "counts": counts,
+                    "statistics": statistics,
                     "candidate_flows": candidates,
                     "duplicates": duplicates,
                     "available_labels": sorted(output),
@@ -872,3 +1104,131 @@ def validate_episode(data_config, model_config, data) -> None:
         raise ValueError(
             f"Each selected class needs at least {required} samples; insufficient classes: {small}"
         )
+
+
+def write_dataset_tables(reports: dict[str, dict[str, Any]], output: Path) -> None:
+    datasets = ("cicdarknet", "tcub", "safesurf2025", "sc")
+    headers = (
+        r"\textsc{CICDarknet} & \textsc{Tcub} & \textsc{SafeSurf2025} & \textsc{Sc}"
+    )
+
+    def fmt(value, kind="int"):
+        if value is None:
+            return "--"
+        if kind == "period":
+            return "--".join(value) if value[0] != value[1] else value[0]
+        if kind == "bool":
+            return "Yes" if value else "No"
+        if kind == "gb":
+            return f"{value:.3f}"
+        if kind == "duration":
+            return f"{value:.6g}"
+        if kind == "median":
+            return f"{value:g}"
+        return f"{value:,}"
+
+    def row(label, field, kind="int"):
+        return (
+            label
+            + " & "
+            + " & ".join(fmt(reports.get(d, {}).get(field), kind) for d in datasets)
+            + r" \\"
+        )
+
+    overview = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        r"\renewcommand{\arraystretch}{1.15}",
+        r"\caption{Characteristics and statistics of the four datasets before and after preprocessing}",
+        r"\label{tab:dataset_overview}",
+        r"\begin{tabular}{lcccc}",
+        r"\toprule",
+        "Characteristic & " + headers + r" \\",
+        r"\midrule",
+        row("Collection period (UTC)", "collection_period", "period"),
+        row("Number of labeled PCAP files", "number_of_pcap_files"),
+        row("Raw labeled PCAP size (GB)", "raw_pcap_size_gb", "gb"),
+        row("Duplicate PCAP files removed", "duplicate_pcap_files"),
+        row("Extracted TCP flows", "original_flows"),
+        row("Eligible TCP flows", "eligible_flows"),
+        row("Retained TCP flows", "retained_flows"),
+        row("Number of retained classes", "number_of_retained_classes"),
+        r"\midrule",
+        row("Median packets per retained flow", "median_packets_per_flow", "median"),
+        row("Median retained flow duration (s)", "median_flow_duration_s", "duration"),
+        row("Auxiliary traffic used", "auxiliary_traffic_used", "bool"),
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table*}",
+    ]
+    classes = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        r"\renewcommand{\arraystretch}{1.15}",
+        r"\scriptsize",
+        r"\caption{Class-wise distribution of retained labeled TCP flows before data augmentation}",
+        r"\label{tab:class_distribution}",
+        r"\begin{tabular}{lrrrr}",
+        r"\toprule",
+        "Class & " + headers + r" \\",
+        r"\midrule",
+    ]
+    names = (
+        "Browsing",
+        "Chat",
+        "Email",
+        "File Transfer",
+        "P2P",
+        "Audio-Streaming",
+        "Video-Streaming",
+        "VoIP",
+    )
+    for i, name in enumerate(names):
+        classes.append(
+            name
+            + " & "
+            + " & ".join(
+                fmt(reports[d]["class_distribution"][str(i)]) if d in reports else "--"
+                for d in datasets
+            )
+            + r" \\"
+        )
+    classes += [
+        r"\midrule",
+        row("Total", "retained_flows"),
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table*}",
+    ]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("\n".join(overview + [""] + classes) + "\n", encoding="utf-8")
+
+
+def _report_cli():
+    parser = argparse.ArgumentParser(
+        description="Combine already collected extraction statistics into `LaTeX` tables."
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="Explicit `.stats.json` paths (one per dataset; avoid mixing experiment configurations).",
+    )
+    parser.add_argument("--output", type=Path, default=Path("dataset_tables.tex"))
+    args = parser.parse_args()
+
+    reports = {}
+    for path in args.report:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        dataset = report["dataset"]
+        if dataset not in set(_DATASETS.values()) or dataset in reports:
+            parser.error(f"Unknown or repeated dataset: {dataset}")
+        reports[dataset] = report
+
+    write_dataset_tables(reports, args.output)
+    print(args.output)
+
+
+if __name__ == "__main__":
+    _report_cli()
