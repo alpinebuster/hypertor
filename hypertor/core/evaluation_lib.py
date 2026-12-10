@@ -11,6 +11,7 @@ from typing import Callable, Optional, Tuple
 from absl import logging
 import numpy as np
 import torch
+from torch.utils.flop_counter import FlopCounterMode
 
 from hypertor.core import common
 from hypertor.core import common_ht
@@ -90,16 +91,86 @@ def count_model_parameters(
 
 
 @torch.no_grad()
+def profile_cnn_macs(
+    batch_provider: Callable[[], "common_ht.DatasetSamples"],
+    model: layerwise.LayerwiseModel,
+    device: torch.device,
+    custom_labels: Optional[list[int]] = None,
+    num_episodes: int = 20,
+) -> dict[str, float]:
+    """Measure target CNN convolution/matrix-product MACs per query flow.
+
+    Weight generation runs outside the counter. Non-MAC operations (e.g.
+    pooling, normalization, activation, and elementwise prototype distances)
+    are not included. Run separately from timing and memory profiling.
+    """
+    if num_episodes <= 0:
+        raise ValueError("`num_episodes` must be positive")
+
+    model.eval()
+    mac_ops = {
+        "convolution", "_convolution", "cudnn_convolution",
+        "_slow_conv2d_forward", "convolution_overrideable",
+        "mm", "addmm", "bmm", "baddbmm", "_scaled_mm",
+    }
+    macs_per_flow = []
+    for _ in range(num_episodes):
+        if custom_labels:
+            np.random.shuffle(custom_labels)
+
+        batch = batch_provider().to(device)
+        num_queries = int(batch.cnn_samples.shape[0])
+        if num_queries <= 0:
+            raise ValueError("Query batch must contain at least one flow")
+
+        generated_weights = model._train(
+            inputs=batch.transformer_samples,
+            labels=batch.transformer_labels,
+            mask=batch.transformer_masks,
+            mask_random_samples=False,
+            enable_fe_dropout=False,
+            only_shared_feature=False,
+        )
+        # Match the query path used by `profile_dataset` exactly.
+        with FlopCounterMode(display=False) as counter:
+            predictions = model._evaluate(
+                inputs=batch.cnn_samples,
+                weight_blocks=generated_weights,
+                training=False,
+            )
+
+        # PyTorch counts 2 FLOPs per MAC for these operators
+        op_counts = counter.get_flop_counts().get("Global", {})
+        mac_flops = sum(
+            flops for op, flops in op_counts.items()
+            if str(op).rsplit(".", 1)[-1] in mac_ops
+        )
+        if mac_flops <= 0:
+            raise RuntimeError(
+                "No supported convolution/matrix-product operations were counted; "
+                "check the PyTorch version and target CNN operators."
+            )
+        macs_per_flow.append(mac_flops / (2 * num_queries * 1e6))
+        del generated_weights, predictions, batch
+
+    return {
+        "cnn_macs_M_per_flow": float(np.mean(macs_per_flow)),
+        "cnn_macs_std_M_per_flow": float(np.std(macs_per_flow)),
+    }
+
+
+@torch.no_grad()
 def profile_dataset(
     batch_provider: Callable[[], "common_ht.DatasetSamples"],
     model: layerwise.LayerwiseModel,
     custom_labels: Optional[list[int]] = None,
     num_episodes: int = 100,
     warmup_episodes: int = 20,
+    num_mac_episodes: int = 20,
 ) -> dict[str, float]:
-    """Profile computational cost per episode."""
+    """Profile evaluation cost per episode and target CNN MACs per flow."""
 
-    if num_episodes <= 0 or warmup_episodes < 0:
+    if num_episodes <= 0 or warmup_episodes < 0 or num_mac_episodes <= 0:
         raise ValueError("Invalid profiling episode counts")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -144,7 +215,7 @@ def profile_dataset(
         predictions = model._evaluate(
             inputs=batch.cnn_samples,
             weight_blocks=generated_weights,
-            training=True,
+            training=False,
         )
 
         synchronize()
@@ -177,12 +248,20 @@ def profile_dataset(
             "model_total_ms": float(np.mean(total_times)),
             "model_total_std_ms": float(np.std(total_times)),
             "model_total_p95_ms": float(np.percentile(total_times, 95)),
-            "peak_memory_GB": (
+            "peak_eval_gpu_memory_GB": (
                 float(np.max(peak_memories)) if peak_memories else float("nan")
             ),
             "accuracy": float(np.mean(accuracies)),
         }
     )
+    # Separate untimed pass: counting must not affect reported latency/memory
+    results.update(profile_cnn_macs(
+        batch_provider=batch_provider,
+        model=model,
+        device=device,
+        custom_labels=custom_labels,
+        num_episodes=num_mac_episodes,
+    ))
 
     return results
 
@@ -249,6 +328,7 @@ def evaluate_dataset(
     """Runs evaluation loop for a specific dataset."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
+    model.eval()
     make_outputs_fn: Callable[
         [
             torch.Tensor,

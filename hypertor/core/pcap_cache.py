@@ -1205,6 +1205,15 @@ def write_dataset_tables(reports: dict[str, dict[str, Any]], output: Path) -> No
 
 
 def _report_cli():
+    """
+    python pcap_cache.py \
+        --report \
+            /path/to/cicdarknet/views/xxx.stats.json \
+            /path/to/tcub/views/xxx.stats.json \
+            /path/to/safesurf2025/views/xxx.stats.json \
+            /path/to/sc/views/xxx.stats.json \
+        --tex_output dataset_tables.tex
+    """
     parser = argparse.ArgumentParser(
         description="Combine already collected extraction statistics into `LaTeX` tables."
     )
@@ -1215,7 +1224,7 @@ def _report_cli():
         required=True,
         help="Explicit `.stats.json` paths (one per dataset; avoid mixing experiment configurations).",
     )
-    parser.add_argument("--output", type=Path, default=Path("dataset_tables.tex"))
+    parser.add_argument("--tex_output", type=Path, default=Path("dataset_tables.tex"))
     args = parser.parse_args()
 
     reports = {}
@@ -1226,8 +1235,8 @@ def _report_cli():
             parser.error(f"Unknown or repeated dataset: {dataset}")
         reports[dataset] = report
 
-    write_dataset_tables(reports, args.output)
-    print(args.output)
+    write_dataset_tables(reports, args.tex_output)
+    print(args.tex_output)
 
 
 if __name__ == "__main__":
