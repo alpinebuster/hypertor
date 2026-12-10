@@ -104,7 +104,8 @@ def _update_prototypes_on_batch(
     # In the early stage, the model is still learning the prototypes.
     # When the epoch is >= 100 in the later stage, the prototypes will be fixed and no longer increase dynamically.
     if (
-        epoch_number
+        variable_proto_config.adaptive_proto_allocation
+        and epoch_number
         < variable_proto_config.push_start + variable_proto_config.push_freq * 50
     ):
         # proto_dist_ -> (batch_size, n_prototypes, Hp, Wp)
@@ -404,7 +405,8 @@ def push_prototypes(
     # In the early stage, the model is still learning the prototypes.
     # When the epoch is >= 100 in the later stage, the prototypes will be fixed and no longer increase dynamically.
     if (
-        epoch_number
+        variable_proto_config.adaptive_proto_allocation
+        and epoch_number
         < variable_proto_config.push_start + variable_proto_config.push_freq * 50
     ):
         logging.info(f"{util.get_ddp_msg()}Step Updated: {epoch_number}")

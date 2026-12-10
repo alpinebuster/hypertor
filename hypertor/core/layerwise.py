@@ -1676,19 +1676,14 @@ class LayerwiseModel(nn.Module):
                 enable_weight_generation=do_gen_weights,
             )
             all_weight_blocks.append(weight_blocks)
-
             if self.model_config.use_variable_proto and hasattr(layer, "generator"):
                 for _, p in layer.generator.named_parameters():
                     p.requires_grad = do_gen_weights
-
-            # cnn
-            # [BCHW] -> [Bchw]
             inputs = layer.apply(
                 inputs,
                 weight_blocks=weight_blocks,
                 separate_bn_variables=self.separate_bn_variables,
             )
-
             # cnn_builder_heads
             if layer.head is not None:
                 head_blocks = layer.head.create(

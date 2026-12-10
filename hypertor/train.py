@@ -61,6 +61,7 @@ def make_variable_proto_config():
         coef_separation_cost=FLAGS.coef_separation_cost,
         coef_reg_protos=FLAGS.coef_reg_protos,
         coef_reg_last=FLAGS.coef_reg_last,
+        adaptive_proto_allocation=FLAGS.adaptive_proto_allocation,
     )
 
 
@@ -499,17 +500,51 @@ def train(
                 state.model = model
         assert isinstance(state.model, layerwise.LayerwiseModel)
 
-        if model_config.use_variable_proto:
+        if (
+            model_config.use_variable_proto
+            and not variable_proto_config.adaptive_proto_allocation
+        ):
+            expected_p = variable_proto_config.prototypes
+            num_classes = model_config.num_labels
+
             assert prototype_shape is not None
             assert prototype_class_identity is not None
             assert prototype_ids_per_class is not None
+
+            expected_total = num_classes * expected_p
+            if prototype_shape[0] != expected_total:
+                raise ValueError(
+                    f"Expected {expected_total} prototypes, "
+                    f"but got {prototype_shape[0]}. "
+                    "Check the checkpoint and train_log_dir."
+                )
+            counts = prototype_class_identity.sum(dim=0)
+            if (
+                counts.numel() != num_classes
+                or not torch.all(counts == expected_p)
+            ):
+                raise ValueError(
+                    f"Fixed-{expected_p} requires exactly "
+                    f"{expected_p} prototypes per class, "
+                    f"but got {counts.tolist()}."
+                )
+            for c in range(num_classes):
+                if len(prototype_ids_per_class.get(c, [])) != expected_p:
+                    raise ValueError(
+                        f"Invalid prototype IDs for class {c}."
+                    )
+            logging.info(
+                f"Fixed prototype allocation: "
+                f"{expected_p} prototypes per class, "
+                f"{expected_total} prototypes in total."
+            )
+
             state.vp_state = common_vp.VariableProtoState(
                 step_updated=step_updated,
                 prototype_shape=prototype_shape,
                 prototype_class_identity=prototype_class_identity,
                 prototype_ids_per_class=prototype_ids_per_class,
             )
-
             layer_filter_sizes, layer_strides, layer_paddings = state.model.conv_info()
             proto_layer_rf_info = compute_proto_layer_rf_info(
                 input_size=model_config.flows_shape,

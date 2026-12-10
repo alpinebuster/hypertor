@@ -41,10 +41,15 @@ class ProtoTrainConfig:
     coef_reg_protos: float
     coef_reg_last: float
 
+    adaptive_proto_allocation: bool = True
+
     def __post_init__(self):
+        if self.prototypes <= 0:
+            raise ValueError(
+                "`prototypes` must be a positive integer"
+            )
         if self.prototype_size is None:
             self.prototype_size = [1, 1]
-
         if len(self.prototype_size) != 2:
             raise ValueError("`prototype_size` must be a tuple of 2 ints")
 
