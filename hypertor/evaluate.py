@@ -26,18 +26,22 @@ FLAGS = flags.FLAGS
 DS_PRESETS = {
     "safesurf2025": {
         "train": "safesurf2025",
+        "val": "safesurf2025",
         "test": "safesurf2025",
     },
     "sc": {
         "train": "sc",
+        "val": "sc",
         "test": "sc",
     },
     "cicdarknet": {
         "train": "cicdarknet",
+        "val": "cicdarknet",
         "test": "cicdarknet",
     },
     "tcub": {
         "train": "tcub",
+        "val": "tcub",
         "test": "tcub",
     },
 }

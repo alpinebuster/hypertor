@@ -1,3 +1,3 @@
 # ProtoNet
 
-> `https://github.com/jakesnell/prototypical-networks`
+> `https://github.com/sicara/easy-few-shot-learning.git`
