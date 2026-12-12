@@ -1,0 +1,1046 @@
+"""Native LEXNet input, supervised source training, episodic support-only FT.
+HyperTor main raw-cache private API is used deliberately.
+"""
+
+import argparse
+import csv
+import dataclasses
+import hashlib
+import importlib.metadata
+import json
+import logging
+import math
+import random
+import sys
+import time
+import tempfile
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+from sklearn.preprocessing import MinMaxScaler
+from scipy.stats import kurtosis
+
+from utils.model_loading import load_model
+
+T = 20
+C = 32
+COEFS = dict(crs_ent=1.0, clst=0.8, sep=-0.08, reg_protos=1e-3, reg_last=1e-4)
+
+
+def parse_labels(spec, data):
+    if not spec:
+        labels = sorted(data)
+    else:
+        labels = []
+        for item in spec.split(","):
+            if "-" in item:
+                lo, hi = map(int, item.split("-"))
+                labels.extend(range(lo, hi + 1))
+            else:
+                labels.append(int(item))
+        labels = sorted(set(labels))
+
+    if not 2 <= len(labels) <= 8 or set(labels) - set(data):
+        raise ValueError(f"Invalid selected labels {labels}; available {sorted(data)}")
+
+    return labels
+
+
+def signed_sizes(raw):
+    """raw [15,L], first two rows direction and length; zero-pad to 20."""
+    raw = np.asarray(raw)
+    if raw.ndim != 2 or raw.shape[0] < 2 or not np.isfinite(raw).all():
+        raise ValueError("Invalid packet sequence")
+
+    z = np.zeros(T, dtype=np.float32)
+    n = min(T, raw.shape[1])
+    z[:n] = raw[0, :n] * raw[1, :n]
+
+    return z
+
+
+def load_pool(args, split, augment):
+    from hypertor.aug.tcp import tor
+    from hypertor.core import pcap_cache as pc
+    from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
+
+    root = Path(getattr(args, split + "_pcap_dir")).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(root)
+
+    options = pc.PcapOptions(
+        recursive=args.recursive,
+        packet_limit=args.packet_limit,
+        idle_timeout=args.idle_timeout,
+        label_map=getattr(args, split + "_label_map") or args.label_map,
+        strict_labels=True,
+        deduplicate=True,
+        sampling_seed=args.data_seed,
+    )
+    cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
+    records = pc._inventory(root, options)
+    implementation = pc._digest(
+        [pc._file_sha256(Path(pc.__file__)), importlib.metadata.version("scapy")]
+    )
+    with pc._build_lock(cache / ".build.lock"):
+        unique, _ = pc._deduplicate(root, records, cache, options.deduplicate)
+        raw_sources = [
+            (s, pc._raw_cache(root, s, cache, options, implementation)) for s in unique
+        ]
+        selected, _ = pc._select_flows(
+            raw_sources, args.samples_per_label, args.drop_seq_len, args.data_seed
+        )
+    if not selected:
+        raise ValueError(f"No eligible flows in {root}")
+
+    # Cache raw-derived signed arrays, not HyperTor's normalized tensors
+    # Only selected original flows contribute labels. Each augmented view has the same origin
+    cfg = TCPAugmentationConfig(
+        simulate_nagle=augment,
+        simulate_packet_shift=augment,
+        simulate_packet_loss=augment,
+        simulate_packet_duplication=False,
+        target_seq_len=T,
+        drop_seq_len=args.drop_seq_len,
+        seed=None,
+    )
+    key = pc._digest(
+        [
+            str(root),
+            records,
+            implementation,
+            pc._file_sha256(Path(tor.__file__)),
+            pc._file_sha256(Path(__file__)),
+            dataclasses.asdict(options),
+            dataclasses.asdict(cfg),
+            args.samples_per_label,
+            args.aug_variants,
+            args.aug_seed,
+        ]
+    )
+    out = Path(args.cache_dir) / "lexnet" / args.dataset / (key + ".npz")
+    if out.is_file():
+        with np.load(out, allow_pickle=False) as f:
+            return {
+                int(k[2:]): (f[k], f["a_" + k[2:]])
+                for k in f.files
+                if k.startswith("b_")
+            }
+
+    sim = TCPSequenceSimulator(cfg) if augment else None
+    data = {}
+    for label, refs in selected.items():
+        base, views = [], []
+        for db, identity, _ in refs:
+            raw = pc._load_sequence(db, identity)
+            base.append(signed_sizes(raw))
+            v = []
+            if sim is not None:
+                for j in range(args.aug_variants):
+                    seed = int(
+                        pc._digest([args.aug_seed + j, db.stem, identity])[:8], 16
+                    )
+                    with pc._isolated_seed(seed):
+                        augmented = sim.augment_tcp_sequence(raw.copy())
+
+                    if augmented.shape != (pc.LEN_FEATURES, T):
+                        raise ValueError(
+                            f"Unexpected augmentation shape: {augmented.shape}"
+                        )
+                    v.append(signed_sizes(augmented))
+
+            views.append(v)
+
+        b = np.stack(base)
+        a = np.asarray(views, dtype=np.float32).reshape(
+            len(b), args.aug_variants if augment else 0, T
+        )
+        data[label] = b, a
+        print(
+            f"{split}: class={label} base={len(b)} views/flow={a.shape[1]}", flush=True
+        )
+
+    if pc._inventory(root, options) != records:
+        raise RuntimeError("PCAP inventory changed during extraction")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=out.parent, suffix=".npz")
+    os.close(fd)
+    try:
+        np.savez_compressed(
+            name,
+            **{
+                f"{p}_{k}": v[i]
+                for k, v in data.items()
+                for i, p in enumerate(("b", "a"))
+            },
+        )
+        os.replace(name, out)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+    return data
+
+
+def fit_scalers(data, labels):
+    x = np.concatenate([data[k][0] for k in labels])
+    return MinMaxScaler().fit(np.abs(x)), MinMaxScaler().fit(np.sign(x))
+
+
+def transform(x, scalers):
+    # Equivalent to original np.concatenate + reshape(order='F'); no clipping.
+    x = np.asarray(x, np.float32)
+    size, direction = scalers
+    return np.stack(
+        [size.transform(np.abs(x)), direction.transform(np.sign(x))], axis=-1
+    )[:, None].astype(np.float32)
+
+
+def normalized_pool(data, scalers):
+    result = {}
+    for k, (b, a) in data.items():
+        b = transform(b, scalers)
+        a = (
+            transform(a.reshape(-1, T), scalers).reshape(len(b), a.shape[1], 1, T, 2)
+            if a.shape[1]
+            else np.empty((len(b), 0, 1, T, 2), np.float32)
+        )
+        result[k] = b, a
+    return result
+
+
+def draw_views(b, a, probability, rng):
+    x = b.copy()
+    if a.shape[1] and probability:
+        mask = rng.random(len(b)) < probability
+        idx = np.flatnonzero(mask)
+        if len(idx):
+            x[idx] = a[idx, rng.integers(a.shape[1], size=len(idx))]
+    return x
+
+
+def draw_views_gpu(b, a, probability, rng):
+    x = b.clone()
+    if a.shape[1] and probability:
+        ids = np.flatnonzero(rng.random(len(b)) < probability)
+        if len(ids):
+            ii = torch.as_tensor(ids, device=b.device)
+            jj = torch.as_tensor(
+                rng.integers(a.shape[1], size=len(ids)), device=b.device
+            )
+            x[ii] = a[ii, jj]
+    return x
+
+
+def episode(data, labels, n, k, q, rng):
+    chosen = rng.choice(labels, n, replace=False).tolist()
+    sb, sa, sy, qb, qy = [], [], [], [], []
+    for j, label in enumerate(chosen):
+        b, a = data[label]
+        # Retains independent support/query sampling as requested.
+        s = rng.choice(len(b), k, replace=False)
+        t = rng.choice(len(b), q, replace=False)
+        sb.append(b[s])
+        sa.append(a[s])
+        sy.extend([j] * k)
+        qb.append(b[t])
+        qy.extend([j] * q)
+
+    s = rng.permutation(n * k)
+    t = rng.permutation(n * q)
+
+    return (
+        np.concatenate(sb)[s],
+        np.concatenate(sa)[s],
+        np.asarray(sy)[s],
+        np.concatenate(qb)[t],
+        np.asarray(qy)[t],
+    )
+
+
+def build_model(n, owners, device):
+    identity = F.one_hot(torch.tensor(owners), n).float()  # upstream keeps on CPU
+    mapping = {i: [j for j, k in enumerate(owners) if k == i] for i in range(n)}
+    configuration = dict(
+        model_name="lexnet",
+        base_architecture="lexnet_backbone",
+        baseline_activation_function="sigmoid",
+        prototype_activation_function="log",
+    )
+
+    return load_model(
+        configuration, (len(owners), C, 1, 1), identity, mapping, [T, 2], n
+    ).to(device)
+
+
+def proto_owners(model):
+    return model.prototype_class_identity.argmax(1).tolist()
+
+
+def loss_fn(model, x, y):
+    logits, distances = model(x)
+    mask = model.prototype_class_identity.to(y.device)[..., y].T
+    max_dist = math.prod(model.prototype_shape[1:])
+    # Official objective including masks and L2 norm regularizers.
+    cluster = (max_dist - ((max_dist - distances) * mask).max(1).values).mean()
+    separation = (max_dist - ((max_dist - distances) * (1 - mask)).max(1).values).mean()
+    regp = model.prototype_vectors.norm(p=2)
+    reglast = (
+        model.last_layer.weight * (1 - model.prototype_class_identity.T.to(y.device))
+    ).norm(p=2)
+
+    return (
+        COEFS["crs_ent"] * F.cross_entropy(logits, y)
+        + COEFS["clst"] * cluster
+        + COEFS["sep"] * separation
+        + COEFS["reg_protos"] * regp
+        + COEFS["reg_last"] * reglast
+    )
+
+
+def optimizer(model, feature_lr, proto_lr, head_lr):
+    return torch.optim.Adam(
+        [
+            {
+                "params": model.features.parameters(),
+                "lr": feature_lr,
+                "weight_decay": 1e-3,
+            },
+            {"params": [model.prototype_vectors], "lr": proto_lr},
+            {"params": model.last_layer.parameters(), "lr": head_lr},
+        ]
+    )
+
+
+def stage(model, mode):
+    model.train(mode != "head")
+    for p in model.features.parameters():
+        p.requires_grad_(mode == "joint")
+
+    model.prototype_vectors.requires_grad_(mode != "head")
+    model.last_layer.weight.requires_grad_(mode == "head")
+    if mode == "warm":
+        model.features.eval()
+
+
+def update(model, opt, x, y):
+    opt.zero_grad(set_to_none=True)
+    loss = loss_fn(model, x, y)
+    loss.backward()
+    opt.step()
+    return float(loss.detach())
+
+
+@torch.no_grad()
+def push(model, x, y, device, batch_size, grow=False, cap=5):
+    """1x1 class-restricted nearest latent patch projection (no visualization I/O).
+    Optional growth: positive excess kurtosis of class-conditional distances,
+    upper quartile, capped per class. Preserves learned weights on expansion.
+    This is an adaptation of the original growth/rebuild loop, not a verbatim call.
+    """
+    model.eval()
+
+    owners = proto_owners(model)
+    n = model.nbclass
+    best = torch.full((len(owners),), float("inf"), device=device)
+    patch = model.prototype_vectors.detach().clone()
+    sums = torch.zeros(n, device=device)
+    counts = torch.zeros(n, device=device)
+    for i in range(0, len(x), batch_size):
+        z = x[i : i + batch_size].to(device)
+        yy = y[i : i + batch_size].to(device)
+        f, d = model.push_forward(z)  # [B,C,20,2], [B,P,20,2]
+        for cl in range(n):
+            rows = torch.nonzero(yy == cl, as_tuple=True)[0]
+            ps = [j for j, o in enumerate(owners) if o == cl]
+            if not len(rows):
+                continue
+            sums[cl] += d[rows][:, ps].flatten(1).min(1).values.sum()
+            counts[cl] += len(rows)
+            for j in ps:
+                dist = d[rows, j].reshape(-1)
+                v, idx = dist.min(0)
+                if v < best[j]:
+                    best[j] = v
+                    spatial = d.shape[2] * d.shape[3]
+                    r = rows[idx // spatial]
+                    pos = idx % spatial
+                    patch[j, :, 0, 0] = f[r, :, pos // d.shape[3], pos % d.shape[3]]
+
+    if not bool(torch.isfinite(best).all()):
+        raise ValueError("Push: class missing in training samples")
+
+    model.prototype_vectors.copy_(patch)
+    if not grow:
+        return model, False
+
+    means = (sums / counts).cpu().numpy()
+    if np.ptp(means) <= 1e-12 or not kurtosis(means) > 0:
+        return model, False
+
+    extra = [
+        k
+        for k in range(n)
+        if means[k] > np.percentile(means, 75) and owners.count(k) < cap
+    ]
+    if not extra:
+        return model, False
+
+    new = build_model(n, owners + extra, device)
+    new.features.load_state_dict(model.features.state_dict())
+    new.prototype_vectors[: len(owners)].copy_(model.prototype_vectors)
+    new.last_layer.weight[:, : len(owners)].copy_(model.last_layer.weight)
+
+    # Project new prototypes too, using their own same-class nearest patch
+    return push(new, x, y, device, batch_size, False, cap)[0], True
+
+
+def sync(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def reset_peak(device):
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def peak(device):
+    return (
+        torch.cuda.max_memory_allocated(device) / 1e9 if device.type == "cuda" else None
+    )
+
+
+def count(model):
+    # Stage flags may temporarily freeze learned tensors. Only upstream `ones` is permanently fixed
+    return sum(p.numel() for name, p in model.named_parameters() if name != "ones")
+
+
+def source_arrays(data, labels):
+    b = np.concatenate([data[k][0] for k in labels])
+    a = np.concatenate([data[k][1] for k in labels])
+    y = np.concatenate(
+        [np.full(len(data[k][0]), j, dtype=np.int64) for j, k in enumerate(labels)]
+    )
+    return b, a, y
+
+
+def tensor(x, device="cpu"):
+    return torch.as_tensor(x, device=device)
+
+
+def source_train(args, data, labels, device):
+    n = len(labels)
+    rng = np.random.default_rng(args.seed + 17)
+    b, a, y = source_arrays(data, labels)
+    sync(device)
+    reset_peak(device)
+    start = time.perf_counter()
+    model = build_model(
+        n, [i for i in range(n) for _ in range(args.prototypes)], device
+    )
+    opt = optimizer(model, args.source_lr, args.source_proto_lr, args.source_head_lr)
+
+    head_updates = 0
+    for step in range(1, args.train_steps + 1):
+        stage(model, "warm" if step <= args.source_warm_steps else "joint")
+        ids = rng.choice(len(b), min(args.batch_size, len(b)), replace=False)
+        x = draw_views(b[ids], a[ids], args.aug_probability, rng)
+        loss = update(model, opt, tensor(x, device), tensor(y[ids], device))
+
+        if step % args.push_every == 0 or step == args.train_steps:
+            # Projection on clean source training examples only; no target labels
+            model, changed = push(
+                model,
+                tensor(b),
+                tensor(y),
+                device,
+                args.batch_size,
+                grow=args.grow_source and step <= args.growth_until,
+                cap=args.max_prototypes,
+            )
+            if changed:
+                opt = optimizer(
+                    model, args.source_lr, args.source_proto_lr, args.source_head_lr
+                )
+
+            stage(model, "head")
+            for _ in range(args.source_head_steps):
+                ids = rng.choice(len(b), min(args.batch_size, len(b)), replace=False)
+                update(
+                    model,
+                    opt,
+                    tensor(
+                        draw_views(b[ids], a[ids], args.aug_probability, rng), device
+                    ),
+                    tensor(y[ids], device),
+                )
+                head_updates += 1
+
+        if step == 1 or step % args.log_every == 0 or step == args.train_steps:
+            print(
+                f"source {step}/{args.train_steps} loss={loss:.4f} P={len(proto_owners(model))}",
+                flush=True,
+            )
+
+    sync(device)
+    elapsed = time.perf_counter() - start
+    stats = dict(
+        gpu_hours=elapsed / 3600 if device.type == "cuda" else None,
+        source_wall_seconds=elapsed,
+        train_peak_memory_gb=peak(device),
+        source_model_params_m=count(model) / 1e6,
+        source_prototypes=len(proto_owners(model)),
+        source_head_updates=head_updates,
+    )
+    state = {
+        k: v.detach().cpu().clone() for k, v in model.features.state_dict().items()
+    }
+
+    return state, stats
+
+
+def adapt(args, state, n, sb, sa, sy, rng, device):
+    model = build_model(
+        n, [i for i in range(n) for _ in range(args.prototypes)], device
+    )
+    model.features.load_state_dict(state)
+    opt = optimizer(model, args.ft_lr, args.ft_proto_lr, args.ft_head_lr)
+    # Initial class-specific projection from labeled support set
+    clean = tensor(sb, device)
+    y = tensor(sy, device)
+    model, _ = push(model, clean, y, device, args.batch_size)
+
+    for step in range(1, args.ft_steps + 1):
+        stage(model, "joint")
+        update(model, opt, draw_views_gpu(sb, sa, args.aug_probability, rng), y)
+        if step == args.ft_steps or (
+            args.ft_push_every and step % args.ft_push_every == 0
+        ):
+            model, changed = push(
+                model,
+                clean,
+                y,
+                device,
+                args.batch_size,
+                grow=args.grow_target,
+                cap=args.max_prototypes,
+            )
+            if changed:
+                opt = optimizer(model, args.ft_lr, args.ft_proto_lr, args.ft_head_lr)
+
+    stage(model, "head")
+    for _ in range(args.ft_head_steps):
+        update(model, opt, draw_views_gpu(sb, sa, args.aug_probability, rng), y)
+
+    # Remove stale gradients and optimizer state before query. Training peak includes them
+    opt.zero_grad(set_to_none=True)
+    del opt
+    model.eval()
+
+    return model
+
+
+def evaluate(args, state, data, labels, n, device):
+    # Independent RNGs for task sampling, view selection, and model initialization
+    records = []
+    for i in range(-args.warmup, args.eval_episodes):
+        tag = 0 if i >= 0 else 1
+        ep_index = i if i >= 0 else -i - 1
+        rng = np.random.default_rng(
+            np.random.SeedSequence([args.eval_seed, tag, ep_index])
+        )
+        vrng = np.random.default_rng(
+            np.random.SeedSequence([args.seed, tag, ep_index, 19])
+        )
+        torch.manual_seed(
+            int(np.random.SeedSequence([args.seed, tag, ep_index]).generate_state(1)[0])
+        )
+        sb, sa, sy, qb, qy = episode(data, labels, n, args.k_shot, args.q_query, rng)
+
+        # Stage normalized support and query tensors before latency measurement
+        sb, sa, sy = tensor(sb, device), tensor(sa, device), tensor(sy, device)
+        xq = tensor(qb, device)
+        yq = tensor(qy, device)
+        sync(device)
+        reset_peak(device)
+        start = time.perf_counter()
+        model = adapt(args, state, n, sb, sa, sy, vrng, device)
+        sync(device)
+        ad = (time.perf_counter() - start) * 1000
+        am = peak(device)
+        del sb, sa, sy
+        reset_peak(device)
+        start = time.perf_counter()
+
+        with torch.no_grad():
+            bs = args.query_batch_size or len(xq)
+            logits = torch.cat(
+                [model(xq[j : j + bs])[0] for j in range(0, len(xq), bs)]
+            )
+
+        sync(device)
+        qt = (time.perf_counter() - start) * 1000
+        qm = peak(device)
+        acc = float((logits.argmax(1) == yq).float().mean()) * 100
+        row = dict(
+            episode=i,
+            accuracy_pct=acc,
+            adaptation_ms=ad,
+            query_ms_per_episode=qt,
+            adaptation_peak_memory_gb=am,
+            query_peak_memory_gb=qm,
+            target_params_m=count(model) / 1e6,
+            target_registered_params_m=sum(p.numel() for p in model.parameters()) / 1e6,
+            prototypes=len(proto_owners(model)),
+        )
+
+        if i >= 0:
+            records.append(row)
+        if i >= 0 and (i == 0 or (i + 1) % args.log_every == 0):
+            print(f"episode {i + 1}: acc={acc:.2f}%", flush=True)
+        del model, logits, xq, yq
+
+    return records
+
+
+def signature(args, data, labels):
+    keys = (
+        "dataset",
+        "seed",
+        "data_seed",
+        "tcp_aug",
+        "aug_probability",
+        "aug_variants",
+        "aug_seed",
+        "train_steps",
+        "source_lr",
+        "source_proto_lr",
+        "source_head_lr",
+        "source_warm_steps",
+        "source_head_steps",
+        "batch_size",
+        "push_every",
+        "growth_until",
+        "grow_source",
+        "max_prototypes",
+        "prototypes",
+        "device",
+    )
+    h = hashlib.sha256(
+        json.dumps({k: getattr(args, k) for k in keys}, sort_keys=True).encode()
+    )
+    h.update(str(labels).encode())
+    h.update(Path(__file__).read_bytes())
+    device = torch.device(args.device)
+    h.update(
+        str(
+            (
+                torch.__version__,
+                torch.version.cuda,
+                torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+            )
+        ).encode()
+    )
+
+    # Include exact normalized source arrays and upstream implementation
+    for label in labels:
+        for arr in data[label]:
+            h.update(str(arr.shape).encode())
+            h.update(arr.tobytes())
+    for p in (
+        "models/lexnet.py",
+        "models/lexnet_backbone.py",
+        "utils/model_loading.py",
+    ):
+        h.update((Path(args.lexnet_root) / p).read_bytes())
+
+    return h.hexdigest()
+
+
+def summarize(rows, stats, args, n, train_labels, test_labels, device):
+    avg = lambda k: float(np.mean([r[k] for r in rows]))
+    maxval = lambda k: max(r[k] for r in rows) if rows[0][k] is not None else None
+    acc = np.asarray([r["accuracy_pct"] for r in rows])
+    std = float(acc.std(ddof=1)) if len(acc) > 1 else 0.0
+    am = maxval("adaptation_peak_memory_gb")
+    qm = maxval("query_peak_memory_gb")
+    res = dict(
+        method="LEXNet",
+        dataset=args.dataset,
+        n_way=n,
+        k_shot=args.k_shot,
+        q_query=args.q_query,
+        tcp_aug=args.tcp_aug,
+        meta_model_params_m=None,
+        **stats,
+        target_params_m=avg("target_params_m"),
+        target_params_min_m=min(r["target_params_m"] for r in rows),
+        target_params_max_m=maxval("target_params_m"),
+        target_registered_params_m=avg("target_registered_params_m"),
+        target_prototypes_mean=avg("prototypes"),
+        accuracy_pct=float(acc.mean()),
+        episode_accuracy_std_pct=std,
+        accuracy_ci95_halfwidth_pct=1.96 * std / math.sqrt(len(acc)),
+        adaptation_ms=avg("adaptation_ms"),
+        query_ms_per_episode=avg("query_ms_per_episode"),
+        adaptation_gpu_hours=sum(r["adaptation_ms"] for r in rows) / 3.6e6
+        if device.type == "cuda"
+        else None,
+        adaptation_peak_memory_gb=am,
+        query_peak_memory_gb=qm,
+        eval_peak_memory_gb=max(am, qm) if am is not None else None,
+        peak_memory_gb=stats["train_peak_memory_gb"],
+        train_labels=train_labels,
+        test_labels=test_labels,
+        device=str(device),
+        gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        torch_version=torch.__version__,
+        augmentation_protocol="source_and_support_views_clean_query",
+        config=vars(args),
+    )
+
+    for k in ("adaptation_ms", "query_ms_per_episode"):
+        for pct in (50, 95):
+            res[f"{k}_p{pct}"] = float(np.percentile([r[k] for r in rows], pct))
+
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "results.json").write_text(json.dumps(res, indent=2, allow_nan=False))
+    with (out / "episodes.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=rows[0].keys())
+        w.writeheader()
+        w.writerows(rows)
+
+    fmt = lambda x: "N/A" if x is None else f"{x:.4f}"
+    cells = [
+        fmt(res[k])
+        for k in (
+            "meta_model_params_m",
+            "target_params_m",
+            "gpu_hours",
+            "adaptation_ms",
+            "query_ms_per_episode",
+            "peak_memory_gb",
+        )
+    ]
+    (out / "efficiency_row.tex").write_text(
+        r"LEXNet \cite{fauvel2023lightweight} & " + " & ".join(cells) + r" \\" + "\n"
+    )
+    (out / "accuracy_cell.tex").write_text(f"{res['accuracy_pct']:.2f}\n")
+    print(
+        json.dumps(
+            {
+                k: res[k]
+                for k in (
+                    "accuracy_pct",
+                    "target_params_m",
+                    "gpu_hours",
+                    "adaptation_ms",
+                    "query_ms_per_episode",
+                    "peak_memory_gb",
+                )
+            },
+            indent=2,
+        )
+    )
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
+    )
+    for k in (
+        "train-pcap-dir",
+        "test-pcap-dir",
+        "cache-dir",
+        "output-dir",
+        "source-checkpoint",
+        "train-labels",
+        "test-labels",
+        "label-map",
+        "train-label-map",
+        "test-label-map",
+    ):
+        p.add_argument("--" + k, default="")
+
+    p.add_argument("--lexnet-root", default=str(Path(__file__).resolve().parent))
+    p.add_argument("--hypertor-root", default="")
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--allow-shared-pool", action="store_true")
+    p.add_argument("--tcp-aug", action="store_true")
+    p.add_argument("--grow-target", action="store_true")
+    p.add_argument("--grow-source", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--retrain-source", action="store_true")
+    p.add_argument("--smoke-test", action="store_true")
+    p.add_argument("--reference-smoke-test", action="store_true")
+    p.add_argument("--prepare-only", action="store_true")
+    for k, v in dict(
+        n_way=0,
+        k_shot=10,
+        q_query=15,
+        samples_per_label=100,
+        packet_limit=256,
+        drop_seq_len=3,
+        data_seed=2026,
+        seed=2026,
+        eval_seed=2027,
+        aug_seed=2000,
+        aug_variants=2,
+        prototypes=1,
+        max_prototypes=5,
+        train_steps=10000,
+        source_warm_steps=100,
+        push_every=200,
+        growth_until=1000,
+        source_head_steps=20,
+        batch_size=64,
+        ft_steps=20,
+        ft_push_every=0,
+        ft_head_steps=5,
+        eval_episodes=1024,
+        warmup=50,
+        query_batch_size=0,
+        log_every=100,
+    ).items():
+        p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
+
+    for k, v in dict(
+        idle_timeout=120.0,
+        aug_probability=0.5,
+        source_lr=0.001,
+        source_proto_lr=0.1,
+        source_head_lr=0.01,
+        ft_lr=0.001,
+        ft_proto_lr=0.01,
+        ft_head_lr=0.01,
+    ).items():
+        p.add_argument("--" + k.replace("_", "-"), type=float, default=v)
+
+    return p
+
+
+def smoke(args, reference=False):
+    global build_model
+
+    if reference:
+        class Ref(nn.Module):
+            def __init__(self, n, owners):
+                super().__init__()
+                self.nbclass = n
+                self.prototype_shape = (len(owners), C, 1, 1)
+                self.prototype_class_identity = F.one_hot(
+                    torch.tensor(owners), n
+                ).float()
+                self.features = nn.Sequential(
+                    nn.Conv2d(1, C, 3, padding=1), nn.BatchNorm2d(C), nn.Sigmoid()
+                )
+                self.prototype_vectors = nn.Parameter(torch.rand(self.prototype_shape))
+                self.ones = nn.Parameter(
+                    torch.ones(self.prototype_shape), requires_grad=False
+                )
+                self.last_layer = nn.Linear(len(owners), n, bias=False)
+
+            def push_forward(self, x):
+                z = self.features(x)
+                p = self.prototype_vectors
+                d = F.relu(
+                    F.conv2d(z * z, self.ones)
+                    - 2 * F.conv2d(z, p)
+                    + p.square().sum((1, 2, 3))[None, :, None, None]
+                )
+                return z, d
+
+            def forward(self, x):
+                _, d = self.push_forward(x)
+                d = d.flatten(2).min(2).values
+                return self.last_layer(torch.log((d + 1) / (d + 1e-4))), d
+
+        build_model = lambda n, owners, device: Ref(n, owners).to(device)
+
+    torch.set_num_threads(1)
+    device = torch.device(args.device if not reference else "cpu")
+    rng = np.random.default_rng(9)
+    labels = [0, 1, 2, 3, 5, 6, 7]
+    raw = {
+        k: (
+            rng.integers(-1500, 1500, (20, T)).astype(np.float32),
+            rng.integers(-1500, 1500, (20, 2, T)).astype(np.float32),
+        )
+        for k in labels
+    }
+    scalers = fit_scalers(raw, labels)
+    data = normalized_pool(raw, scalers)
+    z = raw[0][0]
+    expected = np.concatenate(
+        [scalers[0].transform(abs(z)), scalers[1].transform(np.sign(z))], axis=1
+    ).reshape(len(z), 1, T, 2, order="F")
+    np.testing.assert_allclose(data[0][0], expected)
+
+    args.train_steps = 2
+    args.source_warm_steps = 1
+    args.push_every = 1
+    args.source_head_steps = 1
+    args.ft_steps = 2
+    args.ft_head_steps = 1
+    args.k_shot = 2
+    args.q_query = 2
+    args.eval_episodes = 2
+    args.warmup = 1
+    args.batch_size = 16
+    state, stats = source_train(args, data, labels, device)
+
+    before = {k: v.clone() for k, v in state.items()}
+    rows = evaluate(args, state, data, labels, 7, device)
+    assert all(torch.equal(before[k], v) for k, v in state.items())
+    assert all(0 <= r["accuracy_pct"] <= 100 and r["target_params_m"] > 0 for r in rows)
+    m = build_model(8, list(range(8)), device)
+
+    print(
+        "8-way learned parameters:",
+        count(m),
+        "all registered:",
+        sum(p.numel() for p in m.parameters()),
+    )
+    print(
+        "REFERENCE smoke test passed"
+        if reference
+        else "UPSTREAM LEXNet smoke test passed"
+    )
+
+
+def main():
+    args = parser().parse_args()
+    sys.path.insert(0, str(Path(args.lexnet_root).resolve()))
+    if args.hypertor_root:
+        sys.path.insert(1, str(Path(args.hypertor_root).resolve()))
+
+    logging.basicConfig(level=logging.INFO)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    if args.smoke_test or args.reference_smoke_test:
+        return smoke(args, args.reference_smoke_test)
+    if not all(
+        (args.train_pcap_dir, args.test_pcap_dir, args.cache_dir, args.output_dir)
+    ):
+        raise ValueError(
+            "Specify --train-pcap-dir --test-pcap-dir --cache-dir --output-dir"
+        )
+    if (
+        Path(args.train_pcap_dir).resolve() == Path(args.test_pcap_dir).resolve()
+        and not args.allow_shared_pool
+    ):
+        raise ValueError(
+            "Shared source/target pool requires explicit --allow-shared-pool"
+        )
+    if not (
+        0 <= args.aug_probability <= 1
+        and args.aug_variants >= 1
+        and args.packet_limit >= T
+        and 2 <= args.drop_seq_len <= args.packet_limit
+        and 1 <= args.prototypes <= args.max_prototypes
+    ):
+        raise ValueError("Invalid augmentation/prototype configuration")
+    if (
+        min(
+            args.train_steps,
+            args.push_every,
+            args.ft_steps,
+            args.eval_episodes,
+            args.batch_size,
+            args.log_every,
+            args.k_shot,
+            args.q_query,
+        )
+        <= 0
+        or min(
+            args.warmup,
+            args.source_head_steps,
+            args.ft_head_steps,
+            args.ft_push_every,
+            args.query_batch_size,
+        )
+        < 0
+    ):
+        raise ValueError("Invalid training/evaluation counts")
+
+    raw_train = load_pool(args, "train", args.tcp_aug)
+    raw_test = load_pool(args, "test", args.tcp_aug)
+    train_labels = parse_labels(args.train_labels, raw_train)
+    test_labels = parse_labels(args.test_labels, raw_test)
+    n = args.n_way or len(test_labels)
+    if not 2 <= n <= len(test_labels):
+        raise ValueError("Invalid N-way")
+    for k in test_labels:
+        if len(raw_test[k][0]) < max(args.k_shot, args.q_query):
+            raise ValueError(f"class {k} too few flows")
+
+    scalers = fit_scalers(raw_train, train_labels)
+    train = normalized_pool(raw_train, scalers)
+    test = normalized_pool(raw_test, scalers)
+    if args.prepare_only:
+        print("Data prepared")
+        return
+
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable")
+
+    key = signature(args, train, train_labels)
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    ckpt = (
+        Path(args.source_checkpoint)
+        if args.source_checkpoint
+        else out / "lexnet_source.pt"
+    )
+    if ckpt.is_file() and not args.retrain_source:
+        obj = torch.load(ckpt, map_location="cpu", weights_only=True)
+        if obj["signature"] != key:
+            raise ValueError(
+                "Source checkpoint configuration/data mismatch: change path or --retrain-source"
+            )
+        state, stats = obj["backbone"], obj["metrics"]
+        print("Reusing source training checkpoint", ckpt, flush=True)
+    else:
+        state, stats = source_train(args, train, train_labels, device)
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            dict(
+                signature=key,
+                backbone=state,
+                metrics=stats,
+                source_labels=train_labels,
+                scaler_params=[
+                    dict(scale=s.scale_.tolist(), offset=s.min_.tolist())
+                    for s in scalers
+                ],
+            ),
+            ckpt,
+        )
+
+    # GPU-resident initialization: no disk I/O or host transfer of source weights inside adaptation
+    state = {k: v.to(device) for k, v in state.items()}
+    rows = evaluate(args, state, test, test_labels, n, device)
+    summarize(rows, stats, args, n, train_labels, test_labels, device)
+
+
+if __name__ == "__main__":
+    """
+    python lexnet_tor.py \
+        --dataset sc \
+        --train-pcap-dir /data/sc/train \
+        --test-pcap-dir /data/sc/test \
+        --cache-dir /data/sc/cache \
+        --output-dir ./results/debug_lexnet \
+        --tcp-aug \
+        --prepare-only
+    """
+    main()

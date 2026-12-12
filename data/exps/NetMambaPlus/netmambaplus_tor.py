@@ -1,0 +1,629 @@
+"""Official NetMamba+ `fuse3_mamba` few-shot fine-tuning from a paired NPZ cache."""
+
+import argparse, csv, hashlib, json, math, random, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from src.util.loader_model import get_model_classifier
+from src.util.lr_decay import param_groups_lrd
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for x in iter(lambda: f.read(1 << 20), b""):
+            h.update(x)
+    return h.hexdigest()
+
+
+def parse_labels(text):
+    if not text:
+        return None
+
+    out = []
+    for x in text.split(","):
+        if "-" in x:
+            lo, hi = map(int, x.split("-"))
+            out += list(range(lo, hi + 1))
+        else:
+            out.append(int(x))
+
+    if len(out) != len(set(out)) or any(x not in range(8) for x in out):
+        raise ValueError("invalid class list")
+
+    return out
+
+
+def load_data(path):
+    with np.load(path, allow_pickle=False) as z:
+        meta = json.loads(str(z["metadata"].item()))
+        b, s, t, sa, ta, y, ids = (
+            z[x]
+            for x in [
+                "bytes",
+                "sizes",
+                "intervals",
+                "aug_sizes",
+                "aug_intervals",
+                "labels",
+                "flow_id",
+            ]
+        )
+
+    m = len(y)
+    if (
+        meta["schema"] != 1
+        or meta["seq_len"] != 20
+        or b.shape != (m, 1600)
+        or b.dtype != np.uint8
+        or s.shape != (m, 20)
+        or t.shape != (m, 20)
+        or sa.ndim != 3
+        or sa.shape[0] != m
+        or sa.shape[2] != 20
+        or sa.shape != ta.shape
+        or ids.shape != (m,)
+        or len(set(ids.tolist())) != m
+        or y.shape != (m,)
+        or not np.isin(y, range(8)).all()
+    ):
+        raise ValueError("invalid paired cache")
+    if any(not np.isfinite(a).all() for a in [s, t, sa, ta]):
+        raise ValueError("non-finite inputs")
+
+    lim = 3000 if meta["size_key"] == "signed_sizes" else 1500
+    if any(((a < 0) | (a > lim)).any() for a in [s, sa]) or any(
+        ((a < 0.5) | (a > 1)).any() for a in [t, ta]
+    ):
+        raise ValueError("invalid native normalization")
+
+    return dict(
+        bytes=b,
+        sizes=s,
+        intervals=t,
+        aug_sizes=sa,
+        aug_intervals=ta,
+        labels=y,
+        ids=ids,
+        meta=meta,
+    )
+
+
+def make_episode(data, labels, n, k, q, rng, disjoint=False):
+    classes = rng.choice(labels, n, replace=False)
+    si = []
+    qi = []
+    sy = []
+    qy = []
+    for local, c in enumerate(classes):
+        pool = np.flatnonzero(data["labels"] == c)
+        if disjoint:
+            inds = rng.choice(pool, k + q, replace=False)
+            a, b = inds[:k], inds[k:]
+        else:
+            a = rng.choice(pool, k, replace=False)
+            b = rng.choice(pool, q, replace=False)
+
+        si.extend(a)
+        qi.extend(b)
+        sy.extend([local] * k)
+        qy.extend([local] * q)
+
+    s = rng.permutation(len(si))
+    qperm = rng.permutation(len(qi))
+
+    return (
+        np.asarray(si)[s],
+        np.asarray(sy)[s],
+        np.asarray(qi)[qperm],
+        np.asarray(qy)[qperm],
+        classes,
+    )
+
+
+def tensors(data, idx, labels, device, include_aug=False):
+    b = (
+        torch.as_tensor(data["bytes"][idx], device=device)
+        .float()
+        .reshape(-1, 1, 1, 1600)
+        / 127.5
+        - 1
+    )
+    s = torch.as_tensor(data["sizes"][idx], device=device, dtype=torch.float32)
+    t = torch.as_tensor(data["intervals"][idx], device=device, dtype=torch.float32)
+    y = torch.as_tensor(labels, device=device, dtype=torch.long)
+    sa = (
+        torch.as_tensor(data["aug_sizes"][idx], device=device, dtype=torch.float32)
+        if include_aug
+        else None
+    )
+    ta = (
+        torch.as_tensor(data["aug_intervals"][idx], device=device, dtype=torch.float32)
+        if include_aug
+        else None
+    )
+    return b, s, t, y, sa, ta
+
+
+def official_model(args, n, size_key, device):
+    root = Path(args.netmamba_root).resolve()
+    src = root / "src"
+    if not (src / "util" / "loader_model.py").is_file():
+        raise FileNotFoundError(src / "util" / "loader_model.py")
+    sys.path.insert(0, str(src))
+
+    cfg = SimpleNamespace(
+        model="fuse3_mamba_classifier",
+        nb_classes=n,
+        drop_path=args.drop_path,
+        num_packet=5,
+        num_packet_byte=320,
+        stride_size=4,
+        seq_len=20,
+        size_key=size_key,
+    )
+    model = get_model_classifier(cfg)
+    ck = torch.load(
+        args.checkpoint, map_location="cpu"
+    )  # only load trusted official checkpoint
+    if not isinstance(ck, dict) or "model" not in ck:
+        raise ValueError("official checkpoint should contain model state dict")
+    state = ck["model"]
+    expected = model.state_dict()
+    encoder = {}
+    # Decoder size distinguishes released unsigned vs signed pretraining even though encoder shapes match
+    decoder = state.get("size_decoder_pred.weight")
+    if decoder is None:
+        raise ValueError(
+            "expected fuse3_mamba pre-training checkpoint with size decoder, not a downstream checkpoint"
+        )
+
+    expected_size = 1503 if size_key == "sizes" else 3003
+    if decoder.shape != (expected_size, 256):
+        raise ValueError(
+            f"Checkpoint size decoder {tuple(decoder.shape)} incompatible with {size_key}; expected {(expected_size, 256)}"
+        )
+
+    for key, v in expected.items():
+        if key.startswith("head."):
+            continue
+        if key not in state or state[key].shape != v.shape:
+            raise ValueError(
+                f"Checkpoint missing/incompatible: {key}; choose correct fuse3_mamba checkpoint"
+            )
+        encoder[key] = state[key]
+
+    incompatible = model.load_state_dict(encoder, strict=False)
+    if incompatible.unexpected_keys or set(incompatible.missing_keys) != {
+        k for k in expected if k.startswith("head.")
+    }:
+        raise RuntimeError(incompatible)
+
+    model.to(device)
+
+    def groups():
+        p = param_groups_lrd(
+            model,
+            weight_decay=args.weight_decay,
+            no_weight_decay_list=model.no_weight_decay(),
+            layer_decay=args.layer_decay,
+        )
+        for g in p:
+            g["lr"] = args.ft_lr * g["lr_scale"]
+        return p
+
+    return model, groups
+
+
+def sync(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def reset_peak(device):
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def peak(device):
+    return (
+        torch.cuda.max_memory_allocated(device) / 1e9 if device.type == "cuda" else None
+    )
+
+
+def logits(model, b, s, t):
+    return model(b, s, t)["logits"]
+
+
+def run_episode(model, groups, initial, support, query, args, device, aug_seed):
+    b, s, t, y, sa, ta = support
+    qb, qs, qt, qy, _, _ = query
+    # Include restore, fresh head, optimizer construction, and all support-only updates
+    model.zero_grad(set_to_none=True)
+    sync(device)
+    reset_peak(device)
+    start = time.perf_counter()
+    model.load_state_dict(initial, strict=True)
+    nn.init.trunc_normal_(model.head.weight, std=2e-5)
+    if model.head.bias is not None:
+        nn.init.zeros_(model.head.bias)
+    model.train()
+
+    optimizer = torch.optim.AdamW(groups(), lr=args.ft_lr)
+    gen = torch.Generator(device=device).manual_seed(aug_seed)
+    micro = args.ft_batch_size
+    ns = len(y)
+    for step in range(args.ft_steps):
+        optimizer.zero_grad(set_to_none=True)
+        # Both arms see exactly the same number of labeled base flows and optimizer updates
+        if args.tcp_aug:
+            variant = torch.randint(sa.shape[1], (ns,), generator=gen, device=device)
+            rows = torch.arange(ns, device=device)
+            use = torch.rand(ns, generator=gen, device=device) < args.aug_probability
+            ss = torch.where(use[:, None], sa[rows, variant], s)
+            tt = torch.where(use[:, None], ta[rows, variant], t)
+        else:
+            ss, tt = s, t
+
+        for i in range(0, ns, micro):
+            sl = slice(i, min(i + micro, ns))
+            z = logits(model, b[sl], ss[sl], tt[sl])
+            loss = (
+                F.cross_entropy(
+                    z, y[sl], reduction="sum", label_smoothing=args.smoothing
+                )
+                / ns
+            )
+            loss.backward()
+
+        optimizer.step()
+
+    model.zero_grad(set_to_none=True)
+    del optimizer
+
+    model.eval()
+    sync(device)
+    elapsed = (time.perf_counter() - start) * 1000
+    mem = peak(device)
+    reset_peak(device)
+    start = time.perf_counter()
+    with torch.no_grad():
+        chunk = args.query_batch_size or len(qy)
+        out = torch.cat(
+            [
+                logits(model, qb[i : i + chunk], qs[i : i + chunk], qt[i : i + chunk])
+                for i in range(0, len(qy), chunk)
+            ]
+        )
+
+    sync(device)
+    q_ms = (time.perf_counter() - start) * 1000
+    q_mem = peak(device)
+    if not torch.isfinite(out).all():
+        raise RuntimeError("non-finite query logits")
+
+    return {
+        "accuracy_pct": 100 * (out.argmax(1) == qy).float().mean().item(),
+        "adaptation_ms": elapsed,
+        "query_ms_per_episode": q_ms,
+        "adaptation_peak_memory_gb": mem,
+        "query_peak_memory_gb": q_mem,
+    }
+
+
+def summarize(rows, key, fn):
+    values = [r[key] for r in rows if r[key] is not None]
+    return float(fn(values)) if values else None
+
+
+def seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def evaluate(data, args, model, groups, device):
+    labels = parse_labels(args.labels) or sorted(set(data["labels"].tolist()))
+    n = args.n_way or len(labels)
+    if not 2 <= n <= min(8, len(labels)) or not set(labels) <= set(
+        data["labels"].tolist()
+    ):
+        raise ValueError(f"Invalid N-way or requested labels: {labels}, N={n}")
+
+    required = (
+        args.k_shot + args.q_query if args.disjoint else max(args.k_shot, args.q_query)
+    )
+    small = {
+        c: int(np.sum(data["labels"] == c))
+        for c in labels
+        if np.sum(data["labels"] == c) < required
+    }
+    if small:
+        raise ValueError(f"Need {required} base flows per class; insufficient {small}")
+    if args.tcp_aug and not data["aug_sizes"].shape[1]:
+        raise ValueError("cache contains no TCP-Aug variants; rerun preparation")
+
+    initial = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    rows = []
+    outdir = Path(args.output_dir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    with (outdir / "episodes.csv").open("w", newline="") as file:
+        writer = None
+        for i in range(-args.warmup, args.eval_episodes):
+            # Deterministic, identical base episodes across Aug arms and independent of warm-up
+            phase = 0 if i < 0 else 1
+            idx = i + args.warmup if i < 0 else i
+            rng = np.random.default_rng(
+                np.random.SeedSequence([args.eval_seed, phase, idx])
+            )
+            si, sy, qi, qy, classes = make_episode(
+                data, labels, n, args.k_shot, args.q_query, rng, args.disjoint
+            )
+            seed = int(
+                np.random.SeedSequence([args.seed, phase, idx]).generate_state(1)[0]
+            )
+            seed_all(seed)
+            support = tensors(data, si, sy, device, include_aug=args.tcp_aug)
+            query = tensors(data, qi, qy, device)
+            row = run_episode(
+                model, groups, initial, support, query, args, device, seed
+            )
+
+            if i >= 0:
+                row.update(
+                    episode=i,
+                    global_classes=" ".join(map(str, classes)),
+                    support_ids=" ".join(map(str, si)),
+                    query_ids=" ".join(map(str, qi)),
+                )
+                if writer is None:
+                    writer = csv.DictWriter(file, fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+                file.flush()
+                rows.append(row)
+                if (i + 1) % args.log_every == 0 or i + 1 == args.eval_episodes:
+                    print(
+                        f"Episode {i + 1}: mean accuracy={summarize(rows, 'accuracy_pct', np.mean):.3f}%",
+                        flush=True,
+                    )
+
+    acc = summarize(rows, "accuracy_pct", np.mean)
+    std = (
+        summarize(rows, "accuracy_pct", lambda a: np.std(a, ddof=1))
+        if len(rows) > 1
+        else None
+    )
+    adapt = summarize(rows, "adaptation_ms", np.mean)
+    query = summarize(rows, "query_ms_per_episode", np.mean)
+    ap = summarize(rows, "adaptation_peak_memory_gb", max)
+    qp = summarize(rows, "query_peak_memory_gb", max)
+    ep = max(ap, qp) if ap is not None and qp is not None else None
+    ft_gpu_h = (
+        sum(r["adaptation_ms"] for r in rows) / 3.6e6 if device.type == "cuda" else None
+    )
+    target = sum(p.numel() for p in model.parameters())
+    head = sum(p.numel() for p in model.head.parameters())
+    results = dict(
+        method="NetMamba+",
+        dataset=args.dataset,
+        n_way=n,
+        k_shot=args.k_shot,
+        q_query=args.q_query,
+        tcp_aug=args.tcp_aug,
+        meta_model_params_m=None,
+        target_params_m=target / 1e6,
+        encoder_params_m=(target - head) / 1e6,
+        head_params_m=head / 1e6,
+        gpu_hours=ft_gpu_h if args.gpu_hours_scope == "adaptation" else None,
+        offline_pretrain_gpu_hours=None,
+        additional_pretraining_gpu_hours=0 if device.type == "cuda" else None,
+        adaptation_gpu_hours=ft_gpu_h,
+        accuracy_pct=acc,
+        episode_accuracy_std_pct=std,
+        accuracy_ci95_halfwidth=1.96 * std / math.sqrt(len(rows))
+        if std is not None
+        else None,
+        adaptation_ms=adapt,
+        query_ms_per_episode=query,
+        train_peak_memory_gb=None,
+        adaptation_peak_memory_gb=ap,
+        query_peak_memory_gb=qp,
+        eval_peak_memory_gb=ep,
+        peak_memory_gb={"offline": None, "adaptation": ap, "evaluation": ep}[
+            args.peak_scope
+        ],
+        adaptation_p50_ms=summarize(rows, "adaptation_ms", np.median),
+        adaptation_p95_ms=summarize(
+            rows, "adaptation_ms", lambda x: np.percentile(x, 95)
+        ),
+        query_p50_ms=summarize(rows, "query_ms_per_episode", np.median),
+        query_p95_ms=summarize(
+            rows, "query_ms_per_episode", lambda x: np.percentile(x, 95)
+        ),
+        gpu_name=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        torch_version=str(torch.__version__),
+        cuda_version=torch.version.cuda,
+        cache_sha256=sha(args.cache) if args.cache else None,
+        checkpoint_sha256=sha(args.checkpoint) if args.checkpoint else None,
+        cache_metadata=data["meta"],
+        config=vars(args),
+        sampling_protocol="disjoint"
+        if args.disjoint
+        else "independent_without_replacement",
+        augmentation_protocol="support_sequence_views_only_clean_query",
+    )
+    (outdir / "results.json").write_text(
+        json.dumps(results, indent=2, allow_nan=False) + "\n"
+    )
+
+    def fmt(x):
+        return "N/A" if x is None else f"{x:.4f}"
+
+    keys = [
+        "meta_model_params_m",
+        "target_params_m",
+        "gpu_hours",
+        "adaptation_ms",
+        "query_ms_per_episode",
+        "peak_memory_gb",
+    ]
+    (outdir / "efficiency_row.tex").write_text(
+        "NetMamba+ \\cite{wang2026netmamba} & "
+        + " & ".join(fmt(results[k]) for k in keys)
+        + " \\\\ \n"
+    )
+    (outdir / "accuracy_cell.tex").write_text(f"{acc:.2f}\n")
+    print(json.dumps({k: results[k] for k in ["accuracy_pct"] + keys}, indent=2))
+
+    return results
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--netmamba-root", default=str(Path(__file__).resolve().parent.parent)
+    )
+    p.add_argument(
+        "--dataset", default="sc", choices=["cicdarknet", "tcub", "safesurf2025", "sc"]
+    )
+    p.add_argument("--cache")
+    p.add_argument("--checkpoint")
+    p.add_argument("--output-dir", default="./results/netmambaplus")
+    p.add_argument("--labels")
+    p.add_argument("--n-way", type=int)
+    p.add_argument("--k-shot", type=int, default=10)
+    p.add_argument("--q-query", type=int, default=15)
+    p.add_argument("--disjoint", action="store_true")
+    p.add_argument("--tcp-aug", action="store_true")
+    p.add_argument("--aug-probability", type=float, default=0.5)
+    p.add_argument("--ft-steps", type=int, default=20)
+    p.add_argument("--ft-batch-size", type=int, default=16)
+    p.add_argument("--query-batch-size", type=int, default=0)
+    p.add_argument("--ft-lr", type=float, default=5e-4)
+    p.add_argument("--layer-decay", type=float, default=0.75)
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--smoothing", type=float, default=0.1)
+    p.add_argument("--drop-path", type=float, default=0.1)
+    p.add_argument("--eval-episodes", type=int, default=1024)
+    p.add_argument("--warmup", type=int, default=50)
+    p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--eval-seed", type=int, default=2027)
+    p.add_argument("--log-every", type=int, default=25)
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument(
+        "--gpu-hours-scope", choices=["offline", "adaptation"], default="offline"
+    )
+    p.add_argument(
+        "--peak-scope",
+        choices=["offline", "adaptation", "evaluation"],
+        default="offline",
+    )
+    p.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="CPU synthetic reference only, no real Mamba",
+    )
+    a = p.parse_args()
+
+    seed_all(a.seed)
+    if (
+        min(
+            a.k_shot,
+            a.q_query,
+            a.ft_steps,
+            a.ft_batch_size,
+            a.eval_episodes,
+            a.log_every,
+        )
+        < 1
+        or a.query_batch_size < 0
+        or a.warmup < 0
+        or not 0 <= a.aug_probability <= 1
+        or a.ft_lr <= 0
+    ):
+        p.error("invalid experiment settings")
+    if a.smoke_test:
+        import tempfile
+
+        torch.set_num_threads(1)
+        a.device = "cpu"
+        a.k_shot = 2
+        a.q_query = 2
+        a.ft_steps = 2
+        a.eval_episodes = 2
+        a.warmup = 1
+        a.tcp_aug = True
+        a.log_every = 1
+        labels = [0, 1, 2, 3, 5, 6, 7]
+        a.n_way = 7
+        rng = np.random.default_rng(2)
+        m = len(labels) * 5
+        data = {
+            "labels": np.repeat(labels, 5),
+            "bytes": rng.integers(0, 256, (m, 1600), dtype=np.uint8),
+            "sizes": rng.uniform(0, 1500, (m, 20)).astype("f"),
+            "intervals": rng.uniform(0.5, 1, (m, 20)).astype("f"),
+            "aug_sizes": rng.uniform(0, 1500, (m, 2, 20)).astype("f"),
+            "aug_intervals": rng.uniform(0.5, 1, (m, 2, 20)).astype("f"),
+            "meta": {"size_key": "sizes", "seq_len": 20},
+        }
+
+        class Ref(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.head = nn.Linear(3, 7, bias=False)
+
+            def forward(self, b, s, t):
+                return {
+                    "logits": self.head(
+                        torch.stack([b.mean((1, 2, 3)), s.mean(1) / 1500, t.mean(1)], 1)
+                    )
+                }
+
+        model = Ref()
+        device = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as d:
+            a.output_dir = d
+            result = evaluate(
+                data, a, model, lambda: [{"params": model.parameters()}], device
+            )
+            assert result["target_params_m"] == 21 / 1e6 and result["gpu_hours"] is None
+        print("CPU reference smoke test passed (not official Mamba)")
+        return
+
+    if not a.cache or not a.checkpoint:
+        p.error("--cache and --checkpoint required")
+
+    device = torch.device(a.device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        p.error(
+            "official fused Mamba requires working CUDA; use --smoke-test for CPU reference"
+        )
+    torch.cuda.set_device(device)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
+    data = load_data(a.cache)
+    if data["meta"]["dataset"] != a.dataset:
+        raise ValueError("cache dataset does not match --dataset")
+
+    labels = parse_labels(a.labels) or sorted(set(data["labels"].tolist()))
+    n = a.n_way or len(labels)
+    if not 2 <= n <= min(8, len(labels)) or not set(labels) <= set(
+        data["labels"].tolist()
+    ):
+        raise ValueError("invalid labels / n-way")
+        
+    model, groups = official_model(a, n, data["meta"]["size_key"], device)
+    evaluate(data, a, model, groups, device)
+
+
+if __name__ == "__main__":
+    main()

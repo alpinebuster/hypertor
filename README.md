@@ -74,9 +74,7 @@ sudo journalctl -e -f -u tor@default
 Folder `scripts` contains several training scripts for chosen datasets. They can be executed as follows:
 
 ```shell
-poetry install --extras gpu
-poetry env activate
-# or
+poetry install --extras gpu --with metarocketc --with protonet
 source $(poetry env info -p)/bin/activate
 ./scripts/darkflow_1shot.sh --data_numpy_dir=./data/to/cache --train_log_dir=./data/to/logs/torch
 ```

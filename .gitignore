@@ -1,4 +1,3 @@
-*.pth
 id_rsa
 data/net_mamba
 data/pcap
@@ -24,3 +23,4 @@ __pycache__
 *.out
 *.bak
 temp.*
+data/_traces/**/*.pth

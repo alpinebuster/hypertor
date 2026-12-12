@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "hypertor"
-version = "1.6.6"
+version = "1.6.7"
 description = "Transformer-Generated CNNs with Fingerprint-Guided Unlabeled Context and Variable Prototypes for Few-Shot Tor Traffic Classification."
 authors = ["__z__ <imzqqq@hotmail.com>"]
 license = "AGPL-3.0-or-later"
@@ -91,6 +91,18 @@ gpu = [
 safetensors = "^0.7.0"
 transformers = "^4.57.3"
 
+# Benchmark dependencies
+# `poetry install --extras gpu --with metarocketc`
+[tool.poetry.group.metarocketc]
+optional = true
+[tool.poetry.group.metarocketc.dependencies]
+numba = "^0.68.1"
+
+# `poetry install --extras gpu --with protonet`
+[tool.poetry.group.protonet]
+optional = true
+[tool.poetry.group.protonet.dependencies]
+easyfsl = { path = "./data/exps/ProtoNet", develop = true }
 
 [tool.poetry.group.dev.dependencies]
 setuptools = "80.0.0" # `Tensorboard requires this version or below`

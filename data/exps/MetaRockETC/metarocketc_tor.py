@@ -1,0 +1,916 @@
+"""MetaRockETC on HyperTor PCAP episodes."""
+
+import argparse
+import contextlib
+import dataclasses
+import json
+import logging
+import math
+import os
+import platform
+import random
+import statistics
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import numba
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from few_shot_learning_system import MAMLFewShotClassifier
+
+
+def seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def sync(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def peak(device):
+    return (
+        torch.cuda.max_memory_allocated(device) / 1e9 if device.type == "cuda" else None
+    )
+
+
+def reset_peak(device):
+    sync(device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def to_device(episode, device):
+    return tuple(x.to(device) for x in episode)
+
+
+def parse_labels(text):
+    if text is None:
+        return None
+
+    result = []
+    for part in text.split(","):
+        if "-" in part:
+            a, b = map(int, part.split("-"))
+            result.extend(range(a, b + 1))
+        else:
+            result.append(int(part))
+    if (
+        not result
+        or len(set(result)) != len(result)
+        or not set(result) <= set(range(8))
+    ):
+        raise ValueError(f"Invalid class IDs: {result}")
+
+    return result
+
+
+def load_data(args, path, label_map, aug_enabled):
+    from hypertor.core.common_ht import DatasetConfig
+    from hypertor.core.train_lib import make_numpy_array
+    from hypertor.aug.tcp.tor import TCPAugmentationConfig
+
+    opts = dict(
+        simulate_nagle=aug_enabled and args.nagle,
+        simulate_packet_shift=aug_enabled and args.shift,
+        simulate_packet_loss=aug_enabled and args.loss,
+        simulate_packet_duplication=aug_enabled and args.duplication,
+        target_seq_len=args.seq_len,
+        drop_seq_len=args.drop_seq_len,
+        num_newold_flows=1,
+        simulation_seeds=tuple(args.simulation_seeds),
+        simulation_samples_perclass=args.simulation_samples_perclass,
+    )
+    # Optional JSON fields can match non-default simulator settings from Ours.
+    if args.tcp_config_json:
+        extra = json.loads(Path(args.tcp_config_json).read_text())
+        forbidden = set(opts) & set(extra)
+        if forbidden:
+            raise ValueError(f"Use CLI flags for {sorted(forbidden)}")
+        opts.update(extra)
+
+    cfg = DatasetConfig(
+        dataset_name=args.dataset,
+        pcap_path=str(path),
+        cache_path=args.cache_dir,
+        tcp_aug_config=TCPAugmentationConfig(**opts),
+        balanced_batches=True,
+        num_unlabeled_per_class=0,
+        shuffle_labels_seed=args.shuffle_labels_seed,
+        num_samples_per_label=args.samples_per_label,
+        smooth_probability=0.0,
+        negate_probability=0.0,
+        pcap_options=dict(
+            recursive=args.recursive,
+            label_map=label_map,
+            packet_limit=args.packet_limit,
+            idle_timeout=args.idle_timeout,
+            strict_labels=not args.skip_unknown_labels,
+            deduplicate=not args.no_deduplicate,
+            fingerprint=args.fingerprint,
+            sampling_seed=args.pcap_sampling_seed,
+        ),
+    )
+    data = make_numpy_array(
+        cfg, batch_size=1, flows_shape=(args.height, args.seq_len)
+    )  # includes the repository's label mapping
+
+    return cfg, data
+
+
+class Episodes:
+    def __init__(self, cfg, data, labels, n_way, k, q, shape):
+        from hypertor.core.datasets import TaskGenerator, AugmentationConfig
+
+        self.n_way, self.k, self.q = n_way, k, q
+        labels = sorted(data) if labels is None else labels
+        if not 1 <= n_way <= len(labels) <= 8:
+            raise ValueError(f"n_way={n_way}, selected classes={labels}")
+
+        for c in labels:
+            if c not in data:
+                raise ValueError(f"Missing class {c}; available={sorted(data)}")
+            if data[c].shape[1:] != (1, *shape):
+                raise ValueError(f"Invalid class {c} shape: {data[c].shape}")
+            if len(data[c]) < max(k, q):
+                raise ValueError(f"Class {c}: {len(data[c])} samples; need {max(k, q)}")
+
+        self.gen = TaskGenerator(
+            dataclasses.replace(cfg, use_label_subset=labels),
+            data,
+            n_way,
+            use_label_subset=labels,
+        )
+        self.aug = AugmentationConfig()  # TCP-Aug already applied by pcap_cache.py
+        self.labels = labels
+
+    def __call__(self):
+        (xs, ys, _), (xq, yq, _) = self.gen.get_batches(
+            [self.n_way * self.k, self.n_way * self.q], self.aug, [0, 0]
+        )
+        return xs.float(), ys.long(), xq.float(), yq.long()
+
+
+# Upstream uses NumPy and Numba RNGs. Keep its NumPy RNG separate from
+# TaskGenerator's global RNG so feature extraction does not alter episode sampling
+class RocketRNG:
+    def __init__(self, seed):
+        self.state = np.random.RandomState(seed).get_state()
+
+    @contextlib.contextmanager
+    def use(self):
+        old = np.random.get_state()
+        np.random.set_state(self.state)
+        try:
+            yield
+        finally:
+            self.state = np.random.get_state()
+            np.random.set_state(old)
+
+
+def seed_rocket(seed, threads):
+    numba.set_num_threads(min(threads, numba.config.NUMBA_NUM_THREADS))
+
+    @numba.njit
+    def seed_numba(s):
+        np.random.seed(s)
+
+    seed_numba(seed)
+    return RocketRNG(seed)
+
+
+def build_model(n, args, device):
+    cfg = SimpleNamespace(
+        batch_size=args.task_num,
+        use_cuda=device.type == "cuda",
+        seed=args.seed,
+        backbone="MLP",
+        num_classes_per_set=n,
+        num_features=args.num_features,
+        num_filters=args.channels,
+        num_stages=args.num_stages,
+        verbose=0,
+        norm_layer="batch_norm",
+        per_step_bn_statistics=False,
+        learnable_bn_gamma=True,
+        learnable_bn_beta=True,
+        enable_inner_loop_optimizable_bn_params=True,
+        init_inner_loop_learning_rate=args.inner_lr,
+        init_inner_loop_weight_decay=args.inner_weight_decay,
+        number_of_training_steps_per_iter=args.inner_steps,
+        learnable_per_layer_per_step_inner_loop_learning_rate=True,
+        alfa=args.alfa,
+        random_init=False,
+        meta_loss=True,
+        meta_learning_rate=args.meta_lr,
+        min_learning_rate=args.min_meta_lr,
+        total_epochs=args.train_steps,
+        multi_step_loss_num_epochs=max(1, args.multi_step_loss_steps),
+    )
+    # Upstream `build_network` needs at least two dummy samples for batch norm
+    model = MAMLFewShotClassifier((2, args.height, args.seq_len), device, cfg).to(
+        device
+    )
+    model.device = device
+
+    if isinstance(model.classifier, nn.DataParallel):
+        raise RuntimeError("Single GPU only")
+    # Upstream retains a dummy activation used only for reset_clf shape lookup.
+    if hasattr(model.classifier, "out"):
+        model.classifier.out = model.classifier.out.detach()
+
+    return model
+
+
+def weights(model, module):
+    return {
+        k: v.unsqueeze(0)
+        for k, v in model.get_inner_loop_parameter_dict(
+            module.named_parameters()
+        ).items()
+    }
+
+
+def input_episode(task):
+    xs, ys, xq, yq = task
+    if xs.ndim != 4 or xq.ndim != 4 or xs.shape[1] != 1 or xq.shape[1] != 1:
+        raise ValueError("Expected [B,1,H,T]")
+    return xs.squeeze(1).contiguous(), ys, xq.squeeze(1).contiguous(), yq
+
+
+def adapt_step(model, ps, xs, ys, xq, step, second_order, meta_s, meta_q):
+    # No query labels are supplied. The upstream query loss uses only predictions.
+    loss, _, _ = model.net_forward(
+        x=xs,
+        y=ys,
+        weights=ps,
+        backup_running_statistics=False,
+        training=True,
+        num_step=step,
+        x_t=xq,
+        meta_loss_weights=meta_s,
+        meta_query_loss_weights=meta_q,
+    )
+    grads = torch.autograd.grad(loss, tuple(ps.values()), create_graph=second_order)
+    alpha, beta = {}, {}
+
+    if model.args.alfa:
+        state = torch.stack([p.mean() for p in ps.values()] + [g.mean() for g in grads])
+        a, b = model.update_rule_learner(state).chunk(2)
+        alpha, beta = dict(zip(ps, a)), dict(zip(ps, b))
+
+    # Avoid upstream `zero_grad` on non-leaf tensors (unnecessary). Same update rule
+    updated = model.inner_loop_optimizer.update_params(
+        names_weights_dict={k: v[0] for k, v in ps.items()},
+        names_grads_wrt_params_dict={k: g.sum(0) for k, g in zip(ps, grads)},
+        generated_alpha_params=alpha,
+        generated_beta_params=beta,
+        num_step=step,
+    )
+
+    return {k: v.unsqueeze(0) for k, v in updated.items()}
+
+
+def classify(model, ps, xs, xq, step):
+    # Upstream refits MultiRocket on the joint support/query batch for every forward
+    # Do not split the final batch: doing so changes feature mapping and batch statistics
+    return model.classifier.forward(
+        x=torch.cat((xs, xq), 0),
+        params=ps,
+        training=True,
+        backup_running_statistics=False,
+        num_step=step,
+    )
+
+
+def task_loss(model, task, args, update_idx):
+    xs, ys, xq, yq = input_episode(task)
+    ps = weights(model, model.classifier)
+    ms, mq = weights(model, model.meta_loss), weights(model, model.meta_query_loss)
+    second = update_idx > args.first_order_steps
+    # With first-order training, meta-loss gradients through adaptation are absent
+    # Default is second order from the first update
+    use_msl = update_idx <= args.multi_step_loss_steps
+    j = args.inner_steps
+    coeff = np.full(j, 1.0 / j)
+    if use_msl:
+        progress = (update_idx - 1) / max(1, args.multi_step_loss_steps)
+        coeff[:-1] = np.maximum(0.03 / j, (1 - progress) / j)
+        coeff[-1] = 1 - coeff[:-1].sum()
+
+    total = 0.0
+    for step in range(j):
+        ps = adapt_step(model, ps, xs, ys, xq, step, second, ms, mq)
+        if use_msl or step == j - 1:
+            logits = classify(model, ps, xs, xq, step)
+            query = logits[len(xs) :]
+            loss = (
+                F.cross_entropy(logits, torch.cat((ys, yq)))
+                if args.outer_loss == "joint"
+                else F.cross_entropy(query, yq)
+            )
+            total = total + (float(coeff[step]) if use_msl else 1.0) * loss
+
+    return total, (query.argmax(1) == yq).float().mean()
+
+
+def train(model, episodes, args, device, rng):
+    model.train()
+    opt = model.optimizer
+    reset_peak(device)
+    t0 = time.perf_counter()
+    with open(os.devnull, "w") as sink:
+        for i in range(1, args.train_steps + 1):
+            opt.zero_grad(set_to_none=True)
+            loss_avg = acc_avg = 0.0
+            for _ in range(args.task_num):
+                task = to_device(episodes(), device)
+                with rng.use(), contextlib.redirect_stdout(sink):
+                    loss, acc = task_loss(model, task, args, i)
+                    (loss / args.task_num).backward()
+
+                loss_avg += loss.detach() / args.task_num
+                acc_avg += acc.detach() / args.task_num
+                del task, loss, acc
+
+            opt.step()
+            model.scheduler.step()
+            if i == 1 or i % args.log_every == 0 or i == args.train_steps:
+                if not torch.isfinite(loss_avg):
+                    raise FloatingPointError("Non-finite training loss")
+
+                print(
+                    f"step={i} loss={loss_avg.item():.5f} acc={acc_avg.item() * 100:.2f}%",
+                    flush=True,
+                )
+
+    sync(device)
+    elapsed, mem = time.perf_counter() - t0, peak(device)
+    opt.zero_grad(set_to_none=True)
+    # Evaluation memory should not contain the training Adam moments
+    opt.state.clear()
+
+    return elapsed, mem
+
+
+def eval_episode(model, task, args, device):
+    sync(device)
+    start = time.perf_counter()
+    xs, ys, xq, yq = input_episode(task)
+    with torch.enable_grad():
+        ps = {
+            k: v.detach().requires_grad_(True)
+            for k, v in weights(model, model.classifier).items()
+        }
+        ms = {k: v.detach() for k, v in weights(model, model.meta_loss).items()}
+        mq = {k: v.detach() for k, v in weights(model, model.meta_query_loss).items()}
+
+        for step in range(args.test_inner_steps):
+            ps = adapt_step(model, ps, xs, ys, xq, step, False, ms, mq)
+            ps = {k: v.detach().requires_grad_(True) for k, v in ps.items()}
+
+    sync(device)
+    middle = time.perf_counter()
+    with torch.no_grad():
+        logits = classify(model, ps, xs, xq, args.test_inner_steps - 1)[len(xs) :]
+
+    sync(device)
+    end = time.perf_counter()
+    if not torch.isfinite(logits).all():
+        raise FloatingPointError("Non-finite evaluation logits")
+
+    return (
+        (middle - start) * 1000.0,
+        (end - middle) * 1000.0,
+        (logits.argmax(1) == yq).float().mean().item() * 100.0,
+    )
+
+
+def evaluate(model, episodes, args, device, reference=False):
+    model.eval()
+    seed_all(args.eval_seed)
+    rng = (
+        RocketRNG(args.eval_seed)
+        if reference
+        else seed_rocket(args.eval_seed, args.numba_threads)
+    )
+    with open(os.devnull, "w") as sink:
+        def one():
+            task = to_device(episodes(), device)
+            with rng.use(), contextlib.redirect_stdout(sink):
+                return eval_episode(model, task, args, device)
+
+        for _ in range(args.warmup):
+            one()
+
+        seed_all(args.eval_seed)
+        rng = (
+            RocketRNG(args.eval_seed)
+            if reference
+            else seed_rocket(args.eval_seed, args.numba_threads)
+        )
+        reset_peak(device)
+        rows = [one() for _ in range(args.eval_episodes)]
+
+    a, q, acc = map(list, zip(*rows))
+    std = statistics.stdev(acc) if len(acc) > 1 else 0.0
+
+    return dict(
+        accuracy_pct=statistics.mean(acc),
+        episode_accuracy_std_pct=std,
+        episode_accuracy_ci95_approx_pct=1.96 * std / math.sqrt(len(acc)),
+        adaptation_ms=statistics.mean(a),
+        query_ms_per_episode=statistics.mean(q),
+        adaptation_p50_ms=statistics.median(a),
+        query_p50_ms=statistics.median(q),
+        adaptation_p95_ms=float(np.percentile(a, 95)),
+        query_p95_ms=float(np.percentile(q, 95)),
+        eval_peak_memory_gb=peak(device),
+    )
+
+
+def count_params(model):
+    count = lambda m: sum(p.numel() for p in m.parameters() if p.requires_grad)
+    meta, target = count(model), count(model.classifier)
+    return dict(
+        meta_model_params_m=meta / 1e6,
+        target_params_m=target / 1e6,
+        meta_aux_params_m=(meta - target) / 1e6,
+        meta_model_registered_scalars_m=sum(p.numel() for p in model.parameters())
+        / 1e6,
+        target_registered_scalars_m=sum(
+            p.numel() for p in model.classifier.parameters()
+        )
+        / 1e6,
+        support_meta_loss_params=count(model.meta_loss),
+        query_meta_loss_params=count(model.meta_query_loss),
+        support_loss_adapter_params=count(model.meta_loss_adapter),
+        query_loss_adapter_params=count(model.meta_query_loss_adapter),
+        inner_optimizer_params=count(model.inner_loop_optimizer),
+        alfa_params=count(model.update_rule_learner) if model.args.alfa else 0,
+    )
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--smoke-test", action="store_true")
+    p.add_argument(
+        "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
+    )
+    p.add_argument("--train-pcap-dir")
+    p.add_argument("--test-pcap-dir")
+    p.add_argument(
+        "--allow-shared-pool",
+        action="store_true",
+        help="Explicitly match a shared-pool protocol, not held-out testing.",
+    )
+    p.add_argument("--train-labels")
+    p.add_argument("--test-labels")
+    p.add_argument("--label-map", default="")
+    p.add_argument("--test-label-map", default=None)
+    p.add_argument("--cache-dir", default="./cache")
+    p.add_argument("--output-dir", default="./metarocketc_results")
+    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--skip-unknown-labels", action="store_true")
+    p.add_argument("--no-deduplicate", action="store_true")
+    p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
+    p.add_argument("--packet-limit", type=int, default=256)
+    p.add_argument("--idle-timeout", type=float, default=120.0)
+    p.add_argument("--pcap-sampling-seed", type=int, default=2026)
+    p.add_argument("--shuffle-labels-seed", type=int, default=0)
+    p.add_argument("--height", type=int, default=3)
+    p.add_argument("--seq-len", type=int, default=30)
+    p.add_argument("--drop-seq-len", type=int, default=3)
+    p.add_argument("--samples-per-label", type=int, default=100)
+    p.add_argument("--tcp-aug", action="store_true")
+    p.add_argument("--clean-test", action="store_true")
+
+    for flag, default in [
+        ("nagle", True),
+        ("shift", True),
+        ("loss", True),
+        ("duplication", False),
+    ]:
+        p.add_argument(
+            "--" + flag, action=argparse.BooleanOptionalAction, default=default
+        )
+
+    p.add_argument("--simulation-seeds", type=int, nargs=2, default=[2000, 2026])
+    p.add_argument("--simulation-samples-perclass", type=int, default=20)
+    p.add_argument("--tcp-config-json")
+    p.add_argument("--n-way", type=int, default=None)
+    p.add_argument("--k-shot", type=int, choices=[5, 10, 20], default=10)
+    p.add_argument("--q-query", type=int, default=15)
+    p.add_argument("--channels", type=int, default=64, help="MLP hidden width")
+    p.add_argument(
+        "--num-features",
+        type=int,
+        default=50000,
+        help="Requested MultiRocket feature count (actual width rounded by upstream)",
+    )
+    p.add_argument("--num-stages", type=int, default=2)
+    p.add_argument("--alfa", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--inner-weight-decay", type=float, default=5e-4)
+    p.add_argument("--numba-threads", type=int, default=4)
+    p.add_argument(
+        "--first-order-steps",
+        type=int,
+        default=0,
+        help="Optional first-order warmup; then full second-order",
+    )
+    p.add_argument(
+        "--multi-step-loss-steps",
+        type=int,
+        default=0,
+        help="Optional linearly decaying multi-step outer-loss schedule",
+    )
+    p.add_argument("--min-meta-lr", type=float, default=1e-5)
+    p.add_argument(
+        "--outer-loss",
+        choices=["joint", "query"],
+        default="joint",
+        help="joint reproduces upstream support+query outer CE",
+    )
+    p.add_argument(
+        "--reference-smoke-test",
+        action="store_true",
+        help="Test the driver without upstream imports; not a MeTaRockETC test",
+    )
+    p.add_argument("--inner-steps", type=int, default=5)
+    p.add_argument("--test-inner-steps", type=int, default=None)
+    p.add_argument("--inner-lr", type=float, default=0.01)
+    p.add_argument("--meta-lr", type=float, default=0.001)
+    p.add_argument("--task-num", type=int, default=4)
+    p.add_argument("--train-steps", type=int, default=10000)
+    p.add_argument("--eval-episodes", type=int, default=1024)
+    p.add_argument("--warmup", type=int, default=50)
+    p.add_argument("--log-every", type=int, default=100)
+    p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--eval-seed", type=int, default=2027)
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--eval-only-checkpoint")
+
+    return p
+
+
+def smoke_test(args, reference=False):
+    torch.set_num_threads(1)
+    seed_all(7)
+
+    args.inner_steps = args.test_inner_steps = 2
+    args.height, args.seq_len = 3, 30
+    args.num_features = 672
+    args.channels = 8
+    args.num_stages = 2
+    args.train_steps = 2
+    args.task_num = 1
+    args.eval_episodes = 2
+    args.warmup = 1
+    args.first_order_steps = 0
+    device = torch.device("cpu") if reference else torch.device(args.device)
+
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    if not reference and torch.cuda.device_count() > 1:
+        raise RuntimeError("Expose one GPU")
+    if not reference and device.type == "cpu" and torch.cuda.is_available():
+        raise RuntimeError("Hide GPUs for CPU test")
+
+    for n in (7, 8):
+        rng = RocketRNG(7) if reference else seed_rocket(7, args.numba_threads)
+        model = (
+            ReferenceModel(n, args).to(device)
+            if reference
+            else build_model(n, args, device)
+        )
+
+        def episodes():
+            return (
+                torch.randn(n * 2, 1, 3, 30),
+                torch.arange(n).repeat(2),
+                torch.randn(n * 3, 1, 3, 30),
+                torch.arange(n).repeat(3),
+            )
+
+        before = {k: v.detach().clone() for k, v in model.named_parameters()}
+        train(model, episodes, args, device, rng)
+
+        assert any(
+            not torch.equal(p, before[k])
+            for k, p in model.classifier.named_parameters(prefix="classifier")
+        )
+        assert any(
+            not torch.equal(p, before[k])
+            for k, p in model.meta_loss.named_parameters(prefix="meta_loss")
+        )
+        before = {k: v.detach().clone() for k, v in model.named_parameters()}
+        result = evaluate(model, episodes, args, device, reference)
+        assert all(torch.equal(v, before[k]) for k, v in model.named_parameters())
+        assert 0 <= result["accuracy_pct"] <= 100
+        print(f"{n}-way: {count_params(model)}")
+
+    print(
+        "PASS: "
+        + ("reference driver only" if reference else "upstream model")
+        + " synthetic 7/8-way training and evaluation"
+    )
+
+
+class ReferenceModel(nn.Module):
+    # Only for validating the driver when upstream code is not installed
+    class Base(nn.Linear):
+        def forward(self, x, params=None, **kwargs):
+            x = x.flatten(1)
+            return F.linear(x, params["weight"][0], params["bias"][0])
+
+    class Rule(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lr = nn.Parameter(torch.tensor(0.01))
+
+        def update_params(
+            self, names_weights_dict, names_grads_wrt_params_dict, **kwargs
+        ):
+            return {
+                k: p - self.lr * names_grads_wrt_params_dict[k]
+                for k, p in names_weights_dict.items()
+            }
+
+    def __init__(self, n, args):
+        super().__init__()
+
+        self.args = SimpleNamespace(alfa=False)
+        self.classifier = self.Base(90, n)
+        self.meta_loss = nn.Linear(n, 1)
+        self.meta_query_loss = nn.Linear(n, 1)
+        self.meta_loss_adapter = nn.Linear(1, 1)
+        self.meta_query_loss_adapter = nn.Linear(1, 1)
+        self.inner_loop_optimizer = self.Rule()
+        self.optimizer = torch.optim.Adam(self.parameters(), lr=0.001)
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer, 2)
+
+    def get_inner_loop_parameter_dict(self, params):
+        return {k: v for k, v in params if v.requires_grad}
+
+    def net_forward(
+        self, x, y, weights, x_t, meta_loss_weights, meta_query_loss_weights, **kwargs
+    ):
+        s = self.classifier(x, params=weights)
+        q = self.classifier(x_t, params=weights)
+
+        def ml(z, p):
+            return F.linear(z, p["weight"][0], p["bias"][0]).square().mean()
+
+        l = (
+            F.cross_entropy(s, y)
+            + ml(s, meta_loss_weights)
+            + ml(q, meta_query_loss_weights)
+        )
+
+        return l, s, l
+
+
+def main():
+    args = parser().parse_args()
+    if args.reference_smoke_test:
+        smoke_test(args, reference=True)
+        return
+    if args.smoke_test:
+        smoke_test(args)
+        return
+    if args.test_inner_steps is None:
+        args.test_inner_steps = args.inner_steps
+    if args.test_inner_steps > args.inner_steps:
+        raise ValueError("Test steps cannot exceed the number of learned inner steps")
+    if (
+        args.height > 15
+        or args.seq_len < 10
+        or args.num_features < 672
+        or args.num_stages < 1
+        or args.numba_threads < 1
+    ):
+        raise ValueError(
+            "Require H <= 15, T >= 10, num_features >= 672, stages and threads >= 1"
+        )
+    if args.first_order_steps < 0 or args.multi_step_loss_steps < 0:
+        raise ValueError("Schedule steps cannot be negative")
+    if (
+        min(
+            args.inner_steps,
+            args.test_inner_steps,
+            args.train_steps,
+            args.eval_episodes,
+            args.task_num,
+            args.channels,
+            args.log_every,
+            args.q_query,
+            args.height,
+            args.seq_len,
+        )
+        < 1
+        or args.warmup < 0
+    ):
+        raise ValueError("Positive sizes/steps and nonnegative warmup required")
+    if args.tcp_aug and not any([args.nagle, args.shift, args.loss, args.duplication]):
+        raise ValueError("--tcp-aug requires at least one simulator flag")
+    if not args.train_pcap_dir:
+        raise ValueError("--train-pcap-dir is required")
+
+    train_path = Path(args.train_pcap_dir).resolve()
+    test_path = Path(args.test_pcap_dir or args.train_pcap_dir).resolve()
+    train_labels, test_labels = (
+        parse_labels(args.train_labels),
+        parse_labels(args.test_labels),
+    )
+    test_aug = args.tcp_aug and not args.clean_test
+    test_map = args.label_map if args.test_label_map is None else args.test_label_map
+    same_source = train_path == test_path
+    if (
+        same_source
+        and not args.allow_shared_pool
+        and not (
+            train_labels and test_labels and not set(train_labels) & set(test_labels)
+        )
+    ):
+        raise ValueError(
+            "Specify held-out PCAP directories, disjoint label subsets, or explicitly --allow-shared-pool."
+        )
+    if (
+        same_source
+        and args.shuffle_labels_seed
+        and not args.allow_shared_pool
+        and (test_aug != args.tcp_aug or test_map != args.label_map)
+    ):
+        raise ValueError(
+            "Disjoint shuffled label subsets require identical underlying label mapping."
+        )
+    device = torch.device(args.device)
+    if torch.cuda.device_count() > 1:
+        raise ValueError(
+            "Set CUDA_VISIBLE_DEVICES to exactly one GPU; upstream uses visible device count"
+        )
+    if device.type == "cpu" and torch.cuda.is_available():
+        raise ValueError("For CPU runs set CUDA_VISIBLE_DEVICES= before launching")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        device = torch.device("cuda", torch.cuda.current_device())
+
+    logging.basicConfig(level=logging.INFO)
+    seed_all(args.seed)
+    cfg_train, data_train = load_data(args, train_path, args.label_map, args.tcp_aug)
+    if same_source and test_aug == args.tcp_aug and test_map == args.label_map:
+        cfg_test, data_test = cfg_train, data_train
+    else:
+        cfg_test, data_test = load_data(args, test_path, test_map, test_aug)
+
+    tr = (
+        sorted(c for c, x in data_train.items() if len(x))
+        if train_labels is None
+        else train_labels
+    )
+    te = (
+        sorted(c for c, x in data_test.items() if len(x))
+        if test_labels is None
+        else test_labels
+    )
+    n = args.n_way if args.n_way is not None else min(len(tr), len(te))
+    if not 2 <= n <= 8:
+        raise ValueError(f"Require 2–8 classes, got {n}")
+    if len(tr) != len(te) and args.n_way is None:
+        print(
+            "WARNING: using min(train classes,test classes); confirm this matches Ours."
+        )
+
+    shape = (args.height, args.seq_len)
+    train_ep = Episodes(cfg_train, data_train, tr, n, args.k_shot, args.q_query, shape)
+    test_ep = Episodes(cfg_test, data_test, te, n, args.k_shot, args.q_query, shape)
+    print(
+        "train counts:",
+        {c: len(data_train[c]) for c in tr},
+        "test counts:",
+        {c: len(data_test[c]) for c in te},
+        "N-way:",
+        n,
+    )
+    seed_all(args.seed)  # cache hit/miss does not change model/sampling RNG
+    rng = seed_rocket(args.seed, args.numba_threads)
+    net = build_model(n, args, device)
+    seed_all(args.seed)
+    rng = seed_rocket(args.seed, args.numba_threads)
+    counts = count_params(net)
+    print("Parameter counts:", counts)
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    model_config = dict(
+        n_way=n,
+        height=args.height,
+        seq_len=args.seq_len,
+        channels=args.channels,
+        num_features=args.num_features,
+        num_stages=args.num_stages,
+        inner_steps=args.inner_steps,
+        alfa=args.alfa,
+    )
+
+    if args.eval_only_checkpoint:
+        ckpt = torch.load(
+            args.eval_only_checkpoint, map_location="cpu", weights_only=True
+        )
+        if ckpt["model_config"] != model_config:
+            raise ValueError("Checkpoint configuration mismatch")
+        net.load_state_dict(ckpt["state_dict"])
+        seconds = train_mem = None
+    else:
+        seconds, train_mem = train(net, train_ep, args, device, rng)
+        torch.save(
+            dict(state_dict=net.state_dict(), model_config=model_config),
+            out / "metarocketc.pt",
+        )
+
+    result = evaluate(net, test_ep, args, device)
+    result.update(counts)
+    result.update(
+        method="MeTaRockETC",
+        dataset=args.dataset,
+        n_way=n,
+        k_shot=args.k_shot,
+        q_query=args.q_query,
+        train_labels=tr,
+        test_labels=te,
+        train_tcp_aug=args.tcp_aug,
+        test_tcp_aug=test_aug,
+        gpu_hours=seconds / 3600
+        if seconds is not None and device.type == "cuda"
+        else None,
+        training_seconds=seconds,
+        train_peak_memory_gb=train_mem,
+        peak_memory_gb=train_mem,
+        adaptation_protocol="transductive_unlabeled_query",
+        query_latency_scope="final_joint_support_query_forward",
+        rocket_fit_policy="refit_on_joint_batch_every_forward",
+        rocket_feature_dim=int(
+            net.classifier.layer_dict["mlp0"].linear.weights.shape[1]
+        ),
+        hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
+        cpu_count=os.cpu_count(),
+        cpu_arch=platform.machine(),
+        cpu_model=platform.processor(),
+        torch_version=str(torch.__version__),
+        config=vars(args),
+        split_protocol=(
+            "shared_pool"
+            if same_source and set(tr) & set(te)
+            else "class_disjoint"
+            if same_source
+            else "separate_pcap_dirs"
+        ),
+    )
+    result.update(
+        numba_version=numba.__version__,
+        numba_threads=numba.get_num_threads(),
+        numpy_version=np.__version__,
+    )
+    (out / "results.json").write_text(
+        json.dumps(result, indent=2, allow_nan=False) + "\n"
+    )
+    
+    fields = [
+        "meta_model_params_m",
+        "target_params_m",
+        "gpu_hours",
+        "adaptation_ms",
+        "query_ms_per_episode",
+        "peak_memory_gb",
+    ]
+    cells = ["N/A" if result[k] is None else f"{result[k]:.4f}" for k in fields]
+    row = r"MeTaRockETC \cite{zhao2024metarocketc} & " + " & ".join(cells) + r" \\"
+    (out / "efficiency_row.tex").write_text(row + "\n")
+    print(json.dumps(result, indent=2, allow_nan=False))
+    print(row)
+
+
+if __name__ == "__main__":
+    """
+    DATASETS="sc" \
+    SHOTS="10" \
+    AUGS="no_aug" \
+    RESULT_ROOT="./results/debug_metarocketc" \
+    bash run_metarocketc_all.sh \
+        --num-features 672 \
+        --channels 8 \
+        --inner-steps 2 \
+        --train-steps 2 \
+        --task-num 1 \
+        --eval-episodes 5 \
+        --warmup 2 \
+        --log-every 1
+    """
+    main()
