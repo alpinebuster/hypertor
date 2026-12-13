@@ -39,9 +39,9 @@ def main(argv):
 if __name__ == "__main__":
     """
     python -m hypertor.build_pcap_cache \
-        --train_dataset=tcub \
-        --data_pcap_dir=./data/_traces/_raw/darknet-dataset-2020/tor \
-        --data_numpy_dir=./data/tcub/cache \
+        --train_dataset=cicdarknet \
+        --data_pcap_dir=./data/_traces/_raw/ISCX-Tor-NonTor-2017/Tor \
+        --data_numpy_dir=./data/cicdarknet/cache \
         --pcap_label_map=./label_map.json \
         --samples_per_label=100 \
         --newold_flows=1 \

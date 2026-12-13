@@ -83,6 +83,7 @@ _DATASETS = {
     "cic": "cicdarknet",
     "cicdarknet": "cicdarknet",
     "safesurf": "safesurf2025",
+    "ss": "safesurf2025",
     "safesurf2025": "safesurf2025",
     "tcub": "tcub",
     "sc": "sc",
