@@ -29,6 +29,7 @@ import numpy as np
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "hypertor-pcap"
+UNLABELED_ID = -1
 CLASS_NAMES = (
     "Browsing",
     "Chat",
@@ -99,8 +100,9 @@ class PcapOptions:
     label_map: str = ""
     strict_labels: bool = True
     deduplicate: bool = True
-    fingerprint: str = "stat"  # "sha256" re-reads source bytes on every invocation.
+    fingerprint: str = "stat"  # "sha256" re-reads source bytes on every invocation
     sampling_seed: int = 2026
+    unlabeled: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -222,27 +224,42 @@ def _inventory(root: Path, options: PcapOptions) -> list[dict[str, Any]]:
     for path in sorted(candidates):
         if not path.is_file() or path.suffix.lower() not in {".pcap", ".pcapng"}:
             continue
+
         relative = path.relative_to(root).as_posix()
-        try:
-            label = infer_label(relative, overrides)
-        except ValueError:
-            if options.strict_labels:
-                raise
-            LOG.warning("[PCAP SKIP] unknown label: %s", relative)
-            continue
+        if options.unlabeled:
+            # Optional map is an exclusion list only: null skips a file
+            # Never infer or retain a true class for auxiliary traffic
+            label = (
+                None
+                if relative in overrides and overrides[relative] is None
+                else UNLABELED_ID
+            )
+        else:
+            try:
+                label = infer_label(relative, overrides)
+            except ValueError:
+                if options.strict_labels:
+                    raise
+                LOG.warning("[PCAP SKIP] unknown label: %s", relative)
+                continue
+
         if label is None:
             LOG.info("[PCAP SKIP] explicitly excluded: %s", relative)
             continue
+
         record = {"path": relative, "label": label, **_stat(path)}
         if options.fingerprint == "sha256":
             record["sha256"] = _file_sha256(path)
             if _stat(path) != {k: record[k] for k in ("size", "mtime_ns")}:
                 raise RuntimeError(f"PCAP changed while hashing: {path}")
+
         records.append(record)
+
     if not records:
         raise ValueError(
-            f"No labelled .pcap/.pcapng files in {root}; recursive={options.recursive}"
+            f"No eligible .pcap/.pcapng files in {root}; recursive={options.recursive}"
         )
+
     return records
 
 
@@ -593,8 +610,12 @@ def _select_flows(raw_sources, limit: int, minimum: int, seed: int):
     selected: dict[int, list[tuple[Path, int, str]]] = defaultdict(list)
     counts: dict[int, int] = defaultdict(int)
     rngs = {
-        label: np.random.default_rng(np.random.SeedSequence([seed, label]))
-        for label in range(8)
+        label: np.random.default_rng(
+            np.random.SeedSequence(
+                [seed, len(CLASS_NAMES) if label == UNLABELED_ID else label]
+            )
+        )
+        for label in (*range(len(CLASS_NAMES)), UNLABELED_ID)
     }
     for source, database in raw_sources:
         label = source["label"]
@@ -627,9 +648,11 @@ def _dataset_statistics(
     dataset, records, raw_sources, selected, candidates, duplicates, cache_key
 ):
     """Aggregate exact full-flow statistics for selected real flows, before augmentation."""
-    original = [0] * len(CLASS_NAMES)
-    eligible = [int(candidates.get(i, 0)) for i in range(len(CLASS_NAMES))]
-    retained = [len(selected.get(i, ())) for i in range(len(CLASS_NAMES))]
+    unlabeled = all(r["label"] == UNLABELED_ID for r in records)
+    class_ids = (*range(len(CLASS_NAMES)), UNLABELED_ID)
+    original = {i: 0 for i in class_ids}
+    eligible = {i: int(candidates.get(i, 0)) for i in class_ids}
+    retained = {i: len(selected.get(i, ())) for i in class_ids}
     selected_ids = defaultdict(list)
     for references in selected.values():
         for database, identity, _ in references:
@@ -662,8 +685,8 @@ def _dataset_statistics(
                     packet_counts.append(n)
                     durations_ns.append(duration)
 
-    if len(packet_counts) != sum(retained) or any(
-        not 0 <= r <= e <= o for o, e, r in zip(original, eligible, retained)
+    if len(packet_counts) != sum(retained.values()) or any(
+        not 0 <= retained[i] <= eligible[i] <= original[i] for i in original
     ):
         raise ValueError("Inconsistent dataset statistics")
 
@@ -679,16 +702,24 @@ def _dataset_statistics(
         "raw_pcap_size_gb": bytes_total / 1_000_000_000,
         "unique_pcap_files": len(raw_sources),
         "duplicate_pcap_files": len(duplicates),
-        "original_flows": sum(original),
-        "eligible_flows": sum(eligible),
-        "retained_flows": sum(retained),
-        "number_of_retained_classes": sum(n > 0 for n in retained),
+        "cache_role": "unlabeled" if unlabeled else "labeled",
+        "original_flows": sum(original.values()),
+        "eligible_flows": sum(eligible.values()),
+        "retained_flows": sum(retained.values()),
+        "number_of_retained_classes": sum(
+            retained[i] > 0 for i in range(len(CLASS_NAMES))
+        ),
+        "unlabeled_statistics": {
+            "original": original[UNLABELED_ID],
+            "eligible": eligible[UNLABELED_ID],
+            "retained": retained[UNLABELED_ID],
+        },
         "median_packets_per_flow": median(packet_counts) if packet_counts else None,
         "median_flow_duration_s": median(durations_ns) / 1_000_000_000
         if durations_ns
         else None,
         "auxiliary_traffic_used": dataset == "sc",
-        "class_distribution": {str(i): n for i, n in enumerate(retained)},
+        "class_distribution": {str(i): retained[i] for i in range(len(CLASS_NAMES))},
         "class_statistics": {
             str(i): {
                 "class_name": name,
@@ -699,8 +730,8 @@ def _dataset_statistics(
             for i, name in enumerate(CLASS_NAMES)
         },
         "statistics_scope": {
-            "files": "labelled input PCAPs before file deduplication",
-            "collection_period": "all packets in unique labelled captures; UTC",
+            "files": "input PCAPs before file deduplication (see cache_role)",
+            "collection_period": "all packets in unique input captures; UTC",
             "original_flows": "TCP sessions after file deduplication, before length filtering",
             "retained_flows": "real flows after length filtering and class sampling, before augmentation",
             "medians": "full observed TCP sessions of retained real flows; not truncated prefixes",
@@ -848,7 +879,7 @@ def _save_view(path: Path, arrays, provenance, metadata) -> None:
     _atomic_json(path.with_suffix(".stats.json"), metadata["statistics"])
 
 
-def _load_view(path: Path, identity: str, target: int):
+def _load_view(path: Path, identity: str, target: int, *, unlabeled: bool = False):
     if not path.is_file():
         return None
     try:
@@ -866,9 +897,16 @@ def _load_view(path: Path, identity: str, target: int):
             }
             if not arrays:
                 raise ValueError("empty class cache")
+            if unlabeled and set(arrays) != {UNLABELED_ID}:
+                raise ValueError("expected only the unlabeled pool")
+            if metadata["statistics"].get("cache_role") != (
+                "unlabeled" if unlabeled else "labeled"
+            ):
+                raise ValueError("cache role mismatch")
+            allowed = {UNLABELED_ID} if unlabeled else set(range(len(CLASS_NAMES)))
             for label, array in arrays.items():
                 if (
-                    label not in range(8)
+                    label not in allowed
                     or array.ndim != 4
                     or array.shape[1:] != (1, LEN_FEATURES, target)
                 ):
@@ -884,7 +922,7 @@ def _load_view(path: Path, identity: str, target: int):
         if not stats_path.is_file():
             _atomic_json(stats_path, metadata["statistics"])
         tex_path = path.with_suffix(".stats.tex")
-        if not tex_path.is_file():
+        if not unlabeled and not tex_path.is_file():
             stats = metadata["statistics"]
             write_dataset_tables({stats["dataset"]: stats}, tex_path)
         LOG.info("[VIEW HIT] %s; statistics=%s", path, stats_path)
@@ -911,6 +949,20 @@ def load_pcap_dataset(
     augmentation = data_config.tcp_aug_config
     if augmentation is None:
         raise ValueError("tcp_aug_config is required for direct PCAP loading")
+    if options.unlabeled and (
+        data_config.num_samples_per_label != 0
+        or getattr(data_config, "shuffle_labels_seed", 0) != 0
+        or any(
+            getattr(augmentation, flag)
+            for flag in (
+                "simulate_nagle",
+                "simulate_packet_shift",
+                "simulate_packet_loss",
+                "simulate_packet_duplication",
+            )
+        )
+    ):
+        raise ValueError("Use load_unlabeled_pcap_dataset for auxiliary traffic")
     if augmentation.num_newold_flows != 1:
         raise ValueError("Direct PCAP adapter currently requires --newold_flows=1")
     target = augmentation.target_seq_len
@@ -985,10 +1037,12 @@ def load_pcap_dataset(
     }
     identity = _digest(signature)
     view_path = cache / "views" / (identity + ".npz")
-    output = _load_view(view_path, identity, target)
+    output = _load_view(view_path, identity, target, unlabeled=options.unlabeled)
     if output is None:
         with _build_lock(cache / ".build.lock"):
-            output = _load_view(view_path, identity, target)
+            output = _load_view(
+                view_path, identity, target, unlabeled=options.unlabeled
+            )
             if output is None:
                 LOG.info("[VIEW MISS] %s", view_path)
                 unique, duplicates = _deduplicate(
@@ -1024,9 +1078,10 @@ def load_pcap_dataset(
                         "Source inventory changed during statistics collection"
                     )
                 _atomic_json(view_path.with_suffix(".stats.json"), statistics)
-                write_dataset_tables(
-                    {dataset: statistics}, view_path.with_suffix(".stats.tex")
-                )
+                if not options.unlabeled:
+                    write_dataset_tables(
+                        {dataset: statistics}, view_path.with_suffix(".stats.tex")
+                    )
                 LOG.info("[DATASET STATS] %s", view_path.with_suffix(".stats.json"))
                 LOG.info(
                     "[DATASET STATS] %s: original=%d eligible=%d retained=%d classes=%d",
@@ -1053,12 +1108,17 @@ def load_pcap_dataset(
                     "duplicates": duplicates,
                     "available_labels": sorted(output),
                     "class_names": CLASS_NAMES,
+                    "unlabeled_id": UNLABELED_ID if options.unlabeled else None,
                 }
                 _save_view(view_path, output, provenance, metadata)
                 LOG.info("[VIEW SAVE] %s; class counts=%s", view_path, counts)
 
     LOG.info(
-        "[PCAP CLASSES] %s", {label: CLASS_NAMES[label] for label in sorted(output)}
+        "[PCAP CLASSES] %s",
+        {
+            label: "Unlabeled" if label == UNLABELED_ID else CLASS_NAMES[label]
+            for label in sorted(output)
+        },
     )
     # Feature selection is a cheap returned view.
     output = {label: array[:, :, :height, :] for label, array in sorted(output.items())}
@@ -1075,8 +1135,55 @@ def load_pcap_dataset(
     return output
 
 
+def load_unlabeled_pcap_dataset(
+    data_config, path, flows_shape, *, label_map=""
+) -> np.ndarray:
+    """Shared cache entry point for offline preprocessing and training context."""
+    root = Path(path).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Unlabeled PCAP directory does not exist: {root}")
+    if (
+        data_config.pcap_path
+        and root == Path(data_config.pcap_path).expanduser().resolve()
+    ):
+        raise ValueError("Labeled and unlabeled PCAP directories must be different")
+    if data_config.dataset_name.lower() not in {"sc", "self-built"}:
+        raise ValueError("Auxiliary PCAP loading is configured only for SC")
+    if data_config.tcp_aug_config is None:
+        raise ValueError("Unlabeled auxiliary PCAP context requires tcp_aug_config")
+    aug = dataclasses.replace(
+        data_config.tcp_aug_config,
+        simulate_nagle=False,
+        simulate_packet_shift=False,
+        simulate_packet_loss=False,
+        simulate_packet_duplication=False,
+    )
+    options = dict(data_config.pcap_options or {})
+    options.update(unlabeled=True, label_map=label_map)
+    cfg = dataclasses.replace(
+        data_config,
+        pcap_path=str(root),
+        pcap_options=options,
+        tcp_aug_config=aug,
+        num_samples_per_label=0,
+        shuffle_labels_seed=0,
+        num_unlabeled_per_class=0,
+        use_label_subset=None,
+    )
+    grouped = load_pcap_dataset(cfg, tuple(flows_shape))
+    if set(grouped) != {UNLABELED_ID}:
+        raise ValueError(f"Expected only unlabeled flows: {root}")
+    pool = grouped[UNLABELED_ID]
+    if pool.ndim != 4 or pool.shape[1:] != (1, *tuple(flows_shape)) or not len(pool):
+        raise ValueError(f"Invalid auxiliary pool shape: {pool.shape}")
+    LOG.info("[UNLABELED] Loaded %d context flows from %s", len(pool), root)
+    return pool
+
+
 def validate_episode(data_config, model_config, data) -> None:
     """Readable errors instead of `np.random.choice/KeyError` for unavailable labels."""
+    if UNLABELED_ID in data:
+        raise ValueError("Unlabeled flows must not enter the labeled episode pool")
     labels = data_config.use_label_subset
     if callable(labels):
         return  # Do not invoke a stateful label generator twice.
@@ -1108,6 +1215,10 @@ def validate_episode(data_config, model_config, data) -> None:
 
 
 def write_dataset_tables(reports: dict[str, dict[str, Any]], output: Path) -> None:
+    if any(report.get("cache_role") == "unlabeled" for report in reports.values()):
+        raise ValueError(
+            "Auxiliary statistics cannot be used in labeled dataset tables"
+        )
     datasets = ("cicdarknet", "tcub", "safesurf2025", "sc")
     headers = (
         r"\textsc{CICDarknet} & \textsc{Tcub} & \textsc{SafeSurf2025} & \textsc{Sc}"

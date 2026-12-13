@@ -39,53 +39,12 @@ def _validate_enabled(model_config, data_config, count):
 
 
 def load_context(data_config, path, flows_shape, *, label_map=""):
-    """Parse selected PCAPs independently; retain no category IDs in returned pool."""
-    from hypertor.core.pcap_cache import load_pcap_dataset
+    """Parse/load the same unlabeled PCAPs/cache used by offline preprocessing."""
+    from hypertor.core.pcap_cache import load_unlabeled_pcap_dataset
 
-    root = Path(path).expanduser().resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Unlabeled PCAP directory does not exist: {root}")
-    if (
-        data_config.pcap_path
-        and root == Path(data_config.pcap_path).expanduser().resolve()
-    ):
-        raise ValueError("Labeled and unlabeled PCAP directories must be different")
-
-    if data_config.tcp_aug_config is None:
-        raise ValueError("Unlabeled auxiliary PCAP context requires `tcp_aug_config`")
-    aug = dataclasses.replace(
-        data_config.tcp_aug_config,
-        simulate_nagle=False,
-        simulate_packet_shift=False,
-        simulate_packet_loss=False,
-        simulate_packet_duplication=False,
+    return load_unlabeled_pcap_dataset(
+        data_config, path, flows_shape, label_map=label_map
     )
-    options = dict(data_config.pcap_options or {})
-    options["label_map"] = label_map
-    cfg = dataclasses.replace(
-        data_config,
-        pcap_path=str(root),
-        pcap_options=options,
-        tcp_aug_config=aug,
-        num_samples_per_label=0,  # No true-class-dependent cap in auxiliary pool
-        shuffle_labels_seed=0,
-        num_unlabeled_per_class=0,
-        use_label_subset=None,
-    )
-    grouped = load_pcap_dataset(cfg, flows_shape)
-    if not grouped:
-        raise ValueError(f"Empty unlabeled auxiliary-context: {root}")
-    # Filename labels are only used for cache compatibility
-    pool = np.concatenate(list(grouped.values()), axis=0)
-
-    expected = (1, *tuple(flows_shape))
-    if pool.ndim != 4 or tuple(pool.shape[1:]) != expected or len(pool) == 0:
-        raise ValueError(
-            f"Invalid context shape {pool.shape}; expected [U, {expected}]"
-        )
-    logging.info("[UNLABELED] Loaded %d context flows from %s", len(pool), root)
-
-    return pool
 
 
 def append_context(batch, pool, n_way, count, data_config):
