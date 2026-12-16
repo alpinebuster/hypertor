@@ -1,4 +1,4 @@
-"""PCAP -> raw TCP-prefix cache -> configuration-specific augmented `NumPy` cache.
+"""PCAP -> raw transport-flow cache -> configuration-specific `NumPy` cache.
 
 Training output: {global_label: normalized float32[N, 1, H, T]}.
 SQLite stores raw features; normalization is applied only to NPZ views.
@@ -10,7 +10,7 @@ import argparse
 import contextlib
 import dataclasses
 from datetime import datetime, timezone
-from statistics import median
+from statistics import mean, median
 import hashlib
 import importlib.metadata
 import json
@@ -27,7 +27,7 @@ import zipfile
 
 import numpy as np
 # `scapy.all` registers Ethernet and common link-layer decoders for `PcapReader`
-from scapy.all import IP, IPv6, TCP, PcapReader
+from scapy.all import IP, IPv6, TCP, UDP, PcapReader
 from scapy.layers.inet6 import IPv6ExtHdrFragment
 
 LOG = logging.getLogger(__name__)
@@ -106,12 +106,14 @@ class PcapOptions:
     fingerprint: str = "stat"  # "sha256" re-reads source bytes on every invocation
     sampling_seed: int = 2026
     unlabeled: bool = False
+    include_udp: bool = False  # include UDP 5-tuple flows (default: TCP only)
 
 
 @dataclasses.dataclass(frozen=True)
 class PacketRecord:
     time_ns: int
     version: int
+    protocol: int
     src: str
     dst: str
     sport: int
@@ -132,6 +134,7 @@ class _Flow:
     first_ns: int
     last_ns: int
     syn_sequence: int | None
+    protocol: int
     rows: list[list[float]] | None = dataclasses.field(default_factory=list)
     # These remain live after the feature prefix has been flushed
     full_n: int = 0
@@ -351,23 +354,42 @@ def _deduplicate(root: Path, records: list[dict[str, Any]], cache: Path, enabled
 
 
 def _iter_packet_records(
-    path: Path, capture: dict[str, Any] | None = None
+    path: Path,
+    capture: dict[str, Any] | None = None,
+    *,
+    include_udp: bool = False,
 ) -> Iterator[PacketRecord]:
     with PcapReader(str(path)) as packets:
         for packet in packets:
             time_ns = int(packet.time * 1_000_000_000)
-            # Collection period refers to all captured packets, including non-TCP
+            # Collection period includes all captured packets, even non-TCP/UDP traffic
             if capture is not None:
                 capture["packet_count"] += 1
                 lo, hi = capture["first_ns"], capture["last_ns"]
                 capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
                 capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
 
-            if TCP not in packet:
+            tcp = packet.getlayer(TCP)
+            if tcp is not None:
+                transport = tcp
+                protocol = 6
+                flags = int(tcp.flags)
+                sequence = int(tcp.seq)
+                window = int(tcp.window)
+            elif include_udp:
+                udp = packet.getlayer(UDP)
+                if udp is None:
+                    continue
+                transport = udp
+                protocol = 17
+                # UDP has no TCP flags, sequence number, or receive window
+                flags = sequence = window = 0
+            else:
                 continue
-            tcp = packet[TCP]
-            # Associate TCP with its nearest enclosing IP, not an outer tunnel IP
-            ip = tcp.underlayer
+
+            # Associate the transport header with its nearest enclosing IP,
+            # not an outer tunnel IP
+            ip = transport.underlayer
             while ip is not None and not isinstance(ip, (IP, IPv6)):
                 ip = ip.underlayer
             if ip is None:
@@ -385,15 +407,16 @@ def _iter_packet_records(
             yield PacketRecord(
                 time_ns=time_ns,
                 version=4 if ipv4 else 6,
+                protocol=protocol,
                 src=str(ip.src),
                 dst=str(ip.dst),
-                sport=int(tcp.sport),
-                dport=int(tcp.dport),
+                sport=int(transport.sport),
+                dport=int(transport.dport),
                 # length=len(packet),
                 length=len(ip),
-                flags=int(tcp.flags),
-                sequence=int(tcp.seq),
-                window=int(tcp.window),
+                flags=flags,
+                sequence=sequence,
+                window=window,
                 ttl=int(ip.ttl if ipv4 else ip.hlim),
                 df=int(bool(ipflags & 2)),
                 mf=int(bool(ipflags & 1)),
@@ -403,11 +426,11 @@ def _iter_packet_records(
 def _extract_to_sqlite(
     path: Path, output: Path, options: PcapOptions, identity: dict[str, Any]
 ) -> None:
-    """Stream decoded packets; persist each flow prefix without retaining `Scapy` packets.
+    """Stream decoded packets; persist each transport-flow prefix without retaining `Scapy` packets.
 
     Packet payloads are never cached. Idle active states are evicted. Completed
     prefixes retain only small flow-state records until session expiry.
-    A FIN or RST packet belongs to the current flow and immediately closes it.
+    TCP FIN/RST closes TCP flows; UDP flows close only after the idle timeout.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(
@@ -438,7 +461,8 @@ def _extract_to_sqlite(
         connection.execute("CREATE TABLE capture_stats (json TEXT NOT NULL)")
         connection.execute(
             "CREATE TABLE flow_stats (id INTEGER PRIMARY KEY, "
-            "packet_count INTEGER NOT NULL, duration_ns INTEGER NOT NULL)"
+            "packet_count INTEGER NOT NULL, duration_ns INTEGER NOT NULL, "
+            "protocol INTEGER NOT NULL)"
         )
 
         def flush(flow: _Flow) -> None:
@@ -457,11 +481,18 @@ def _extract_to_sqlite(
             assert flow.full_n > 0 and flow.min_packet_ns is not None
             assert flow.max_packet_ns is not None
             connection.execute(
-                "INSERT INTO flow_stats VALUES (?, ?, ?)",
-                (flow.identity, flow.full_n, flow.max_packet_ns - flow.min_packet_ns),
+                "INSERT INTO flow_stats VALUES (?, ?, ?, ?)",
+                (
+                    flow.identity,
+                    flow.full_n,
+                    flow.max_packet_ns - flow.min_packet_ns,
+                    flow.protocol,
+                ),
             )
 
-        for packet in _iter_packet_records(path, capture):
+        for packet in _iter_packet_records(
+            path, capture, include_udp=options.include_udp
+        ):
             watermark = max(watermark, packet.time_ns)
             if idle_ns:
                 cutoff = watermark - idle_ns
@@ -471,9 +502,13 @@ def _extract_to_sqlite(
             src = (packet.src, packet.sport)
             dst = (packet.dst, packet.dport)
             endpoints = tuple(sorted((src, dst)))
-            key = (packet.version, 6, *endpoints)
+            key = (packet.version, packet.protocol, *endpoints)
             flow = active.get(key)
-            bare_syn = bool(packet.flags & 2) and not bool(packet.flags & 16)
+            bare_syn = (
+                packet.protocol == 6
+                and bool(packet.flags & 2)
+                and not bool(packet.flags & 16)
+            )
             # Same-origin, same-ISN SYN retransmissions keep the active flow.
             new_syn = (
                 flow is not None
@@ -491,6 +526,7 @@ def _extract_to_sqlite(
                     packet.time_ns,
                     watermark,
                     packet.sequence if bare_syn else None,
+                    packet.protocol,
                 )
                 count += 1
                 active[key] = flow
@@ -536,7 +572,7 @@ def _extract_to_sqlite(
             # End the session only after retaining the terminating packet
             # (if the prefix is not already full). `flush()` is idempotent
             # The next packet with this tuple gets a new ID, even without SYN
-            if packet.flags & (0x01 | 0x04):  # "First FIN" or any RST
+            if packet.protocol == 6 and packet.flags & (0x01 | 0x04):  # TCP FIN or RST
                 finish(flow)
                 del active[key]
 
@@ -555,7 +591,7 @@ def _extract_to_sqlite(
         with open(name, "rb") as stream:
             os.fsync(stream.fileno())
         os.replace(name, output)
-        LOG.info("[RAW SAVE] %s: %d TCP sessions", path.name, count)
+        LOG.info("[RAW SAVE] %s: %d transport flows", path.name, count)
     finally:
         connection.close()
         Path(name).unlink(missing_ok=True)
@@ -582,6 +618,7 @@ def _raw_cache(
         "sha256": source.get("sha256"),
         "packet_limit": options.packet_limit,
         "idle_timeout": options.idle_timeout,
+        "include_udp": options.include_udp,
     }
     output = cache / "raw" / (_digest(identity) + ".sqlite3")
     if output.is_file():
@@ -591,7 +628,7 @@ def _raw_cache(
                 if meta and json.loads(meta[0]) == identity:
                     connection.execute("SELECT id,n FROM flows LIMIT 1").fetchall()
                     connection.execute(
-                        "SELECT id,packet_count,duration_ns FROM flow_stats LIMIT 1"
+                        "SELECT id,packet_count,duration_ns,protocol FROM flow_stats LIMIT 1"
                     ).fetchall()
                     if (
                         connection.execute("SELECT json FROM capture_stats").fetchone()
@@ -648,7 +685,15 @@ def _utc_date(ns: int) -> str:
 
 
 def _dataset_statistics(
-    dataset, records, raw_sources, selected, candidates, duplicates, cache_key
+    dataset,
+    records,
+    raw_sources,
+    selected,
+    candidates,
+    duplicates,
+    cache_key,
+    *,
+    include_udp: bool = False,
 ):
     """Aggregate exact full-flow statistics for selected real flows, before augmentation."""
     unlabeled = all(r["label"] == UNLABELED_ID for r in records)
@@ -706,6 +751,8 @@ def _dataset_statistics(
         "unique_pcap_files": len(raw_sources),
         "duplicate_pcap_files": len(duplicates),
         "cache_role": "unlabeled" if unlabeled else "labeled",
+        "include_udp": include_udp,
+        "transport_protocols": ["TCP", "UDP"] if include_udp else ["TCP"],
         "original_flows": sum(original.values()),
         "eligible_flows": sum(eligible.values()),
         "retained_flows": sum(retained.values()),
@@ -717,7 +764,11 @@ def _dataset_statistics(
             "eligible": eligible[UNLABELED_ID],
             "retained": retained[UNLABELED_ID],
         },
+        "mean_packets_per_flow": mean(packet_counts) if packet_counts else None,
         "median_packets_per_flow": median(packet_counts) if packet_counts else None,
+        "mean_flow_duration_s": mean(durations_ns) / 1_000_000_000
+        if durations_ns
+        else None,
         "median_flow_duration_s": median(durations_ns) / 1_000_000_000
         if durations_ns
         else None,
@@ -735,24 +786,45 @@ def _dataset_statistics(
         "statistics_scope": {
             "files": "input PCAPs before file deduplication (see cache_role)",
             "collection_period": "all packets in unique input captures; UTC",
-            "original_flows": "TCP sessions after file deduplication, before length filtering",
-            "retained_flows": "real flows after length filtering and class sampling, before augmentation",
-            "medians": "full observed TCP sessions of retained real flows; not truncated prefixes",
+            "original_flows": (
+                "TCP sessions after file deduplication, before length filtering"
+                + (
+                    "; UDP bidirectional 5-tuple flows are included when include_udp=True"
+                    if include_udp
+                    else ""
+                )
+            ),
+            "retained_flows": (
+                "real transport flows after length filtering and class sampling, "
+                "before augmentation"
+            ),
+            "means": "full observed transport flows of retained real flows; not truncated prefixes",
+            "medians": "full observed transport flows of retained real flows; not truncated prefixes",
             "auxiliary_traffic_used": "dataset annotation supplied by user, not inferred",
         },
     }
 
 
-def _load_sequence(database: Path, identity: int) -> np.ndarray:
+def _load_sequence_and_protocol(
+    database: Path, identity: int
+) -> tuple[np.ndarray, int]:
     with _read_db(database) as connection:
         row = connection.execute(
-            "SELECT n,x FROM flows WHERE id=?", (identity,)
+            "SELECT f.n, f.x, s.protocol "
+            "FROM flows AS f JOIN flow_stats AS s ON s.id=f.id WHERE f.id=?",
+            (identity,),
         ).fetchone()
     if row is None or len(row[1]) != LEN_FEATURES * row[0] * 8:
         raise ValueError(
             f"Invalid raw flow cache {database}, id={identity}; remove this DB and retry"
         )
-    return np.frombuffer(row[1], dtype="<f8").reshape(LEN_FEATURES, row[0]).copy()
+    sequence = np.frombuffer(row[1], dtype="<f8").reshape(LEN_FEATURES, row[0]).copy()
+    return sequence, int(row[2])
+
+
+def _load_sequence(database: Path, identity: int) -> np.ndarray:
+    """Backward-compatible sequence-only accessor."""
+    return _load_sequence_and_protocol(database, identity)[0]
 
 
 def _fit(sequence: np.ndarray, length: int) -> np.ndarray:
@@ -763,17 +835,17 @@ def _fit(sequence: np.ndarray, length: int) -> np.ndarray:
 
 
 def _normalize_features(sequence: np.ndarray) -> np.ndarray:
-    """Scale a fitted (15, T) sequence for the NPZ view.
+    """Scale a fitted (15, T) transport-packet sequence for the NPZ view.
 
     Preserve direction, binary flags and all-zero padding. Return a new
     `float32` array so raw sequences remain available to the TCP simulator.
     """
     x = np.array(sequence, dtype=np.float32, copy=True)
     if x.ndim != 2 or x.shape[0] != LEN_FEATURES:
-        raise ValueError("Expected TCP sequence with shape (15, T)")
+        raise ValueError("Expected transport sequence with shape (15, T)")
     if not np.isfinite(x).all() or np.any(x[2] < 0):
         raise ValueError(
-            "Invalid TCP features: nonfinite value or negative elapsed time"
+            "Invalid transport features: nonfinite value or negative elapsed time"
         )
 
     x[1] /= NORMALIZATION["packet_length_bytes"]
@@ -816,7 +888,12 @@ def _build_arrays(selected, augmentation, simulator_class):
     )
     arrays, provenance, counts = {}, {}, {}
     for label, references in selected.items():
-        sequences = [_load_sequence(db, identity) for db, identity, _ in references]
+        loaded = [
+            _load_sequence_and_protocol(db, identity)
+            for db, identity, _ in references
+        ]
+        sequences = [sequence for sequence, _ in loaded]
+        protocols = [protocol for _, protocol in loaded]
         base_ids = [f"{db.stem}:{identity}" for db, identity, _ in references]
         samples = [
             _normalize_features(_fit(sequence, augmentation.target_seq_len))
@@ -825,39 +902,52 @@ def _build_arrays(selected, augmentation, simulator_class):
         sources = [source for _, _, source in references]
         origins = list(base_ids)
         seeds = [-1] * len(samples)
+        sample_protocols = list(protocols)
         if enabled:
+            # The simulator models TCP behavior (Nagle/RTO/retransmission)
+            # Keep UDP samples as observed; only augment selected TCP flows
+            tcp_indices = [i for i, protocol in enumerate(protocols) if protocol == 6]
             take = augmentation.simulation_samples_perclass
             take = (
-                len(sequences)
+                len(tcp_indices)
                 if take is None or take <= 0
-                else min(take, len(sequences))
+                else min(take, len(tcp_indices))
             )
             for seed in range(first, last + 1):
-                for index in range(take):
+                for index in tcp_indices[:take]:
                     # Stable per-flow randomness; `simulator.seed` stays None to avoid
-                    # reseeding Torch/CUDA or changing cuDNN backend flags.
+                    # reseeding Torch/CUDA or changing cuDNN backend flags
                     derived = int(
                         _digest([seed, augmentation.seed, base_ids[index]])[:8], 16
                     )
+
                     with _isolated_seed(derived):
                         sample = simulator.augment_tcp_sequence(sequences[index])
+
                     if (
                         sample.shape != (LEN_FEATURES, augmentation.target_seq_len)
                         or not np.isfinite(sample).all()
                     ):
                         raise ValueError("TCP simulator returned invalid features")
+
                     samples.append(_normalize_features(sample))
                     origins.append(base_ids[index])
                     sources.append(references[index][2])
                     seeds.append(seed)
+                    sample_protocols.append(6)  # augmented samples are TCP-only
+
         arrays[label] = np.stack(samples, axis=0)[:, None, :, :]
         provenance[f"base_id_{label}"] = np.asarray(origins)
         provenance[f"source_{label}"] = np.asarray(sources)
         provenance[f"seed_{label}"] = np.asarray(seeds, dtype=np.int64)
+        provenance[f"protocol_{label}"] = np.asarray(
+            sample_protocols, dtype=np.uint8
+        )
         counts[str(label)] = {
             "base": len(sequences),
             "augmented": len(samples) - len(sequences),
         }
+
     return arrays, provenance, counts
 
 
@@ -968,6 +1058,7 @@ def load_pcap_dataset(
         raise ValueError("Use `load_unlabeled_pcap_dataset` for auxiliary traffic")
     if augmentation.num_newold_flows != 1:
         raise ValueError("Direct PCAP adapter currently requires --newold_flows=1")
+
     target = augmentation.target_seq_len
     if target <= 0 or options.packet_limit < target or augmentation.drop_seq_len < 1:
         raise ValueError(
@@ -991,6 +1082,7 @@ def load_pcap_dataset(
         raise ValueError(
             "TCP delay parameters must be nonnegative; scale must be positive"
         )
+
     seed_range = augmentation.simulation_seeds
     if len(seed_range) != 2 or not 0 <= int(seed_range[0]) <= int(seed_range[1]):
         raise ValueError(
@@ -1000,8 +1092,12 @@ def load_pcap_dataset(
         options.fingerprint not in {"stat", "sha256"}
         or options.idle_timeout < 0
         or options.sampling_seed < 0
+        or not isinstance(options.include_udp, bool)
     ):
-        raise ValueError("Invalid PCAP fingerprint/timeout/sampling_seed option")
+        raise ValueError(
+            "Invalid PCAP fingerprint/timeout/sampling_seed/include_udp option"
+        )
+
     height, width = map(int, flows_shape)
     if not 1 <= height <= LEN_FEATURES or width != target:
         raise ValueError(
@@ -1018,10 +1114,12 @@ def load_pcap_dataset(
 
     cache = Path(data_config.cache_path).expanduser().resolve() / "pcap" / dataset
     records = _inventory(root, options)
+
     try:
         scapy_version = importlib.metadata.version("scapy")
     except importlib.metadata.PackageNotFoundError:
         scapy_version = "not-installed"
+
     implementation = _digest([_file_sha256(Path(__file__)), scapy_version])
     signature = {
         "schema": SCHEMA,
@@ -1063,7 +1161,8 @@ def load_pcap_dataset(
                 )
                 if not selected:
                     raise ValueError(
-                        "No TCP flow satisfies drop_seq_len; check capture protocol and labels"
+                        "No transport flow satisfies drop_seq_len; check capture "
+                        "protocol, UDP option, and labels"
                     )
 
                 statistics = _dataset_statistics(
@@ -1074,6 +1173,7 @@ def load_pcap_dataset(
                     candidates,
                     duplicates,
                     identity,
+                    include_udp=options.include_udp,
                 )
                 # Publish extraction statistics before augmentation begins
                 if _inventory(root, options) != records:
@@ -1085,6 +1185,7 @@ def load_pcap_dataset(
                     write_dataset_tables(
                         {dataset: statistics}, view_path.with_suffix(".stats.tex")
                     )
+
                 LOG.info("[DATASET STATS] %s", view_path.with_suffix(".stats.json"))
                 LOG.info(
                     "[DATASET STATS] %s: original=%d eligible=%d retained=%d classes=%d",
@@ -1102,6 +1203,7 @@ def load_pcap_dataset(
                     raise RuntimeError(
                         "Source inventory changed during cache build; run again"
                     )
+
                 metadata = {
                     "cache_key": identity,
                     "signature": signature,
@@ -1123,7 +1225,7 @@ def load_pcap_dataset(
             for label in sorted(output)
         },
     )
-    # Feature selection is a cheap returned view.
+    # Feature selection is a cheap returned view
     output = {label: array[:, :, :height, :] for label, array in sorted(output.items())}
     seed = getattr(data_config, "shuffle_labels_seed", 0)
     if seed > 0:
@@ -1267,13 +1369,16 @@ def write_dataset_tables(reports: dict[str, dict[str, Any]], output: Path) -> No
         row("Number of labeled PCAP files", "number_of_pcap_files"),
         row("Raw labeled PCAP size (GB)", "raw_pcap_size_gb", "gb"),
         row("Duplicate PCAP files removed", "duplicate_pcap_files"),
-        row("Extracted TCP flows", "original_flows"),
-        row("Eligible TCP flows", "eligible_flows"),
-        row("Retained TCP flows", "retained_flows"),
+        row("Extracted transport flows", "original_flows"),
+        row("Eligible transport flows", "eligible_flows"),
+        row("Retained transport flows", "retained_flows"),
         row("Number of retained classes", "number_of_retained_classes"),
         r"\midrule",
+        row("Mean packets per retained flow", "mean_packets_per_flow", "median"),
         row("Median packets per retained flow", "median_packets_per_flow", "median"),
+        row("Mean retained flow duration (s)", "mean_flow_duration_s", "duration"),
         row("Median retained flow duration (s)", "median_flow_duration_s", "duration"),
+        row("UDP flows included", "include_udp", "bool"),
         row("Auxiliary traffic used", "auxiliary_traffic_used", "bool"),
         r"\bottomrule",
         r"\end{tabular}",
@@ -1284,7 +1389,7 @@ def write_dataset_tables(reports: dict[str, dict[str, Any]], output: Path) -> No
         r"\centering",
         r"\renewcommand{\arraystretch}{1.15}",
         r"\scriptsize",
-        r"\caption{Class-wise distribution of retained labeled TCP flows before data augmentation}",
+        r"\caption{Class-wise distribution of retained labeled transport flows before data augmentation}",
         r"\label{tab:class_distribution}",
         r"\begin{tabular}{lrrrr}",
         r"\toprule",

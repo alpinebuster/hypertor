@@ -95,7 +95,8 @@ if __name__ == "__main__":
         --nosimulate_packet_loss \
         --nosimulate_packet_duplication \
         --simulation_seeds=2000,2026 \
-        --simulation_samples_perclass=20
+        --simulation_samples_perclass=20 \
+        --include_udp=false
 
     python -m hypertor.build_pcap_cache \
         --train_dataset=sc \
@@ -114,6 +115,7 @@ if __name__ == "__main__":
         --nosimulate_packet_duplication \
         --simulation_seeds=2000,2026 \
         --simulation_samples_perclass=20 \
+        --include_udp=false \
         --use_unlabeled=True \
         --data_unlabeled_pcap_dir=./data/_traces/_raw/SC/fp_guided_selection
     """

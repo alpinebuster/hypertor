@@ -101,15 +101,15 @@ nohup torchrun --nproc_per_node=2 ./hypertor/train.py -- \
   --nolw_generate_bn --nouse_decoder --noadd_trainable_weights --flows_shape=3,30 \
   --balanced_batches --per_label_augmentation \
   --smooth_probability=0.0 --negate_probability=0.0 \
-  --train_dataset='tcub:0-6' \
-  --test_dataset='tcub:7-13' --eval_datasets='tcub' \
+  --train_dataset='safesurf2025:0-6' \
+  --test_dataset='safesurf2025:0-6' --eval_datasets='safesurf2025' \
   --num_task_evals=1024 --num_eval_batches=16 --eval_batch_size=210 \
   --shuffle_labels_seed=2026 \
   --test_smooth_probability=0.0 --test_negate_probability=0.0 \
-  --data_numpy_dir=./data/tcub/cache \
-  --train_log_dir=./data/tcub/logs/torch_ddp \
+  --data_numpy_dir=./data/safesurf2025/cache \
+  --train_log_dir=./data/safesurf2025/logs/torch_ddp \
   --use_ddp \
-  > tcub_ddp.log 2>&1 &
+  > safesurf2025_ddp.log 2>&1 &
 
 echo $?
 ```

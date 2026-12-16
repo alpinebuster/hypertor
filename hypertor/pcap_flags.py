@@ -1,4 +1,4 @@
-"""Flags for direct PCAP loading"""
+"""Flags for direct PCAP loading."""
 
 from absl import flags
 
@@ -8,7 +8,6 @@ if "data_pcap_dir" not in FLAGS:
     flags.DEFINE_string(
         "data_pcap_dir", "", "Raw PCAP directory; empty keeps legacy .npy loading."
     )
-
 flags.DEFINE_bool(
     "pcap_recursive",
     False,
@@ -17,12 +16,17 @@ flags.DEFINE_bool(
 flags.DEFINE_integer(
     "pcap_packet_limit",
     256,
-    "Cache at most this many original packets per TCP session; >= target_seq_len.",
+    "Cache at most this many original packets per flow (TCP or UDP); >= target_seq_len.",
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
     30.0,
-    "TCP session idle timeout in seconds; zero disables idle splitting.",
+    "Flow idle timeout in seconds; applies to TCP and UDP. Zero disables idle splitting.",
+)
+flags.DEFINE_bool(
+    "include_udp",
+    False,
+    "Include UDP flows alongside TCP flows when parsing raw PCAP files.",
 )
 flags.DEFINE_string(
     "pcap_label_map",
@@ -55,6 +59,7 @@ def options() -> dict:
         "recursive": FLAGS.pcap_recursive,
         "packet_limit": FLAGS.pcap_packet_limit,
         "idle_timeout": FLAGS.pcap_idle_timeout,
+        "include_udp": FLAGS.include_udp,
         "label_map": FLAGS.pcap_label_map,
         "strict_labels": FLAGS.pcap_strict_labels,
         "deduplicate": FLAGS.pcap_deduplicate,
