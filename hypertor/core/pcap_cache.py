@@ -26,6 +26,9 @@ from typing import Any, Iterator
 import zipfile
 
 import numpy as np
+# `scapy.all` registers Ethernet and common link-layer decoders for `PcapReader`
+from scapy.all import IP, IPv6, TCP, PcapReader
+from scapy.layers.inet6 import IPv6ExtHdrFragment
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "hypertor-pcap"
@@ -348,10 +351,6 @@ def _deduplicate(root: Path, records: list[dict[str, Any]], cache: Path, enabled
 def _iter_packet_records(
     path: Path, capture: dict[str, Any] | None = None
 ) -> Iterator[PacketRecord]:
-    # `scapy.all` registers Ethernet and common link-layer decoders for PcapReader.
-    from scapy.all import IP, IPv6, TCP, PcapReader
-    from scapy.layers.inet6 import IPv6ExtHdrFragment
-
     with PcapReader(str(path)) as packets:
         for packet in packets:
             time_ns = int(packet.time * 1_000_000_000)
@@ -365,21 +364,21 @@ def _iter_packet_records(
             if TCP not in packet:
                 continue
             tcp = packet[TCP]
-            # Associate TCP with its nearest enclosing IP, not an outer tunnel IP.
+            # Associate TCP with its nearest enclosing IP, not an outer tunnel IP
             ip = tcp.underlayer
             while ip is not None and not isinstance(ip, (IP, IPv6)):
                 ip = ip.underlayer
             if ip is None:
                 continue
             ipv4 = isinstance(ip, IP)
-            if ipv4 and int(ip.frag) != 0:
+            # Exclude all IPv4 fragments
+            if ipv4 and (int(ip.frag) != 0 or (int(ip.flags) & 0x1)):
                 continue
-            if (
-                not ipv4
-                and IPv6ExtHdrFragment in ip
-                and int(ip[IPv6ExtHdrFragment].offset) != 0
-            ):
-                continue
+            else:
+                # Exclude all IPv6 packets containing Fragment Header
+                if IPv6ExtHdrFragment in ip:
+                    continue
+
             ipflags = int(ip.flags) if ipv4 else 0
             yield PacketRecord(
                 time_ns=time_ns,
@@ -388,7 +387,8 @@ def _iter_packet_records(
                 dst=str(ip.dst),
                 sport=int(tcp.sport),
                 dport=int(tcp.dport),
-                length=len(packet),
+                # length=len(packet),
+                length=len(ip),
                 flags=int(tcp.flags),
                 sequence=int(tcp.seq),
                 window=int(tcp.window),
@@ -532,11 +532,12 @@ def _extract_to_sqlite(
                 if len(flow.rows) >= options.packet_limit:
                     flush(flow)
             # End the session only after retaining the terminating packet
-            # (if the prefix is not already full). `flush()` is idempotent.
-            # The next packet with this tuple gets a new ID, even without SYN.
-            if packet.flags & (0x01 | 0x04):  # FIN or RST
+            # (if the prefix is not already full). `flush()` is idempotent
+            # The next packet with this tuple gets a new ID, even without SYN
+            if packet.flags & (0x01 | 0x04):  # "First FIN" or any RST
                 finish(flow)
                 del active[key]
+
         for flow in active.values():
             finish(flow)
 
