@@ -1,6 +1,7 @@
 """Optional cache-only verification; training builds the same cache automatically."""
 
 from absl import app, flags, logging
+
 from hypertor import common_flags  # noqa: F401; registers standard flags
 from hypertor import aug_flags  # noqa: F401; registers TCP augmentation flags
 from hypertor import pcap_flags
@@ -97,26 +98,5 @@ if __name__ == "__main__":
         --simulation_seeds=2000,2026 \
         --simulation_samples_perclass=20 \
         --include_udp=false
-
-    python -m hypertor.build_pcap_cache \
-        --train_dataset=sc \
-        --data_pcap_dir=./data/_traces/_raw/SC/TOR \
-        --data_numpy_dir=./data/sc/cache \
-        --pcap_idle_timeout=30 \
-        --pcap_label_map=./label_map.json \
-        --samples_per_label=100 \
-        --newold_flows=1 \
-        --flows_shape=15,30 \
-        --tcpsim_target_seq_len=30 \
-        --drop_seq_len=5 \
-        --nosimulate_nagle \
-        --nosimulate_packet_shift \
-        --nosimulate_packet_loss \
-        --nosimulate_packet_duplication \
-        --simulation_seeds=2000,2026 \
-        --simulation_samples_perclass=20 \
-        --include_udp=false \
-        --use_unlabeled=True \
-        --data_unlabeled_pcap_dir=./data/_traces/_raw/SC/fp_guided_selection
     """
     app.run(main)
