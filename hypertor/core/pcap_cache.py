@@ -191,6 +191,7 @@ def infer_label(relative: str, overrides: dict[str, Any] | None = None) -> int |
     if relative in overrides:
         value = overrides[relative]
         return None if value is None else _class_id(value)
+
     path = Path(relative)
     stem = re.sub(r"[\s_-]+", "-", path.stem.strip().lower())
     match = re.match(
@@ -205,12 +206,13 @@ def infer_label(relative: str, overrides: dict[str, Any] | None = None) -> int |
         return 6
     if re.match(r"^torrent(?=\d|-|$)", stem):
         return 4
-    # Class-folder layouts are optional; ignore the dataset root itself.
+
+    # Class-folder layouts are optional; ignore the dataset root itself
     for part in reversed(path.parts[:-1]):
         normalized = re.sub(r"[^a-z0-9]", "", part.lower())
         if normalized in _ALIASES:
             return _ALIASES[normalized]
-    raise ValueError(f"No reliable label for {relative!r}; add it to --pcap_label_map")
+    raise ValueError(f"No reliable label for {relative!r}; add it to `--pcap_label_map`")
 
 
 def _inventory(root: Path, options: PcapOptions) -> list[dict[str, Any]]:
@@ -220,7 +222,7 @@ def _inventory(root: Path, options: PcapOptions) -> list[dict[str, Any]]:
             overrides = json.load(stream)
         if not isinstance(overrides, dict):
             raise ValueError(
-                "pcap_label_map must contain a JSON object: relative_path -> label/null"
+                "`pcap_label_map` must contain a JSON object: relative_path -> label/null"
             )
     candidates = root.rglob("*") if options.recursive else root.iterdir()
     records = []
@@ -963,7 +965,7 @@ def load_pcap_dataset(
             )
         )
     ):
-        raise ValueError("Use load_unlabeled_pcap_dataset for auxiliary traffic")
+        raise ValueError("Use `load_unlabeled_pcap_dataset` for auxiliary traffic")
     if augmentation.num_newold_flows != 1:
         raise ValueError("Direct PCAP adapter currently requires --newold_flows=1")
     target = augmentation.target_seq_len
@@ -1152,6 +1154,7 @@ def load_unlabeled_pcap_dataset(
         raise ValueError("Auxiliary PCAP loading is configured only for SC")
     if data_config.tcp_aug_config is None:
         raise ValueError("Unlabeled auxiliary PCAP context requires tcp_aug_config")
+
     aug = dataclasses.replace(
         data_config.tcp_aug_config,
         simulate_nagle=False,
@@ -1171,6 +1174,7 @@ def load_unlabeled_pcap_dataset(
         num_unlabeled_per_class=0,
         use_label_subset=None,
     )
+
     grouped = load_pcap_dataset(cfg, tuple(flows_shape))
     if set(grouped) != {UNLABELED_ID}:
         raise ValueError(f"Expected only unlabeled flows: {root}")
@@ -1178,6 +1182,7 @@ def load_unlabeled_pcap_dataset(
     if pool.ndim != 4 or pool.shape[1:] != (1, *tuple(flows_shape)) or not len(pool):
         raise ValueError(f"Invalid auxiliary pool shape: {pool.shape}")
     LOG.info("[UNLABELED] Loaded %d context flows from %s", len(pool), root)
+
     return pool
 
 

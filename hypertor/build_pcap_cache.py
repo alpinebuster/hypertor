@@ -83,7 +83,7 @@ if __name__ == "__main__":
         --train_dataset=cicdarknet \
         --data_pcap_dir=./data/_traces/_raw/ISCX-Tor-NonTor-2017/Tor \
         --data_numpy_dir=./data/cicdarknet/cache \
-        --pcap_idle_timeout=60
+        --pcap_idle_timeout=60 \
         --pcap_label_map=./label_map.json \
         --samples_per_label=100 \
         --newold_flows=1 \
@@ -101,7 +101,7 @@ if __name__ == "__main__":
         --train_dataset=sc \
         --data_pcap_dir=./data/_traces/_raw/SC/TOR \
         --data_numpy_dir=./data/sc/cache \
-        --pcap_idle_timeout=60
+        --pcap_idle_timeout=60 \
         --pcap_label_map=./label_map.json \
         --samples_per_label=100 \
         --newold_flows=1 \
