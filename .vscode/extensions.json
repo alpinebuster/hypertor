@@ -1,7 +1,6 @@
 {
     "recommendations": [
         "ms-python.isort",
-        "ms-python.black-formatter",
         "bierner.emojisense",
         "ms-vscode-remote.remote-containers",
         "streetsidesoftware.code-spell-checker-british-english",
@@ -14,6 +13,7 @@
         "rust-lang.rust-analyzer",
         "streetsidesoftware.code-spell-checker-scientific-terms",
         "ms-toolsai.tensorboard",
-        "pflannery.vscode-versionlens"
+        "pflannery.vscode-versionlens",
+        "charliermarsh.ruff"
     ]
 }
