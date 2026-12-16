@@ -21,7 +21,7 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
-    120.0,
+    30.0,
     "TCP session idle timeout in seconds; zero disables idle splitting.",
 )
 flags.DEFINE_string(
