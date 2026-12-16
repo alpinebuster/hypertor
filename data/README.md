@@ -41,19 +41,15 @@ sudo mount -t exfat -o rw,uid=1000,gid=1000 /dev/sdc2 /mnt/usb
 sudo umount /mnt/usb
 ```
 
-### Darkflow
+### Feature Extraction Tools
 
 ```sh
+# At project root dir
 sudo ../darkflow/target/release/darkflow
 
-# Change to project root dir
-cd ..
-# REF: `../libs/cicflowmeter/README.md`
 git clone https://github.com/hieulw/cicflowmeter
 cd cicflowmeter
 uv sync
 source .venv/bin/activate
-
-nohup cicflowmeter -d ./data/LOWPTOR/cicdarknet/voip/ -c ./data/LOWPTOR/cicdarknet/ > cicdarknet-voip.log 2>&1 &
-nohup cicflowmeter -d ./data/LOWPTOR/safesurf2025/voip/ -c ./data/LOWPTOR/safesurf2025/ > safesurf2025-voip.log 2>&1 &
+nohup cicflowmeter -d ./data/_traces/_raw/SafeSurf-Darknet-2025/Tor -c ./data/safesurf2025/ > safesurf2025-voip.log 2>&1 &
 ```

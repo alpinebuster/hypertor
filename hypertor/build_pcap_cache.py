@@ -80,9 +80,9 @@ def main(argv):
 if __name__ == "__main__":
     """
     python -m hypertor.build_pcap_cache \
-        --train_dataset=cicdarknet \
-        --data_pcap_dir=./data/_traces/_raw/ISCX-Tor-NonTor-2017/Tor \
-        --data_numpy_dir=./data/cicdarknet/cache \
+        --train_dataset=safesurf2025 \
+        --data_pcap_dir=./data/_traces/_raw/SafeSurf-Darknet-2025/Tor \
+        --data_numpy_dir=./data/safesurf2025/cache \
         --pcap_idle_timeout=60 \
         --pcap_label_map=./label_map.json \
         --samples_per_label=100 \
