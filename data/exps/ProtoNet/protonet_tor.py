@@ -4,12 +4,17 @@ Uses EasyFSL's negative (unsquared) Euclidean distance. No inner-loop gradient u
 
 import argparse
 import dataclasses
+import hashlib
+import importlib.metadata
 import json
 import logging
 import math
+import os
 import random
 import statistics
+import tempfile
 import time
+import zipfile
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -103,57 +108,344 @@ def parse_labels(text):
     return result
 
 
-def load_data(args, path, label_map, aug_enabled):
-    from hypertor.core.common_ht import DatasetConfig
-    from hypertor.core.train_lib import make_numpy_array
+def build_tcp_augmentation(args, enabled):
+    """Build HyperTor's TCP simulator config for one already-split flow pool."""
     from hypertor.aug.tcp.tor import TCPAugmentationConfig
 
     opts = dict(
-        simulate_nagle=aug_enabled and args.nagle,
-        simulate_packet_shift=aug_enabled and args.shift,
-        simulate_packet_loss=aug_enabled and args.loss,
-        simulate_packet_duplication=aug_enabled and args.duplication,
+        simulate_nagle=enabled and args.nagle,
+        simulate_packet_shift=enabled and args.shift,
+        simulate_packet_loss=enabled and args.loss,
+        simulate_packet_duplication=enabled and args.duplication,
         target_seq_len=args.seq_len,
         drop_seq_len=args.drop_seq_len,
         num_newold_flows=1,
         simulation_seeds=tuple(args.simulation_seeds),
         simulation_samples_perclass=args.simulation_samples_perclass,
     )
-    # Optional JSON fields can match non-default simulator settings from ours
     if args.tcp_config_json:
-        extra = json.loads(Path(args.tcp_config_json).read_text())
+        extra = json.loads(Path(args.tcp_config_json).expanduser().read_text())
+        if not isinstance(extra, dict):
+            raise ValueError("--tcp-config-json must contain a JSON object")
         forbidden = set(opts) & set(extra)
         if forbidden:
             raise ValueError(f"Use CLI flags for {sorted(forbidden)}")
         opts.update(extra)
 
-    cfg = DatasetConfig(
-        dataset_name=args.dataset,
-        pcap_path=str(path),
-        cache_path=args.cache_dir,
-        tcp_aug_config=TCPAugmentationConfig(**opts),
-        balanced_batches=True,
-        num_unlabeled_per_class=0,
-        shuffle_labels_seed=args.shuffle_labels_seed,
-        num_samples_per_label=args.samples_per_label,
-        smooth_probability=0.0,
-        negate_probability=0.0,
-        pcap_options=dict(
-            recursive=args.recursive,
-            label_map=label_map,
-            packet_limit=args.packet_limit,
-            idle_timeout=args.idle_timeout,
-            strict_labels=not args.skip_unknown_labels,
-            deduplicate=not args.no_deduplicate,
-            fingerprint=args.fingerprint,
-            sampling_seed=args.pcap_sampling_seed,
-        ),
-    )
-    data = make_numpy_array(
-        cfg, batch_size=1, flows_shape=(args.height, args.seq_len)
-    )  # includes the repository's label mapping
+    return TCPAugmentationConfig(**opts)
 
-    return cfg, data
+
+def split_flow_references(selected, train_fraction, split_seed):
+    """Deterministically split extracted original flow references per class."""
+    if not 0.0 < train_fraction < 1.0:
+        raise ValueError("train_fraction must be strictly between 0 and 1")
+
+    train_refs, test_refs, stats = {}, {}, {}
+    for label, refs in sorted(selected.items()):
+        if len(refs) < 2:
+            raise ValueError(
+                f"class {label} has only {len(refs)} eligible flows; "
+                "at least two are required for a train/test split"
+            )
+
+        rng = np.random.default_rng(
+            np.random.SeedSequence([int(split_seed), int(label)])
+        )
+        order = rng.permutation(len(refs))
+        n_train = int(np.floor(len(refs) * train_fraction))
+        n_train = min(max(n_train, 1), len(refs) - 1)
+        train_idx = np.sort(order[:n_train])
+        test_idx = np.sort(order[n_train:])
+
+        train_part = [refs[int(i)] for i in train_idx]
+        test_part = [refs[int(i)] for i in test_idx]
+        train_ids = {(str(db), int(identity)) for db, identity, _ in train_part}
+        test_ids = {(str(db), int(identity)) for db, identity, _ in test_part}
+        if train_ids & test_ids:
+            raise RuntimeError(f"class {label}: train/test flow overlap")
+
+        train_refs[label] = train_part
+        test_refs[label] = test_part
+        stats[str(label)] = {
+            "total_flows": int(len(refs)),
+            "train_flows": int(len(train_part)),
+            "test_flows": int(len(test_part)),
+        }
+
+    return train_refs, test_refs, stats
+
+
+def _read_protonet_split_cache(path, cache_key, height, seq_len):
+    if not path.is_file():
+        return None
+
+    try:
+        with np.load(path, allow_pickle=False) as stored:
+            metadata = json.loads(str(stored["metadata"].item()))
+            if metadata.get("cache_key") != cache_key:
+                raise ValueError("ProtoNet split cache key mismatch")
+            labels = [int(x) for x in metadata["labels"]]
+            train = {label: stored[f"train_class_{label}"].copy() for label in labels}
+            test = {label: stored[f"test_class_{label}"].copy() for label in labels}
+
+        expected = (1, height, seq_len)
+        for split_name, data in (("train", train), ("test", test)):
+            for label, array in data.items():
+                if (
+                    array.ndim != 4
+                    or array.shape[1:] != expected
+                    or array.dtype != np.float32
+                    or len(array) == 0
+                    or not np.isfinite(array).all()
+                ):
+                    raise ValueError(
+                        f"Invalid {split_name} cache array for class {label}: "
+                        f"shape={array.shape}, dtype={array.dtype}"
+                    )
+        return train, test, metadata
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
+        logging.warning("[PROTONET SPLIT CACHE INVALID] %s: %s; rebuilding", path, exc)
+        return None
+
+
+def _save_protonet_split_cache(path, train, test, metadata):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "metadata": np.asarray(
+            json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        )
+    }
+    for label, array in train.items():
+        payload[f"train_class_{label}"] = array
+    for label, array in test.items():
+        payload[f"test_class_{label}"] = array
+
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            np.savez_compressed(stream, **payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _shuffle_class_ids(train, test, split_stats, seed):
+    """Match HyperTor pcap_cache's optional post-extraction label permutation."""
+    if seed <= 0:
+        return train, test, split_stats
+
+    keys = sorted(train)
+    if sorted(test) != keys:
+        raise ValueError("Train/test split has different class IDs")
+
+    order = keys.copy()
+    random.Random(seed).shuffle(order)
+    train = {new: train[original] for new, original in zip(keys, order)}
+    test = {new: test[original] for new, original in zip(keys, order)}
+    remapped_stats = {}
+    for new, original in zip(keys, order):
+        row = dict(split_stats[str(original)])
+        row["original_class_id"] = int(original)
+        remapped_stats[str(new)] = row
+    return train, test, remapped_stats
+
+
+def load_split_data(args):
+    """Load one HyperTor PCAP pool, split original flows, then build split caches.
+
+    HyperTor's SQLite raw-flow cache is shared with the other baselines. The
+    ProtoNet-specific NumPy cache is built only after splitting original flow
+    references, so TCP augmentation views cannot cross the train/test boundary.
+    """
+    from hypertor.aug.tcp import tor
+    from hypertor.aug.tcp.tor import TCPSequenceSimulator
+    from hypertor.core import pcap_cache as pc
+    from hypertor.core.common_ht import DatasetConfig
+
+    root = Path(args.data_pcap_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"PCAP directory does not exist: {root}")
+
+    options = pc.PcapOptions(
+        recursive=args.recursive,
+        packet_limit=args.packet_limit,
+        idle_timeout=args.idle_timeout,
+        label_map=args.label_map,
+        strict_labels=not args.skip_unknown_labels,
+        deduplicate=not args.no_deduplicate,
+        fingerprint=args.fingerprint,
+        sampling_seed=args.pcap_sampling_seed,
+        include_udp=args.include_udp,
+    )
+    raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
+    records = pc._inventory(root, options)
+    try:
+        scapy_version = importlib.metadata.version("scapy")
+    except importlib.metadata.PackageNotFoundError:
+        scapy_version = "not-installed"
+    implementation = pc._digest([pc._file_sha256(Path(pc.__file__)), scapy_version])
+
+    # Same raw-cache namespace and lock as HyperTor, LEXNet, MAML and MeTaRockETC
+    with pc._build_lock(raw_cache / ".build.lock"):
+        unique, duplicates = pc._deduplicate(
+            root, records, raw_cache, options.deduplicate
+        )
+        raw_sources = [
+            (source, pc._raw_cache(root, source, raw_cache, options, implementation))
+            for source in unique
+        ]
+        selected, candidate_counts = pc._select_flows(
+            raw_sources,
+            args.samples_per_label,
+            args.drop_seq_len,
+            options.sampling_seed,
+        )
+
+    if not selected:
+        raise ValueError(f"No eligible labeled flows in {root}")
+    if pc._inventory(root, options) != records:
+        raise RuntimeError("PCAP inventory changed during raw-cache extraction")
+
+    train_selected, test_selected, split_stats = split_flow_references(
+        selected, args.train_fraction, args.split_seed
+    )
+    train_aug = build_tcp_augmentation(args, args.tcp_aug)
+    test_aug_enabled = args.tcp_aug and not args.clean_test
+    test_aug = build_tcp_augmentation(args, test_aug_enabled)
+
+    try:
+        simulator_hash = pc._file_sha256(Path(tor.__file__))
+    except OSError:
+        simulator_hash = "unavailable"
+    signature = {
+        "schema": "protonet-single-pool-flow-split",
+        "dataset": args.dataset,
+        "root": str(root),
+        "records": records,
+        "raw_implementation": implementation,
+        "scapy_version": scapy_version,
+        "simulator_sha256": simulator_hash,
+        "protonet_script_sha256": hashlib.sha256(
+            Path(__file__).read_bytes()
+        ).hexdigest(),
+        "pcap_options": dataclasses.asdict(options),
+        "selection": {
+            "samples_per_label": args.samples_per_label,
+            "minimum_packets": args.drop_seq_len,
+            "sampling_seed": options.sampling_seed,
+        },
+        "split": {
+            "train_fraction": args.train_fraction,
+            "split_seed": args.split_seed,
+        },
+        "train_augmentation": dataclasses.asdict(train_aug),
+        "test_augmentation": dataclasses.asdict(test_aug),
+        "shape": [args.height, args.seq_len],
+        "numpy_version": np.__version__,
+    }
+    cache_key = pc._digest(signature)
+    split_cache = (
+        Path(args.cache_dir).expanduser().resolve()
+        / "protonet"
+        / args.dataset
+        / f"{cache_key}.npz"
+    )
+
+    cached = _read_protonet_split_cache(
+        split_cache, cache_key, args.height, args.seq_len
+    )
+    if cached is None:
+        with pc._build_lock(split_cache.with_suffix(".lock")):
+            cached = _read_protonet_split_cache(
+                split_cache, cache_key, args.height, args.seq_len
+            )
+            if cached is None:
+                logging.info("[PROTONET SPLIT CACHE MISS] %s", split_cache)
+                train_arrays, _, train_aug_counts = pc._build_arrays(
+                    train_selected, train_aug, TCPSequenceSimulator
+                )
+                test_arrays, _, test_aug_counts = pc._build_arrays(
+                    test_selected, test_aug, TCPSequenceSimulator
+                )
+                if set(train_arrays) != set(test_arrays):
+                    raise ValueError("Train/test extraction produced different classes")
+                train_data = {
+                    int(label): np.asarray(
+                        array[:, :, : args.height, :], dtype=np.float32
+                    )
+                    for label, array in train_arrays.items()
+                }
+                test_data = {
+                    int(label): np.asarray(
+                        array[:, :, : args.height, :], dtype=np.float32
+                    )
+                    for label, array in test_arrays.items()
+                }
+                if pc._inventory(root, options) != records:
+                    raise RuntimeError(
+                        "PCAP inventory changed during split-cache construction"
+                    )
+
+                for label in sorted(train_data):
+                    if len(train_data[label]) == 0 or len(test_data[label]) == 0:
+                        raise ValueError(f"class {label} has an empty train/test split")
+                    row = split_stats[str(label)]
+                    row["train_array_samples"] = int(len(train_data[label]))
+                    row["test_array_samples"] = int(len(test_data[label]))
+                    row["train_augmented_samples"] = int(
+                        train_aug_counts[str(label)]["augmented"]
+                    )
+                    row["test_augmented_samples"] = int(
+                        test_aug_counts[str(label)]["augmented"]
+                    )
+                    row["eligible_flows_before_sampling"] = int(
+                        candidate_counts.get(label, 0)
+                    )
+
+                metadata = {
+                    "cache_key": cache_key,
+                    "signature": signature,
+                    "labels": sorted(train_data),
+                    "split_stats": split_stats,
+                    "duplicates": duplicates,
+                }
+                _save_protonet_split_cache(split_cache, train_data, test_data, metadata)
+                cached = (train_data, test_data, metadata)
+                logging.info("[PROTONET SPLIT CACHE SAVE] %s", split_cache)
+
+    train_data, test_data, metadata = cached
+    split_stats = metadata["split_stats"]
+    train_data, test_data, split_stats = _shuffle_class_ids(
+        train_data, test_data, split_stats, args.shuffle_labels_seed
+    )
+
+    def make_episode_config(augmentation):
+        return DatasetConfig(
+            dataset_name=args.dataset,
+            pcap_path=str(root),
+            cache_path=str(Path(args.cache_dir).expanduser().resolve()),
+            tcp_aug_config=augmentation,
+            balanced_batches=True,
+            num_unlabeled_per_class=0,
+            shuffle_labels_seed=args.shuffle_labels_seed,
+            num_samples_per_label=args.samples_per_label,
+            smooth_probability=0.0,
+            negate_probability=0.0,
+            pcap_options=dataclasses.asdict(options),
+        )
+
+    return (
+        make_episode_config(train_aug),
+        train_data,
+        make_episode_config(test_aug),
+        test_data,
+        split_stats,
+        cache_key,
+        str(split_cache),
+        test_aug_enabled,
+    )
 
 
 class Episodes:
@@ -303,17 +595,10 @@ def parser():
     p.add_argument(
         "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
     )
-    p.add_argument("--train-pcap-dir")
-    p.add_argument("--test-pcap-dir")
-    p.add_argument(
-        "--allow-shared-pool",
-        action="store_true",
-        help="Explicitly match a shared-pool protocol, not held-out testing.",
-    )
+    p.add_argument("--data-pcap-dir", default="")
     p.add_argument("--train-labels")
     p.add_argument("--test-labels")
     p.add_argument("--label-map", default="")
-    p.add_argument("--test-label-map", default=None)
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--output-dir", default="./protonet_results")
     p.add_argument("--recursive", action="store_true")
@@ -323,6 +608,13 @@ def parser():
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--idle-timeout", type=float, default=120.0)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
+    p.add_argument(
+        "--include-udp",
+        action="store_true",
+        help="Include UDP 5-tuple flows in the shared HyperTor pool",
+    )
+    p.add_argument("--train-fraction", type=float, default=0.8)
+    p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--shuffle-labels-seed", type=int, default=0)
     p.add_argument("--height", type=int, default=3)
     p.add_argument("--seq-len", type=int, default=30)
@@ -442,8 +734,26 @@ def smoke_test():
     metrics = evaluate(net, lambda: (xs, ys, xq, yq), args, torch.device("cpu"))
     assert metrics["adaptation_ms"] >= 0 and metrics["query_ms_per_episode"] >= 0
     assert metrics["eval_peak_memory_gb"] is None
+    synthetic = {
+        label: [
+            (Path(f"class{label}.pcap"), i, f"class{label}.pcap") for i in range(10)
+        ]
+        for label in (0, 3, 7)
+    }
+    tr, te, stats = split_flow_references(synthetic, 0.8, 2026)
+    tr2, te2, _ = split_flow_references(synthetic, 0.8, 2026)
+    for label in synthetic:
+        tr_ids = {(str(db), identity) for db, identity, _ in tr[label]}
+        te_ids = {(str(db), identity) for db, identity, _ in te[label]}
+        assert not tr_ids & te_ids
+        assert tr_ids == {(str(db), identity) for db, identity, _ in tr2[label]}
+        assert te_ids == {(str(db), identity) for db, identity, _ in te2[label]}
+        assert stats[str(label)]["train_flows"] == 8
+        assert stats[str(label)]["test_flows"] == 2
+
     print(
-        f"PASS ({backend}): training, prototype means, distance logits, task reset, parameter counts, evaluation timing"
+        f"PASS ({backend}): training, prototype means, distance logits, task reset, "
+        "parameter counts, evaluation timing, deterministic flow split"
     )
 
 
@@ -462,44 +772,24 @@ def main():
             args.q_query,
             args.height,
             args.seq_len,
+            args.packet_limit,
         )
         < 1
         or args.warmup < 0
+        or args.drop_seq_len < 1
+        or args.drop_seq_len > args.packet_limit
+        or args.packet_limit < args.seq_len
+        or args.height > 15
     ):
-        raise ValueError("Positive sizes/steps and nonnegative warmup required")
+        raise ValueError(
+            "Invalid sizes, packet limits, sequence lengths, or step counts"
+        )
+    if not 0.0 < args.train_fraction < 1.0:
+        raise ValueError("--train-fraction must be strictly between 0 and 1")
     if args.tcp_aug and not any([args.nagle, args.shift, args.loss, args.duplication]):
         raise ValueError("--tcp-aug requires at least one simulator flag")
-    if not args.train_pcap_dir:
-        raise ValueError("--train-pcap-dir is required")
-
-    train_path = Path(args.train_pcap_dir).resolve()
-    test_path = Path(args.test_pcap_dir or args.train_pcap_dir).resolve()
-    train_labels, test_labels = (
-        parse_labels(args.train_labels),
-        parse_labels(args.test_labels),
-    )
-    test_aug = args.tcp_aug and not args.clean_test
-    test_map = args.label_map if args.test_label_map is None else args.test_label_map
-    same_source = train_path == test_path
-    if (
-        same_source
-        and not args.allow_shared_pool
-        and not (
-            train_labels and test_labels and not set(train_labels) & set(test_labels)
-        )
-    ):
-        raise ValueError(
-            "Specify held-out PCAP directories, disjoint label subsets, or explicitly --allow-shared-pool."
-        )
-    if (
-        same_source
-        and args.shuffle_labels_seed
-        and not args.allow_shared_pool
-        and (test_aug != args.tcp_aug or test_map != args.label_map)
-    ):
-        raise ValueError(
-            "Disjoint shuffled label subsets require identical underlying label mapping."
-        )
+    if not args.data_pcap_dir:
+        raise ValueError("--data-pcap-dir is required")
 
     device = torch.device(args.device)
     if device.type == "cuda":
@@ -512,12 +802,21 @@ def main():
     from easyfsl.methods.prototypical_networks import PrototypicalNetworks
 
     seed_all(args.seed)
-    cfg_train, data_train = load_data(args, train_path, args.label_map, args.tcp_aug)
-    if same_source and test_aug == args.tcp_aug and test_map == args.label_map:
-        cfg_test, data_test = cfg_train, data_train
-    else:
-        cfg_test, data_test = load_data(args, test_path, test_map, test_aug)
+    (
+        cfg_train,
+        data_train,
+        cfg_test,
+        data_test,
+        split_stats,
+        split_cache_key,
+        split_cache_path,
+        test_aug,
+    ) = load_split_data(args)
 
+    train_labels, test_labels = (
+        parse_labels(args.train_labels),
+        parse_labels(args.test_labels),
+    )
     tr = sorted(data_train) if train_labels is None else train_labels
     te = sorted(data_test) if test_labels is None else test_labels
     n = args.n_way if args.n_way is not None else min(len(tr), len(te))
@@ -525,12 +824,15 @@ def main():
     train_ep = Episodes(cfg_train, data_train, tr, n, args.k_shot, args.q_query, shape)
     test_ep = Episodes(cfg_test, data_test, te, n, args.k_shot, args.q_query, shape)
     print(
-        "train counts:",
+        "train array counts:",
         {c: len(data_train[c]) for c in tr},
-        "test counts:",
+        "test array counts:",
         {c: len(data_test[c]) for c in te},
+        "base-flow split:",
+        split_stats,
         "N-way:",
         n,
+        flush=True,
     )
 
     seed_all(args.seed)  # cache hit/miss does not change model/sampling RNG
@@ -538,20 +840,25 @@ def main():
     count = sum(p.numel() for p in net.parameters())
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    model_config = dict(
+        channels=args.channels,
+        norm=args.norm,
+        height=args.height,
+        seq_len=args.seq_len,
+    )
 
     if args.eval_only_checkpoint:
         ckpt = torch.load(
             args.eval_only_checkpoint, map_location="cpu", weights_only=True
         )
-        expected = dict(
-            channels=args.channels,
-            norm=args.norm,
-            height=args.height,
-            seq_len=args.seq_len,
-        )
-        if ckpt["model_config"] != expected:
+        if ckpt.get("model_config") != model_config:
             raise ValueError(
                 "Checkpoint architecture/shape differs from evaluation config"
+            )
+        if ckpt.get("split_cache_key") != split_cache_key:
+            raise ValueError(
+                "Checkpoint was trained with a different Flow split/cache; "
+                "use the matching split or train a new checkpoint"
             )
         net.load_state_dict(ckpt["state_dict"])
         seconds = train_mem = None
@@ -560,12 +867,9 @@ def main():
         torch.save(
             dict(
                 state_dict=net.state_dict(),
-                model_config=dict(
-                    channels=args.channels,
-                    norm=args.norm,
-                    height=args.height,
-                    seq_len=args.seq_len,
-                ),
+                model_config=model_config,
+                split_cache_key=split_cache_key,
+                split_protocol="single_pool_flow_disjoint",
             ),
             out / "protonet.pt",
         )
@@ -575,6 +879,7 @@ def main():
     result.update(
         method="ProtoNet",
         dataset=args.dataset,
+        data_pcap_dir=str(Path(args.data_pcap_dir).expanduser().resolve()),
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
@@ -582,6 +887,13 @@ def main():
         test_labels=te,
         train_tcp_aug=args.tcp_aug,
         test_tcp_aug=test_aug,
+        train_fraction=args.train_fraction,
+        include_udp=bool(args.include_udp),
+        split_seed=args.split_seed,
+        split_protocol="single_pool_flow_disjoint",
+        split_cache_key=split_cache_key,
+        split_cache_path=split_cache_path,
+        flow_split=split_stats,
         meta_model_params_m=count / 1e6,
         target_params_m=(
             count + n * args.channels if args.target_count == "effective" else count
@@ -603,13 +915,6 @@ def main():
         hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
         torch_version=str(torch.__version__),
         config=vars(args),
-        split_protocol=(
-            "shared_pool"
-            if same_source and set(tr) & set(te)
-            else "class_disjoint"
-            if same_source
-            else "separate_pcap_dirs"
-        ),
     )
     (out / "results.json").write_text(
         json.dumps(result, indent=2, allow_nan=False) + "\n"

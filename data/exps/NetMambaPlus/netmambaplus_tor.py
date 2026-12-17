@@ -41,7 +41,7 @@ def parse_labels(text):
 def load_data(path):
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"].item()))
-        b, s, t, sa, ta, y, ids = (
+        b, s, t, sa, ta, y, ids, protocols = (
             z[x]
             for x in [
                 "bytes",
@@ -51,12 +51,50 @@ def load_data(path):
                 "aug_intervals",
                 "labels",
                 "flow_id",
+                "protocols",
             ]
+        )
+
+    if (
+        meta.get("schema") != 3
+        or meta.get("pool") != "test"
+        or meta.get("split_protocol") != "hypertor_flow_level_class_stratified"
+    ):
+        raise ValueError(
+            "Expected a new HyperTor Test cache; rerun prepare_netmambaplus_tor.py"
+        )
+    manifest = meta["split_manifest"]
+    digest = hashlib.sha256(
+        json.dumps(
+            manifest,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    if digest != meta["split_manifest_sha256"]:
+        raise ValueError("Invalid split manifest checksum")
+
+    train_ids = [fid for rows in manifest["train"].values() for fid in rows]
+    expected = [
+        (int(c), fid)
+        for c, rows in sorted(manifest["test"].items(), key=lambda x: int(x[0]))
+        for fid in rows
+    ]
+    expected_ids = [fid for _, fid in expected]
+    if len(set(train_ids + expected_ids)) != len(train_ids) + len(expected_ids):
+        raise ValueError("Duplicate or overlapping Train/Test Flow IDs")
+    if not np.array_equal(ids, np.asarray(expected_ids)) or not np.array_equal(
+        y, np.asarray([c for c, _ in expected], dtype=np.int64)
+    ):
+        raise ValueError(
+            "Paired cache rows do not match the ordered Test Flow manifest"
         )
 
     m = len(y)
     if (
-        meta["schema"] != 1
+        meta.get("schema") != 3
         or meta["seq_len"] != 20
         or b.shape != (m, 1600)
         or b.dtype != np.uint8
@@ -67,6 +105,9 @@ def load_data(path):
         or sa.shape[2] != 20
         or sa.shape != ta.shape
         or ids.shape != (m,)
+        or protocols.shape != (m,)
+        or protocols.dtype != np.uint8
+        or not np.isin(protocols, [6, 17]).all()
         or len(set(ids.tolist())) != m
         or y.shape != (m,)
         or not np.isin(y, range(8)).all()
@@ -89,6 +130,7 @@ def load_data(path):
         aug_intervals=ta,
         labels=y,
         ids=ids,
+        protocols=protocols,
         meta=meta,
     )
 
@@ -154,6 +196,7 @@ def official_model(args, n, size_key, device):
     src = root / "src"
     if not (src / "util" / "loader_model.py").is_file():
         raise FileNotFoundError(src / "util" / "loader_model.py")
+    sys.path.insert(0, str(root))
     sys.path.insert(0, str(src))
 
     cfg = SimpleNamespace(
@@ -379,8 +422,10 @@ def evaluate(data, args, model, groups, device):
                 row.update(
                     episode=i,
                     global_classes=" ".join(map(str, classes)),
-                    support_ids=" ".join(map(str, si)),
-                    query_ids=" ".join(map(str, qi)),
+                    support_indices=" ".join(map(str, si)),
+                    query_indices=" ".join(map(str, qi)),
+                    support_ids=" ".join(map(str, data["ids"][si])),
+                    query_ids=" ".join(map(str, data["ids"][qi])),
                 )
                 if writer is None:
                     writer = csv.DictWriter(file, fieldnames=list(row))
@@ -417,6 +462,8 @@ def evaluate(data, args, model, groups, device):
         k_shot=args.k_shot,
         q_query=args.q_query,
         tcp_aug=args.tcp_aug,
+        include_udp=bool(data["meta"].get("include_udp", False)),
+        protocol_counts=data["meta"].get("protocol_counts", {}),
         meta_model_params_m=None,
         target_params_m=target / 1e6,
         encoder_params_m=(target - head) / 1e6,
@@ -453,6 +500,14 @@ def evaluate(data, args, model, groups, device):
         cache_sha256=sha(args.cache) if args.cache else None,
         checkpoint_sha256=sha(args.checkpoint) if args.checkpoint else None,
         cache_metadata=data["meta"],
+        split_protocol=data["meta"].get("split_protocol", "synthetic_reference"),
+        evaluation_pool=data["meta"].get("pool"),
+        split_manifest_sha256=data["meta"].get("split_manifest_sha256"),
+        split_cache_key=data["meta"].get("cache_key"),
+        train_fraction=data["meta"].get("train_fraction"),
+        split_seed=data["meta"].get("split_seed"),
+        train_flow_counts=data["meta"].get("train_flow_counts"),
+        test_flow_counts=data["meta"].get("test_flow_counts"),
         config=vars(args),
         sampling_protocol="disjoint"
         if args.disjoint
@@ -494,6 +549,12 @@ def main():
         "--dataset", default="sc", choices=["cicdarknet", "tcub", "safesurf2025", "sc"]
     )
     p.add_argument("--cache")
+    p.add_argument(
+        "--train-fraction", type=float, help="Expected preparation split, if provided"
+    )
+    p.add_argument(
+        "--split-seed", type=int, help="Expected preparation split seed, if provided"
+    )
     p.add_argument("--checkpoint")
     p.add_argument("--output-dir", default="./results/netmambaplus")
     p.add_argument("--labels")
@@ -567,6 +628,7 @@ def main():
         m = len(labels) * 5
         data = {
             "labels": np.repeat(labels, 5),
+            "ids": np.asarray([f"synthetic:{i}" for i in range(m)]),
             "bytes": rng.integers(0, 256, (m, 1600), dtype=np.uint8),
             "sizes": rng.uniform(0, 1500, (m, 20)).astype("f"),
             "intervals": rng.uniform(0.5, 1, (m, 20)).astype("f"),
@@ -613,6 +675,13 @@ def main():
     data = load_data(a.cache)
     if data["meta"]["dataset"] != a.dataset:
         raise ValueError("cache dataset does not match --dataset")
+    if (
+        a.train_fraction is not None
+        and a.train_fraction != data["meta"]["train_fraction"]
+    ):
+        raise ValueError("cache train_fraction mismatch")
+    if a.split_seed is not None and a.split_seed != data["meta"]["split_seed"]:
+        raise ValueError("cache split_seed mismatch")
 
     labels = parse_labels(a.labels) or sorted(set(data["labels"].tolist()))
     n = a.n_way or len(labels)
@@ -620,7 +689,7 @@ def main():
         data["labels"].tolist()
     ):
         raise ValueError("invalid labels / n-way")
-        
+
     model, groups = official_model(a, n, data["meta"]["size_key"], device)
     evaluate(data, a, model, groups, device)
 

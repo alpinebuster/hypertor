@@ -1,51 +1,136 @@
 #!/usr/bin/env bash
-
-# Usage: `DATA_ROOT=/data NETMAMBA_ROOT=/workspace/NetMamba CHECKPOINT=/workspace/NetMamba/checkpoints/pre-train.pth CUDA_VISIBLE_DEVICES=0 bash run_netmamba_byte_all.sh`
-
+#
+# Run in the HyperTor + NetMamba CUDA environment.
+# One PCAP root per dataset. HyperTor supplies the shared raw Flow IDs and the
+# deterministic class-stratified 80/20 split; NetMamba encodes only Test flows
+# into its native 1600-byte representation and performs episode-level FT.
+#
+# DATA_ROOT must point to the directory containing _traces/.
+# Usage:
+#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMamba CHECKPOINT=/workspace/NetMamba/checkpoints/pre-train.pth CACHE_ROOT=/data/cache CUDA_VISIBLE_DEVICES=0 bash run_netmamba_byte_all.sh`
+#
 set -euo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-: "${NETMAMBA_ROOT:=$(cd "$HERE" && pwd)}"
+: "${NETMAMBA_ROOT:=$HERE}"
+: "${HYPERTOR_ROOT:=/workspace/hypertor}"
 : "${DATA_ROOT:=/data}"
-: "${DATA_SPLIT:=test}"
 : "${RESULT_ROOT:=./results/netmamba}"
-: "${CACHE_ROOT:=$DATA_ROOT/netmamba_byte_cache}"
+: "${CACHE_ROOT:=$DATA_ROOT}"
 : "${CHECKPOINT:=$NETMAMBA_ROOT/checkpoints/pre-train.pth}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
 : "${SHOTS:=5 10 20}"
 : "${SEEDS:=2026}"
-: "${INPUT_KIND:=capture}"
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${PYTHON:=python}"
+: "${TRAIN_FRACTION:=0.8}"
+: "${SPLIT_SEED:=2026}"
+: "${INCLUDE_UDP:=0}"
+: "${SAMPLES_PER_LABEL:=100}"
+: "${MIN_FLOW_PACKETS:=3}"
+: "${PCAP_SAMPLING_SEED:=2026}"
 : "${LABEL_MAP_ROOT:=}"
-export CUDA_VISIBLE_DEVICES
 
-# Do not override dimensions managed by the loop via extra arguments.
+export CUDA_VISIBLE_DEVICES
+export PYTHONPATH="$NETMAMBA_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}"
+
+SCRIPT="$HERE/netmamba_byte_tor.py"
+
+if [[ ! -d "$NETMAMBA_ROOT" ]]; then
+  echo "NETMAMBA_ROOT does not exist: $NETMAMBA_ROOT" >&2
+  exit 1
+fi
+if [[ ! -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]]; then
+  echo "HYPERTOR_ROOT is not a HyperTor checkout: $HYPERTOR_ROOT" >&2
+  exit 1
+fi
+if [[ ! -f "$CHECKPOINT" ]]; then
+  echo "NetMamba checkpoint does not exist: $CHECKPOINT" >&2
+  exit 1
+fi
+
+# These options define the shared dataset/split and must not be overridden
+# globally. Change their environment variables above instead
 for arg in "$@"; do
-    case "${arg%%=*}" in
-        --dataset|--k-shot|--seed|--output-dir|--tcp-aug|--clean-test|--train-steps|--n-way|--labels)
-            echo "Do not pass $arg globally; use DATASETS/SHOTS/SEEDS or run the Python script for a specific dataset." >&2
-            exit 2;;
-    esac
+  case "${arg%%=*}" in
+    --dataset|--k-shot|--seed|--output-dir|--data-pcap-dir|--pcap-dir|\
+    --cache-dir|--train-fraction|--split-seed|--samples-per-label|\
+    --min-flow-packets|--min-packets|--pcap-sampling-seed|--include-udp|\
+    --hypertor-root|--netmamba-root|--checkpoint|--checkpoint-sha256|\
+    --tcp-aug|--clean-test|--train-steps|--n-way|--labels)
+      echo "Do not pass loop/split-controlled option globally: $arg" >&2
+      echo "Use DATASETS/SHOTS/SEEDS and the corresponding environment variables." >&2
+      exit 2
+      ;;
+  esac
 done
+
+if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
+include_udp_args=()
+if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); fi
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}"
+
 for dataset in $DATASETS; do
-    extra=()
-    if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
-        extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
-    fi
-    pool="$DATA_ROOT/$dataset"
-    if [[ -n "$DATA_SPLIT" && "$DATA_SPLIT" != . ]]; then pool="$pool/$DATA_SPLIT"; fi
-    for shot in $SHOTS; do
-        for seed in $SEEDS; do
-            "$PYTHON" "$HERE/netmamba_byte_tor.py" \
-                --netmamba-root "$NETMAMBA_ROOT" \
-                --dataset "$dataset" --pcap-dir "$pool" \
-                --input-kind "$INPUT_KIND" --cache-dir "$CACHE_ROOT/$dataset" \
-                --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query 15 \
-                --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 \
-                --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 \
-                --device cuda:0 --output-dir "$RESULT_ROOT/$dataset/${shot}shot/no_aug/seed$seed" \
-                "${extra[@]}" "$@"
-        done
+  # Same mapping as LEXNet, MAML, MeTaRockETC and ProtoNet
+  case "$dataset" in
+    sc)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR"
+      ;;
+    safesurf2025)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor"
+      ;;
+    tcub)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+      ;;
+    cicdarknet)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor"
+      ;;
+    *)
+      echo "Unsupported dataset: $dataset" >&2
+      exit 2
+      ;;
+  esac
+
+  if [[ ! -d "$data_pcap_dir" ]]; then
+    echo "PCAP directory does not exist for dataset '$dataset': $data_pcap_dir" >&2
+    echo "Set DATA_ROOT to the directory containing _traces/." >&2
+    exit 1
+  fi
+
+  extra=()
+  if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
+    extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
+  fi
+
+  for shot in $SHOTS; do
+    for seed in $SEEDS; do
+      "$PYTHON" "$SCRIPT" \
+        --netmamba-root "$NETMAMBA_ROOT" \
+        --hypertor-root "$HYPERTOR_ROOT" \
+        --dataset "$dataset" \
+        --data-pcap-dir "$data_pcap_dir" \
+        --cache-dir "$CACHE_ROOT/$dataset/cache" \
+        --train-fraction "$TRAIN_FRACTION" \
+        --split-seed "$SPLIT_SEED" \
+        --samples-per-label "$SAMPLES_PER_LABEL" \
+        --min-flow-packets "$MIN_FLOW_PACKETS" \
+        --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+        "${include_udp_args[@]}" \
+        --packet-limit 256 \
+        --idle-timeout 120 \
+        --checkpoint "$CHECKPOINT" \
+        --k-shot "$shot" \
+        --q-query 15 \
+        --ft-steps 20 \
+        --ft-lr 0.0005 \
+        --ft-batch-size 16 \
+        --eval-episodes 1024 \
+        --warmup 50 \
+        --seed "$seed" \
+        --eval-seed 2027 \
+        --device cuda:0 \
+        --output-dir "$RESULT_ROOT/$dataset/${shot}shot/no_aug/$split_tag/seed$seed" \
+        "${extra[@]}" "$@"
     done
+  done
 done

@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-
-# Usage: `DATA_ROOT=/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMambaPlus HYPERTOR_PYTHON=/path/to/hypertor/bin/python NETMAMBA_PYTHON=/path/to/NetMambaPlus/bin/python CHECKPOINT=/workspace/NetMambaPlus/checkpoints/fuse3_mamba_pretrain.pth CUDA_VISIBLE_DEVICES=0 bash run_netmambaplus_all.sh`
-
+# Single HyperTor PCAP pool; two Python environments are intentionally separate.
+# DATA_ROOT contains _traces/. CACHE_ROOT is the same as the other baselines.
+# Usage:
+#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMambaPlus HYPERTOR_PYTHON=/path/to/hypertor/bin/python NETMAMBA_PYTHON=/path/to/NetMambaPlus/bin/python CHECKPOINT=/workspace/NetMambaPlus/checkpoints/fuse3_mamba_pretrain.pth CUDA_VISIBLE_DEVICES=0 bash run_netmambaplus_all.sh`
+#
 set -euo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${NETMAMBA_ROOT:=$(cd "$HERE/.." && pwd)}"
 : "${HYPERTOR_ROOT:=/workspace/hypertor}"
 : "${DATA_ROOT:=/data}"
-: "${DATA_SPLIT:=test}"
 : "${RESULT_ROOT:=./results/netmambaplus}"
-: "${CACHE_ROOT:=$DATA_ROOT/netmambaplus_cache}"
+: "${CACHE_ROOT:=$DATA_ROOT}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
 : "${SHOTS:=5 10 20}"
 : "${AUGS:=no_aug aug}"
@@ -23,43 +24,83 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${DEBIAS:=zero_ip_port}"
 : "${AUG_VARIANTS:=2}"
 : "${SAMPLES_PER_LABEL:=100}"
-: "${DATA_SEED:=2026}"
+: "${MIN_FLOW_PACKETS:=3}"
+: "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
+: "${TRAIN_FRACTION:=0.8}"
+: "${SPLIT_SEED:=2026}"
+: "${INCLUDE_UDP:=0}"
 : "${AUG_SEED:=2000}"
+: "${PACKET_LIMIT:=256}"
+: "${IDLE_TIMEOUT:=120}"
+: "${RECURSIVE:=0}"
+: "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
+: "${LABEL_MAP_ROOT:=}"
 : "${CHECKPOINT:?Set CHECKPOINT to the official fuse3_mamba pre-training .pth file}"
 export CUDA_VISIBLE_DEVICES
 
 [[ -f "$CHECKPOINT" ]] || { echo "Checkpoint not found: $CHECKPOINT" >&2; exit 1; }
+[[ -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]] || { echo "Not a HyperTor checkout: $HYPERTOR_ROOT" >&2; exit 1; }
+[[ -f "$NETMAMBA_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBA_ROOT/src/util/loader_model.py" ]] || { echo "Not a NetMambaPlus checkout: $NETMAMBA_ROOT" >&2; exit 1; }
+[[ "$FLOW_MODE" == bi ]] || { echo "Shared HyperTor Flow IDs require FLOW_MODE=bi" >&2; exit 2; }
+[[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
-    case "$arg" in
-        --dataset|--dataset=*|--cache|--cache=*|--checkpoint|--checkpoint=*|--k-shot|--k-shot=*|--seed|--seed=*|--output-dir|--output-dir=*|--tcp-aug|--netmamba-root|--netmamba-root=*)
-            echo "Use environment variables instead of loop-controlled flag: $arg" >&2; exit 2;;
+    case "${arg%%=*}" in
+        --dataset|--cache|--checkpoint|--k-shot|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--idle-timeout|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp)
+            echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
+for aug in $AUGS; do
+    case "$aug" in
+        no_aug) ;;
+        aug) [[ "$AUG_VARIANTS" =~ ^[0-9]+$ && "$AUG_VARIANTS" -gt 0 ]] || { echo "AUGS=aug requires AUG_VARIANTS > 0" >&2; exit 2; };;
+        *) echo "Unknown AUGS value: $aug" >&2; exit 2;;
+    esac
+done
+if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
+include_udp_args=()
+if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); fi
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}"
 for dataset in $DATASETS; do
-    split_tag="${DATA_SPLIT//\//_}"
-    cache="$CACHE_ROOT/$dataset/${split_tag}_${FLOW_MODE}_${SIZE_KEY}_${DEBIAS}_v${AUG_VARIANTS}_a${AUG_SEED}_n${SAMPLES_PER_LABEL}_d${DATA_SEED}.npz"
-    if [[ ! -f "$cache" || "$REBUILD_CACHE" == 1 ]]; then
-        extra=()
-        if [[ -n "${LABEL_MAP_ROOT:-}" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json"); fi
-        if [[ -n "${JSON_ROOT:-}" ]]; then extra+=(--data-json "$JSON_ROOT/$dataset/data-$DATA_SPLIT.json"); else extra+=(--pcap-dir "$DATA_ROOT/$dataset/$DATA_SPLIT"); fi
-        "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
-            --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
-            --dataset "$dataset" --output "$cache" --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" \
-            --debias "$DEBIAS" --aug-variants "$AUG_VARIANTS" --aug-seed "$AUG_SEED" \
-            --data-seed "$DATA_SEED" --samples-per-label "$SAMPLES_PER_LABEL" "${extra[@]}"
+    case "$dataset" in
+        sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
+        safesurf2025) data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor" ;;
+        tcub) data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor" ;;
+        cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor" ;;
+        *) echo "Unsupported dataset: $dataset" >&2; exit 2;;
+    esac
+    [[ -d "$data_pcap_dir" ]] || { echo "PCAP directory missing for $dataset: $data_pcap_dir" >&2; exit 1; }
+    prep_extra=()
+    if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
+        prep_extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
     fi
+    if [[ "$RECURSIVE" == 1 ]]; then prep_extra+=(--recursive); fi
+    if [[ "$REBUILD_CACHE" == 1 ]]; then prep_extra+=(--rebuild-cache); fi
+    # Always ask the preparer to resolve the fingerprint; a validated cache hit
+    # does not replay raw PCAPs. Both augmentation arms use the exact same cache
+    cache="$(PYTHONPATH="$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
+        --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
+        --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
+        --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
+        --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
+        --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+        --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" --idle-timeout "$IDLE_TIMEOUT" \
+        "${include_udp_args[@]}" \
+        --fingerprint "$FINGERPRINT" --aug-variants "$AUG_VARIANTS" --aug-seed "$AUG_SEED" \
+        --print-cache-path "${prep_extra[@]}")"
+    [[ -f "$cache" ]] || { echo "Preparation did not return a valid cache: $cache" >&2; exit 1; }
     for shot in $SHOTS; do
         for aug in $AUGS; do
             extra=()
-            case "$aug" in no_aug) ;; aug) extra+=(--tcp-aug);; *) echo "Unknown AUGS value: $aug" >&2; exit 2;; esac
+            if [[ "$aug" == aug ]]; then extra+=(--tcp-aug); fi
             for seed in $SEEDS; do
-                "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
+                PYTHONPATH="$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
                     --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" \
+                    --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
                     --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query 15 \
                     --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
                     --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 --device cuda:0 \
-                    --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/seed$seed" \
+                    --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed" \
                     "${extra[@]}" "$@"
             done
         done

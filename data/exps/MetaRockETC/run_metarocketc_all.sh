@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-
-# Run in HyperTor's Python environment.
+#
+# Run in HyperTor + MeTaRockETC's Python environment.
+# One HyperTor PCAP root per dataset. HyperTor's raw SQLite flow cache is reused;
+# MeTaRockETC creates a deterministic class-stratified train/test split by original flow.
+# DATA_ROOT must point to the directory containing _traces/.
 # Usage:
-#   `DATA_ROOT=path/to/data HYPERTOR_ROOT=path/to/hypertor METAROCKETC_ROOT=path/to/MeTaRockETC CUDA_VISIBLE_DEVICES=0 bash run_metarocketc_all.sh`
-
+#   `DATA_ROOT=/data CACHE_ROOT=/data/cache HYPERTOR_ROOT=/workspace/hypertor METAROCKETC_ROOT=/workspace/MeTaRockETC CUDA_VISIBLE_DEVICES=0 bash run_metarocketc_all.sh`
+#
 set -euo pipefail
 
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="$HERE/metarocketc_tor.py"
 : "${DATA_ROOT:=/data}"
 : "${HYPERTOR_ROOT:=/workspace/hypertor}"
 : "${METAROCKETC_ROOT:=/workspace/MeTaRockETC}"
-: "${RESULT_ROOT:=./results/metarocketc}"
 : "${CACHE_ROOT:=$DATA_ROOT}"
+: "${RESULT_ROOT:=./results/metarocketc}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
 : "${SHOTS:=5 10 20}"
 : "${AUGS:=no_aug aug}"
@@ -18,38 +23,99 @@ set -euo pipefail
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${PYTHON:=python}"
 : "${NUMBA_THREADS:=4}"
+: "${TRAIN_FRACTION:=0.8}"
+: "${SPLIT_SEED:=2026}"
+: "${INCLUDE_UDP:=0}"
+: "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
+export NUMBA_NUM_THREADS="$NUMBA_THREADS"
 export PYTHONPATH="$HYPERTOR_ROOT:$METAROCKETC_ROOT:${PYTHONPATH:-}"
 
-SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/metarocketc_tor.py"
+# Keep the experiment grid controlled by environment variables
 for arg in "$@"; do
-  case "$arg" in
-    --dataset|--dataset=*|--k-shot|--k-shot=*|--tcp-aug|--seed|--seed=*|--output-dir|--output-dir=*)
-      echo "Use environment variables for loop-controlled option: $arg" >&2; exit 2;;
+  case "${arg%%=*}" in
+    --dataset|--k-shot|--tcp-aug|--seed|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp)
+      echo "Use batch environment variables instead of $arg" >&2
+      exit 2
+      ;;
   esac
 done
+
+if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then
+  echo "INCLUDE_UDP must be 0 or 1" >&2
+  exit 2
+fi
+include_udp_args=()
+if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); fi
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}"
 for dataset in $DATASETS; do
+  # Same dataset-to-PCAP mapping as run_lexnet_all.sh and run_maml_all.sh
+  case "$dataset" in
+    sc)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR"
+      ;;
+    safesurf2025)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor"
+      ;;
+    tcub)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+      ;;
+    cicdarknet)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor"
+      ;;
+    *)
+      echo "Unsupported dataset: $dataset" >&2
+      exit 2
+      ;;
+  esac
+
+  if [[ ! -d "$data_pcap_dir" ]]; then
+    echo "PCAP directory does not exist for dataset '$dataset': $data_pcap_dir" >&2
+    echo "Set DATA_ROOT to the directory containing _traces/." >&2
+    exit 1
+  fi
+
   for shot in $SHOTS; do
     for aug in $AUGS; do
       extra=()
       case "$aug" in
-        aug) extra+=(--tcp-aug);;
         no_aug) ;;
-        *) echo "Invalid AUGS entry: $aug" >&2; exit 2;;
+        aug) extra+=(--tcp-aug) ;;
+        *) echo "Invalid AUGS entry: $aug" >&2; exit 2 ;;
       esac
+
+      if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
+        extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
+      fi
+
       for seed in $SEEDS; do
         "$PYTHON" "$SCRIPT" \
           --dataset "$dataset" \
-          --train-pcap-dir "$DATA_ROOT/$dataset/train" \
-          --test-pcap-dir "$DATA_ROOT/$dataset/test" \
+          --data-pcap-dir "$data_pcap_dir" \
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
-          --height 3 --seq-len 30 --k-shot "$shot" --q-query 15 \
-          --samples-per-label 100 --channels 64 --num-stages 2 --num-features 50000 \
-          --inner-steps 5 --inner-lr 0.01 --meta-lr 0.001 --task-num 4 --train-steps 10000 \
-          --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 \
-          --numba-threads "$NUMBA_THREADS" --device cuda:0 \
-          --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/seed$seed" \
-          "${extra[@]}" "$@"
+          --train-fraction "$TRAIN_FRACTION" \
+          --split-seed "$SPLIT_SEED" \
+          --height 3 \
+          --seq-len 30 \
+          --k-shot "$shot" \
+          --q-query 15 \
+          --samples-per-label 100 \
+          --channels 64 \
+          --num-stages 2 \
+          --num-features 50000 \
+          --inner-steps 5 \
+          --inner-lr 0.01 \
+          --meta-lr 0.001 \
+          --task-num 4 \
+          --train-steps 10000 \
+          --eval-episodes 1024 \
+          --warmup 50 \
+          --seed "$seed" \
+          --eval-seed 2027 \
+          --numba-threads "$NUMBA_THREADS" \
+          --device cuda:0 \
+          --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed" \
+          "${include_udp_args[@]}" "${extra[@]}" "$@"
       done
     done
   done

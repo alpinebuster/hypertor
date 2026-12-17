@@ -1,55 +1,117 @@
 #!/usr/bin/env bash
-
+#
 # Run in HyperTor's Python environment.
+# One HyperTor PCAP root per dataset. HyperTor's raw SQLite flow cache is reused;
+# MAML creates a deterministic class-stratified train/test split by original flow.
+# DATA_ROOT must point to the directory containing _traces/.
 # Usage:
-#   `DATA_ROOT=path/to/data HYPERTOR_ROOT=path/to/hypertor bash run_maml_all.sh`
-
+#   `DATA_ROOT=/data CACHE_ROOT=/data/cache HYPERTOR_ROOT=/workspace/hypertor CUDA_VISIBLE_DEVICES=0 bash run_maml_all.sh`
+#
 set -euo pipefail
 
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="$HERE/maml_tor.py"
 : "${DATA_ROOT:=/data}"
 : "${HYPERTOR_ROOT:=/workspace/hypertor}"
-: "${RESULT_ROOT:=./results/maml}"
 : "${CACHE_ROOT:=$DATA_ROOT}"
+: "${RESULT_ROOT:=./results/maml}"
+: "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
+: "${SHOTS:=5 10 20}"
+: "${AUGS:=no_aug aug}"
 : "${SEEDS:=2026}"
 : "${CUDA_VISIBLE_DEVICES:=0}"
+: "${PYTHON:=python}"
+: "${TRAIN_FRACTION:=0.8}"
+: "${SPLIT_SEED:=2026}"
+: "${INCLUDE_UDP:=0}"
+: "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$HYPERTOR_ROOT:${PYTHONPATH:-}"
 
-SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/maml_tor.py"
-for dataset in cicdarknet tcub safesurf2025 sc; do
-    for shot in 5 10 20; do
-        for aug in no_aug aug; do
-            extra=()
-            if [[ "$aug" == aug ]]; then
-                extra+=(--tcp-aug)
-            fi
+# Keep the experiment grid controlled by environment variables
+for arg in "$@"; do
+  case "${arg%%=*}" in
+    --dataset|--k-shot|--seed|--tcp-aug|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp)
+      echo "Use batch environment variables instead of $arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
-            for seed in $SEEDS; do
-                python "$SCRIPT" \
-                    --dataset "$dataset" \
-                    --train-pcap-dir "$DATA_ROOT/$dataset/train" \
-                    --test-pcap-dir "$DATA_ROOT/$dataset/test" \
-                    --cache-dir "$CACHE_ROOT/$dataset/cache" \
-                    --height 3 \
-                    --seq-len 30 \
-                    --k-shot "$shot" \
-                    --q-query 15 \
-                    --samples-per-label 100 \
-                    --channels 64 \
-                    --norm batch \
-                    --inner-steps 5 \
-                    --inner-lr 0.1 \
-                    --meta-lr 0.001 \
-                    --task-num 4 \
-                    --train-steps 10000 \
-                    --eval-episodes 1024 \
-                    --warmup 50 \
-                    --seed "$seed" \
-                    --eval-seed 2027 \
-                    --device cuda:0 \
-                    --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/seed$seed" \
-                    "${extra[@]}" "$@"
-            done
-        done
+if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then
+  echo "INCLUDE_UDP must be 0 or 1" >&2
+  exit 2
+fi
+include_udp_args=()
+if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); fi
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}"
+for dataset in $DATASETS; do
+  # Same dataset-to-PCAP mapping as run_lexnet_all.sh
+  case "$dataset" in
+    sc)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR"
+      ;;
+    safesurf2025)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor"
+      ;;
+    tcub)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+      ;;
+    cicdarknet)
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor"
+      ;;
+    *)
+      echo "Unsupported dataset: $dataset" >&2
+      exit 2
+      ;;
+  esac
+
+  if [[ ! -d "$data_pcap_dir" ]]; then
+    echo "PCAP directory does not exist for dataset '$dataset': $data_pcap_dir" >&2
+    echo "Set DATA_ROOT to the directory containing _traces/." >&2
+    exit 1
+  fi
+
+  for shot in $SHOTS; do
+    for aug in $AUGS; do
+      extra=()
+      case "$aug" in
+        no_aug) ;;
+        aug) extra+=(--tcp-aug) ;;
+        *) echo "Invalid AUGS: $aug" >&2; exit 2 ;;
+      esac
+
+      if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
+        extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
+      fi
+
+      for seed in $SEEDS; do
+        "$PYTHON" "$SCRIPT" \
+          --dataset "$dataset" \
+          --data-pcap-dir "$data_pcap_dir" \
+          --cache-dir "$CACHE_ROOT/$dataset/cache" \
+          --train-fraction "$TRAIN_FRACTION" \
+          --split-seed "$SPLIT_SEED" \
+          --height 3 \
+          --seq-len 30 \
+          --k-shot "$shot" \
+          --q-query 15 \
+          --samples-per-label 100 \
+          --channels 64 \
+          --norm batch \
+          --inner-steps 5 \
+          --inner-lr 0.1 \
+          --meta-lr 0.001 \
+          --task-num 4 \
+          --train-steps 10000 \
+          --eval-episodes 1024 \
+          --warmup 50 \
+          --seed "$seed" \
+          --eval-seed 2027 \
+          --device cuda:0 \
+          --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed" \
+          "${include_udp_args[@]}" "${extra[@]}" "$@"
+      done
     done
+  done
 done

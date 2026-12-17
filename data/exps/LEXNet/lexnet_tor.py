@@ -63,12 +63,16 @@ def signed_sizes(raw):
     return z
 
 
-def load_pool(args, split, augment):
+def load_pool(args, augment):
+    """Load one labeled PCAP pool through HyperTor's raw-flow cache.
+
+    Train/test partitioning happens later on these extracted original flows.
+    """
     from hypertor.aug.tcp import tor
     from hypertor.core import pcap_cache as pc
     from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
 
-    root = Path(getattr(args, split + "_pcap_dir")).expanduser().resolve()
+    root = Path(args.data_pcap_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(root)
 
@@ -76,10 +80,11 @@ def load_pool(args, split, augment):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
-        label_map=getattr(args, split + "_label_map") or args.label_map,
+        label_map=args.label_map,
         strict_labels=True,
         deduplicate=True,
         sampling_seed=args.data_seed,
+        include_udp=args.include_udp,
     )
     cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
@@ -136,22 +141,30 @@ def load_pool(args, split, augment):
     for label, refs in selected.items():
         base, views = [], []
         for db, identity, _ in refs:
-            raw = pc._load_sequence(db, identity)
-            base.append(signed_sizes(raw))
+            raw, protocol = pc._load_sequence_and_protocol(db, identity)
+            base_row = signed_sizes(raw)
+            base.append(base_row)
             v = []
             if sim is not None:
-                for j in range(args.aug_variants):
-                    seed = int(
-                        pc._digest([args.aug_seed + j, db.stem, identity])[:8], 16
-                    )
-                    with pc._isolated_seed(seed):
-                        augmented = sim.augment_tcp_sequence(raw.copy())
-
-                    if augmented.shape != (pc.LEN_FEATURES, T):
-                        raise ValueError(
-                            f"Unexpected augmentation shape: {augmented.shape}"
+                if int(protocol) == 6:
+                    for j in range(args.aug_variants):
+                        seed = int(
+                            pc._digest([args.aug_seed + j, db.stem, identity])[:8], 16
                         )
-                    v.append(signed_sizes(augmented))
+                        with pc._isolated_seed(seed):
+                            augmented = sim.augment_tcp_sequence(raw.copy())
+
+                        if augmented.shape != (pc.LEN_FEATURES, T):
+                            raise ValueError(
+                                f"Unexpected augmentation shape: {augmented.shape}"
+                            )
+                        v.append(signed_sizes(augmented))
+                elif int(protocol) == 17:
+                    # HyperTor TCP simulator must never be applied to UDP
+                    # Repeated clean views keep the fixed per-flow cache shape
+                    v = [base_row.copy() for _ in range(args.aug_variants)]
+                else:
+                    raise ValueError(f"Unsupported transport protocol {protocol}")
 
             views.append(v)
 
@@ -160,9 +173,7 @@ def load_pool(args, split, augment):
             len(b), args.aug_variants if augment else 0, T
         )
         data[label] = b, a
-        print(
-            f"{split}: class={label} base={len(b)} views/flow={a.shape[1]}", flush=True
-        )
+        print(f"pool: class={label} base={len(b)} views/flow={a.shape[1]}", flush=True)
 
     if pc._inventory(root, options) != records:
         raise RuntimeError("PCAP inventory changed during extraction")
@@ -183,6 +194,51 @@ def load_pool(args, split, augment):
         Path(name).unlink(missing_ok=True)
 
     return data
+
+
+def split_pool(data, train_fraction, seed):
+    """Stratified, deterministic split of extracted original flows per class.
+
+    The first dimension of `a` is aligned with `b`, so all augmentation views
+    generated from one original flow remain in that flow's split.
+    """
+    if not 0.0 < train_fraction < 1.0:
+        raise ValueError("train_fraction must be strictly between 0 and 1")
+
+    train, test, summary = {}, {}, {}
+    for label, (base, views) in sorted(data.items()):
+        if len(base) != len(views):
+            raise ValueError(f"class {label}: base/view count mismatch")
+        if len(base) < 2:
+            raise ValueError(
+                f"class {label} needs at least two extracted flows for train/test split"
+            )
+
+        rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(label)]))
+        order = rng.permutation(len(base))
+        n_train = int(np.floor(len(base) * train_fraction))
+        n_train = min(max(n_train, 1), len(base) - 1)
+        train_idx = np.sort(order[:n_train])
+        test_idx = np.sort(order[n_train:])
+
+        # Explicitly guard against accidental overlap if this logic is changed
+        if np.intersect1d(train_idx, test_idx).size:
+            raise RuntimeError(f"class {label}: train/test flow overlap")
+
+        train[label] = (base[train_idx], views[train_idx])
+        test[label] = (base[test_idx], views[test_idx])
+        summary[str(label)] = {
+            "total_flows": int(len(base)),
+            "train_flows": int(len(train_idx)),
+            "test_flows": int(len(test_idx)),
+        }
+        print(
+            f"split: class={label} total={len(base)} "
+            f"train={len(train_idx)} test={len(test_idx)}",
+            flush=True,
+        )
+
+    return train, test, summary
 
 
 def fit_scalers(data, labels):
@@ -258,6 +314,7 @@ def episode(data, labels, n, k, q, rng):
         np.asarray(sy)[s],
         np.concatenate(qb)[t],
         np.asarray(qy)[t],
+        chosen,
     )
 
 
@@ -494,20 +551,157 @@ def source_train(args, data, labels, device):
         train_peak_memory_gb=peak(device),
         source_model_params_m=count(model) / 1e6,
         source_prototypes=len(proto_owners(model)),
+        source_prototype_owners=[int(x) for x in proto_owners(model)],
+        source_prototypes_per_class={
+            int(i): int(proto_owners(model).count(i)) for i in range(n)
+        },
         source_head_updates=head_updates,
     )
+    # Preserve the complete source classifier knowledge.  Previously only
+    # the backbone was saved, discarding learned prototypes and their
+    # prototype-to-class weights from the last layer
     state = {
-        k: v.detach().cpu().clone() for k, v in model.features.state_dict().items()
+        "features": {
+            k: v.detach().cpu().clone() for k, v in model.features.state_dict().items()
+        },
+        "prototype_vectors": model.prototype_vectors.detach().cpu().clone(),
+        "last_layer": {
+            k: v.detach().cpu().clone()
+            for k, v in model.last_layer.state_dict().items()
+        },
+        # Owners are source-local class indices; source_labels maps them back
+        # to the dataset-global class IDs
+        "prototype_owners": [int(x) for x in proto_owners(model)],
+        "source_labels": [int(x) for x in labels],
     }
 
     return state, stats
 
 
-def adapt(args, state, n, sb, sa, sy, rng, device):
-    model = build_model(
-        n, [i for i in range(n) for _ in range(args.prototypes)], device
+def initialize_target_from_source(args, source_state, chosen_labels, n, device):
+    """Initialize a target episode with its matching source prototypes/head.
+
+    `chosen_labels` contains dataset-global IDs, while the episode's labels are
+    remapped to 0..N-1.  Map those IDs explicitly so randomly ordered episodes
+    never receive another class's prototypes.
+    """
+    transfer = bool(args.source_prototype_transfer)
+    source_labels = [int(x) for x in source_state["source_labels"]]
+    source_label_to_local = {label: i for i, label in enumerate(source_labels)}
+    source_owners = [int(x) for x in source_state["prototype_owners"]]
+
+    target_owners = []
+    prototype_pairs = []  # (source prototype index, target prototype index)
+    target_class_prototypes = {}
+    class_pairs = []  # (source-local class, target-local class)
+
+    for target_local, global_label in enumerate(chosen_labels):
+        source_local = source_label_to_local.get(int(global_label))
+        source_indices = (
+            [i for i, owner in enumerate(source_owners) if owner == source_local]
+            if transfer and source_local is not None
+            else []
+        )
+
+        if source_indices:
+            target_indices = []
+            for source_index in source_indices:
+                target_index = len(target_owners)
+                target_owners.append(target_local)
+                target_indices.append(target_index)
+                prototype_pairs.append((source_index, target_index))
+            target_class_prototypes[target_local] = list(
+                zip(source_indices, target_indices)
+            )
+            class_pairs.append((source_local, target_local))
+        else:
+            # Fallback for custom target-only classes. Under the normal
+            # single-pool protocol, source and target class sets are identical
+            start = len(target_owners)
+            target_owners.extend([target_local] * args.prototypes)
+            target_class_prototypes[target_local] = [
+                (None, i) for i in range(start, len(target_owners))
+            ]
+
+    if not target_owners:
+        raise ValueError("Cannot initialize target model without prototypes")
+
+    model = build_model(n, target_owners, device)
+    model.features.load_state_dict(source_state["features"])
+
+    transferred = 0
+    if transfer and prototype_pairs:
+        source_vectors = source_state["prototype_vectors"]
+        if (
+            source_vectors.ndim != model.prototype_vectors.ndim
+            or source_vectors.shape[1:] != model.prototype_vectors.shape[1:]
+        ):
+            raise ValueError(
+                "Source/target prototype shape mismatch: "
+                f"{tuple(source_vectors.shape)} vs "
+                f"{tuple(model.prototype_vectors.shape)}"
+            )
+
+        source_head = source_state["last_layer"]
+        source_weight = source_head.get("weight")
+        if source_weight is None:
+            raise ValueError("Source checkpoint has no last_layer.weight")
+        if source_weight.shape != (len(source_labels), len(source_owners)):
+            raise ValueError(
+                "Source classifier shape does not match source labels/prototypes: "
+                f"{tuple(source_weight.shape)}"
+            )
+
+        with torch.no_grad():
+            for source_index, target_index in prototype_pairs:
+                model.prototype_vectors[target_index].copy_(
+                    source_vectors[source_index].to(
+                        device=model.prototype_vectors.device,
+                        dtype=model.prototype_vectors.dtype,
+                    )
+                )
+                transferred += 1
+
+            # Copy the matching source class row and only its corresponding
+            # prototype columns into the episode-local classifier
+            # Preserve the full selected-class classifier submatrix, not only
+            # the within-class diagonal blocks.  LEXNet's source head has
+            # weights from every selected prototype to every selected class
+            source_columns = [src for src, _ in prototype_pairs]
+            target_columns = [dst for _, dst in prototype_pairs]
+            target_column_index = torch.as_tensor(
+                target_columns,
+                device=model.last_layer.weight.device,
+                dtype=torch.long,
+            )
+            for source_local, target_local in class_pairs:
+                target_row = model.last_layer.weight[target_local]
+                target_row.index_copy_(
+                    0,
+                    target_column_index,
+                    source_weight[source_local, source_columns].to(
+                        device=target_row.device, dtype=target_row.dtype
+                    ),
+                )
+
+                source_bias = source_head.get("bias")
+                if model.last_layer.bias is not None and source_bias is not None:
+                    model.last_layer.bias[target_local] = source_bias[source_local].to(
+                        device=model.last_layer.bias.device,
+                        dtype=model.last_layer.bias.dtype,
+                    )
+
+    transfer_info = {
+        "source_prototypes_transferred": int(transferred),
+        "source_prototype_transfer": bool(transfer and transferred > 0),
+    }
+    return model, transfer_info
+
+
+def adapt(args, source_state, chosen_labels, n, sb, sa, sy, rng, device):
+    model, transfer_info = initialize_target_from_source(
+        args, source_state, chosen_labels, n, device
     )
-    model.features.load_state_dict(state)
     opt = optimizer(model, args.ft_lr, args.ft_proto_lr, args.ft_head_lr)
     # Initial class-specific projection from labeled support set
     clean = tensor(sb, device)
@@ -541,7 +735,7 @@ def adapt(args, state, n, sb, sa, sy, rng, device):
     del opt
     model.eval()
 
-    return model
+    return model, transfer_info
 
 
 def evaluate(args, state, data, labels, n, device):
@@ -559,7 +753,9 @@ def evaluate(args, state, data, labels, n, device):
         torch.manual_seed(
             int(np.random.SeedSequence([args.seed, tag, ep_index]).generate_state(1)[0])
         )
-        sb, sa, sy, qb, qy = episode(data, labels, n, args.k_shot, args.q_query, rng)
+        sb, sa, sy, qb, qy, chosen_labels = episode(
+            data, labels, n, args.k_shot, args.q_query, rng
+        )
 
         # Stage normalized support and query tensors before latency measurement
         sb, sa, sy = tensor(sb, device), tensor(sa, device), tensor(sy, device)
@@ -568,7 +764,9 @@ def evaluate(args, state, data, labels, n, device):
         sync(device)
         reset_peak(device)
         start = time.perf_counter()
-        model = adapt(args, state, n, sb, sa, sy, vrng, device)
+        model, transfer_info = adapt(
+            args, state, chosen_labels, n, sb, sa, sy, vrng, device
+        )
         sync(device)
         ad = (time.perf_counter() - start) * 1000
         am = peak(device)
@@ -588,6 +786,7 @@ def evaluate(args, state, data, labels, n, device):
         acc = float((logits.argmax(1) == yq).float().mean()) * 100
         row = dict(
             episode=i,
+            global_classes=" ".join(map(str, chosen_labels)),
             accuracy_pct=acc,
             adaptation_ms=ad,
             query_ms_per_episode=qt,
@@ -596,6 +795,10 @@ def evaluate(args, state, data, labels, n, device):
             target_params_m=count(model) / 1e6,
             target_registered_params_m=sum(p.numel() for p in model.parameters()) / 1e6,
             prototypes=len(proto_owners(model)),
+            source_prototypes_transferred=transfer_info[
+                "source_prototypes_transferred"
+            ],
+            source_prototype_transfer=transfer_info["source_prototype_transfer"],
         )
 
         if i >= 0:
@@ -612,6 +815,9 @@ def signature(args, data, labels):
         "dataset",
         "seed",
         "data_seed",
+        "include_udp",
+        "train_fraction",
+        "split_seed",
         "tcp_aug",
         "aug_probability",
         "aug_variants",
@@ -661,7 +867,7 @@ def signature(args, data, labels):
     return h.hexdigest()
 
 
-def summarize(rows, stats, args, n, train_labels, test_labels, device):
+def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, device):
     avg = lambda k: float(np.mean([r[k] for r in rows]))
     maxval = lambda k: max(r[k] for r in rows) if rows[0][k] is not None else None
     acc = np.asarray([r["accuracy_pct"] for r in rows])
@@ -675,6 +881,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, device):
         k_shot=args.k_shot,
         q_query=args.q_query,
         tcp_aug=args.tcp_aug,
+        include_udp=bool(args.include_udp),
         meta_model_params_m=None,
         **stats,
         target_params_m=avg("target_params_m"),
@@ -682,6 +889,8 @@ def summarize(rows, stats, args, n, train_labels, test_labels, device):
         target_params_max_m=maxval("target_params_m"),
         target_registered_params_m=avg("target_registered_params_m"),
         target_prototypes_mean=avg("prototypes"),
+        source_prototype_transfer=args.source_prototype_transfer,
+        source_prototypes_transferred_mean=avg("source_prototypes_transferred"),
         accuracy_pct=float(acc.mean()),
         episode_accuracy_std_pct=std,
         accuracy_ci95_halfwidth_pct=1.96 * std / math.sqrt(len(acc)),
@@ -696,6 +905,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, device):
         peak_memory_gb=stats["train_peak_memory_gb"],
         train_labels=train_labels,
         test_labels=test_labels,
+        data_split=split_stats,
         device=str(device),
         gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         torch_version=torch.__version__,
@@ -755,16 +965,13 @@ def parser():
         "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
     )
     for k in (
-        "train-pcap-dir",
-        "test-pcap-dir",
+        "data-pcap-dir",
         "cache-dir",
         "output-dir",
         "source-checkpoint",
         "train-labels",
         "test-labels",
         "label-map",
-        "train-label-map",
-        "test-label-map",
     ):
         p.add_argument("--" + k, default="")
 
@@ -772,10 +979,20 @@ def parser():
     p.add_argument("--hypertor-root", default="")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action="store_true")
-    p.add_argument("--allow-shared-pool", action="store_true")
+    p.add_argument(
+        "--include-udp",
+        action="store_true",
+        help="Include UDP 5-tuple flows in the HyperTor pool",
+    )
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--grow-target", action="store_true")
     p.add_argument("--grow-source", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--source-prototype-transfer",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Transfer source prototypes and the selected classifier submatrix into each target episode",
+    )
     p.add_argument("--retrain-source", action="store_true")
     p.add_argument("--smoke-test", action="store_true")
     p.add_argument("--reference-smoke-test", action="store_true")
@@ -788,6 +1005,7 @@ def parser():
         packet_limit=256,
         drop_seq_len=3,
         data_seed=2026,
+        split_seed=2026,
         seed=2026,
         eval_seed=2027,
         aug_seed=2000,
@@ -812,6 +1030,7 @@ def parser():
 
     for k, v in dict(
         idle_timeout=120.0,
+        train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,
         source_proto_lr=0.1,
@@ -895,10 +1114,63 @@ def smoke(args, reference=False):
     args.batch_size = 16
     state, stats = source_train(args, data, labels, device)
 
-    before = {k: v.clone() for k, v in state.items()}
+    before = {k: v.clone() for k, v in state["features"].items()}
+    source_vectors_before = state["prototype_vectors"].clone()
+    source_head_before = {k: v.clone() for k, v in state["last_layer"].items()}
+    # Exercise a non-sorted, partial episode to verify global-to-local class
+    # remapping and that both prototype tensors and matching head columns copy
+    probe, probe_info = initialize_target_from_source(args, state, [7, 0, 3], 3, device)
+    if args.source_prototype_transfer:
+        selected_source_classes = [labels.index(x) for x in [7, 0, 3]]
+        selected_source_columns = [
+            i
+            for source_class in selected_source_classes
+            for i, owner in enumerate(state["prototype_owners"])
+            if owner == source_class
+        ]
+        assert probe_info["source_prototypes_transferred"] == len(
+            selected_source_columns
+        )
+        target_columns = list(range(len(proto_owners(probe))))
+        for target_local, global_label in enumerate([7, 0, 3]):
+            source_local = labels.index(global_label)
+            source_indices = [
+                i
+                for i, owner in enumerate(state["prototype_owners"])
+                if owner == source_local
+            ]
+            target_indices = [
+                i
+                for i, owner in enumerate(proto_owners(probe))
+                if owner == target_local
+            ]
+            assert len(source_indices) == len(target_indices)
+            for source_index, target_index in zip(source_indices, target_indices):
+                assert torch.equal(
+                    probe.prototype_vectors[target_index].detach().cpu(),
+                    source_vectors_before[source_index],
+                )
+            # Check the entire selected classifier submatrix, including
+            # cross-class weights between the selected source prototypes
+            assert torch.equal(
+                probe.last_layer.weight[target_local, target_columns].detach().cpu(),
+                source_head_before["weight"][source_local, selected_source_columns],
+            )
+    else:
+        assert probe_info["source_prototypes_transferred"] == 0
+    del probe
+
     rows = evaluate(args, state, data, labels, 7, device)
-    assert all(torch.equal(before[k], v) for k, v in state.items())
+    assert all(torch.equal(before[k], v) for k, v in state["features"].items())
+    assert torch.equal(source_vectors_before, state["prototype_vectors"])
+    assert all(
+        torch.equal(source_head_before[k], v) for k, v in state["last_layer"].items()
+    )
     assert all(0 <= r["accuracy_pct"] <= 100 and r["target_params_m"] > 0 for r in rows)
+    if args.source_prototype_transfer:
+        assert all(r["source_prototypes_transferred"] > 0 for r in rows)
+    else:
+        assert all(r["source_prototypes_transferred"] == 0 for r in rows)
     m = build_model(8, list(range(8)), device)
 
     print(
@@ -927,19 +1199,10 @@ def main():
 
     if args.smoke_test or args.reference_smoke_test:
         return smoke(args, args.reference_smoke_test)
-    if not all(
-        (args.train_pcap_dir, args.test_pcap_dir, args.cache_dir, args.output_dir)
-    ):
-        raise ValueError(
-            "Specify --train-pcap-dir --test-pcap-dir --cache-dir --output-dir"
-        )
-    if (
-        Path(args.train_pcap_dir).resolve() == Path(args.test_pcap_dir).resolve()
-        and not args.allow_shared_pool
-    ):
-        raise ValueError(
-            "Shared source/target pool requires explicit --allow-shared-pool"
-        )
+    if not all((args.data_pcap_dir, args.cache_dir, args.output_dir)):
+        raise ValueError("Specify --data-pcap-dir --cache-dir --output-dir")
+    if not 0.0 < args.train_fraction < 1.0:
+        raise ValueError("--train-fraction must be strictly between 0 and 1")
     if not (
         0 <= args.aug_probability <= 1
         and args.aug_variants >= 1
@@ -971,10 +1234,15 @@ def main():
     ):
         raise ValueError("Invalid training/evaluation counts")
 
-    raw_train = load_pool(args, "train", args.tcp_aug)
-    raw_test = load_pool(args, "test", args.tcp_aug)
-    train_labels = parse_labels(args.train_labels, raw_train)
-    test_labels = parse_labels(args.test_labels, raw_test)
+    raw_pool = load_pool(args, args.tcp_aug)
+    train_labels = parse_labels(args.train_labels, raw_pool)
+    test_labels = parse_labels(args.test_labels, raw_pool)
+    split_labels = sorted(set(train_labels) | set(test_labels))
+    raw_train, raw_test, split_stats = split_pool(
+        {k: raw_pool[k] for k in split_labels},
+        args.train_fraction,
+        args.split_seed,
+    )
     n = args.n_way or len(test_labels)
     if not 2 <= n <= len(test_labels):
         raise ValueError("Invalid N-way")
@@ -983,9 +1251,10 @@ def main():
             raise ValueError(f"class {k} too few flows")
 
     scalers = fit_scalers(raw_train, train_labels)
-    train = normalized_pool(raw_train, scalers)
-    test = normalized_pool(raw_test, scalers)
+    train = normalized_pool({k: raw_train[k] for k in train_labels}, scalers)
+    test = normalized_pool({k: raw_test[k] for k in test_labels}, scalers)
     if args.prepare_only:
+        print(json.dumps({"data_split": split_stats}, indent=2))
         print("Data prepared")
         return
 
@@ -1001,21 +1270,51 @@ def main():
         if args.source_checkpoint
         else out / "lexnet_source.pt"
     )
+    reuse_checkpoint = False
     if ckpt.is_file() and not args.retrain_source:
         obj = torch.load(ckpt, map_location="cpu", weights_only=True)
-        if obj["signature"] != key:
+        if obj.get("signature") == key and "source_model" in obj:
+            state, stats = obj["source_model"], obj["metrics"]
+            required = {
+                "features",
+                "prototype_vectors",
+                "last_layer",
+                "prototype_owners",
+                "source_labels",
+            }
+            if not required.issubset(state):
+                raise ValueError(
+                    "Source checkpoint has an incomplete transferred-model state; "
+                    "rerun with --retrain-source"
+                )
+            reuse_checkpoint = True
+            print(
+                "Reusing full source checkpoint (backbone + prototypes + head)",
+                ckpt,
+                flush=True,
+            )
+        elif "source_model" not in obj:
+            # Previous versions saved only `backbone`; they cannot support
+            # prototype transfer. Rebuild once and replace the legacy file
+            logging.warning(
+                "Legacy source checkpoint contains only the backbone; "
+                "retraining once to save prototypes and classifier weights: %s",
+                ckpt,
+            )
+        else:
             raise ValueError(
                 "Source checkpoint configuration/data mismatch: change path or --retrain-source"
             )
-        state, stats = obj["backbone"], obj["metrics"]
-        print("Reusing source training checkpoint", ckpt, flush=True)
-    else:
+
+    if not reuse_checkpoint:
         state, stats = source_train(args, train, train_labels, device)
         ckpt.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             dict(
                 signature=key,
-                backbone=state,
+                source_model=state,
+                # Keep a readable backbone alias for existing inspection tools
+                backbone=state["features"],
                 metrics=stats,
                 source_labels=train_labels,
                 scaler_params=[
@@ -1026,20 +1325,28 @@ def main():
             ckpt,
         )
 
-    # GPU-resident initialization: no disk I/O or host transfer of source weights inside adaptation
-    state = {k: v.to(device) for k, v in state.items()}
+    # GPU-resident initialization: no disk I/O or host transfer of source
+    # backbone/prototypes/head inside target adaptation
+    state = {
+        "features": {k: v.to(device) for k, v in state["features"].items()},
+        "prototype_vectors": state["prototype_vectors"].to(device),
+        "last_layer": {k: v.to(device) for k, v in state["last_layer"].items()},
+        "prototype_owners": list(state["prototype_owners"]),
+        "source_labels": list(state["source_labels"]),
+    }
     rows = evaluate(args, state, test, test_labels, n, device)
-    summarize(rows, stats, args, n, train_labels, test_labels, device)
+    summarize(rows, stats, args, n, train_labels, test_labels, split_stats, device)
 
 
 if __name__ == "__main__":
     """
     python lexnet_tor.py \
         --dataset sc \
-        --train-pcap-dir /data/sc/train \
-        --test-pcap-dir /data/sc/test \
+        --data-pcap-dir /data/sc \
         --cache-dir /data/sc/cache \
         --output-dir ./results/debug_lexnet \
+        --train-fraction 0.8 \
+        --split-seed 2026 \
         --tcp-aug \
         --prepare-only
     """

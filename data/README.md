@@ -51,5 +51,5 @@ git clone https://github.com/hieulw/cicflowmeter
 cd cicflowmeter
 uv sync
 source .venv/bin/activate
-nohup cicflowmeter -d ./data/_traces/_raw/SafeSurf-Darknet-2025/Tor -c ./data/safesurf2025/ > safesurf2025-voip.log 2>&1 &
+nohup cicflowmeter -d ./data/_traces/_raw/SafeSurf-Darknet-2025/Tor -c ./data/safesurf2025/ > safesurf2025-folder.log 2>&1 &
 ```

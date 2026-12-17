@@ -24,3 +24,4 @@ __pycache__
 *.bak
 temp.*
 data/_traces/**/*.pth
+results
