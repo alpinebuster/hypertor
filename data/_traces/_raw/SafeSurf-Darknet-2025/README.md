@@ -12,13 +12,6 @@ pipx install gdown
 export PATH="$HOME/.local/bin:$PATH"
 # gdown --proxy http://127.0.0.1:20172 --continue 'https://drive.google.com/file/d/1UewDNH3eNX4UjfZLtVdrz7N7nRnB8Jz_/view' -O safesurf2025.zip
 gdown --continue 'https://drive.google.com/file/d/1UewDNH3eNX4UjfZLtVdrz7N7nRnB8Jz_/view' -O safesurf2025.zip
-
-sudo apt install -y rsync
-rsync -avzP ./data/ username@server_ip:/to/data/
-tar -cvf ./data_cache.tar folderA folderB folderC
-tar -xvf ./data_cache.tar -C ./folder
-
-/handshakefp/rust/target/release/handshakefp --format csv -o "path_to.csv" "path_to.pcap"
 ```
 
 ## 📘 Dataset Description
