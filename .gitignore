@@ -25,3 +25,4 @@ __pycache__
 temp.*
 data/_traces/**/*.pth
 results
+test
