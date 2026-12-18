@@ -28,3 +28,4 @@ data/_traces/**/*.pth
 results
 test
 *.patch
+*-old
