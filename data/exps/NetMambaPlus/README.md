@@ -24,8 +24,8 @@
   curl -fsSL https://pyenv.run | bash
   pyenv install 3.11.15
   pyenv shell 3.11.15
-  pyenv virtualenv netmamba
-  pyenv activate netmamba
+  pyenv virtualenv netmambaplus
+  pyenv activate netmambaplus
   pip install "setuptools<81"
   ```
 
