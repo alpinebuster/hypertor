@@ -21,6 +21,7 @@
   conda activate MAMBA
 
   # or
+  curl -fsSL https://pyenv.run | bash
   pyenv install 3.11.15
   pyenv shell 3.11.15
   pyenv virtualenv netmamba

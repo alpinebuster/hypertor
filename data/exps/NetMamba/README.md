@@ -15,6 +15,7 @@
     ```
 
 - Create python environment
+  - `curl -fsSL https://pyenv.run | bash`
   - `pyenv install 3.10.13`
   - `pyenv shell 3.10.13`
   - `pyenv virtualenv 3.10.13 netmamba`
