@@ -290,10 +290,11 @@ def load_split_data(args):
         idle_timeout=args.idle_timeout,
         label_map=args.label_map,
         strict_labels=not args.skip_unknown_labels,
-        deduplicate=not args.no_deduplicate,
+        deduplicate=args.deduplicate,
         fingerprint=args.fingerprint,
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
+        flow_mode=args.pcap_flow_mode,
     )
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
@@ -313,6 +314,7 @@ def load_split_data(args):
             (source, pc._raw_cache(root, source, raw_cache, options, implementation))
             for source in unique
         ]
+        pc._log_raw_flow_inventory(raw_sources, options)
         selected, candidate_counts = pc._select_flows(
             raw_sources,
             args.samples_per_label,
@@ -616,15 +618,18 @@ def parser():
     p.add_argument("--output-dir", default="./maml_results")
     p.add_argument("--recursive", action="store_true")
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--no-deduplicate", action="store_true")
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--packet-limit", type=int, default=256)
-    p.add_argument("--idle-timeout", type=float, default=120.0)
+    p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
     p.add_argument(
-        "--include-udp",
-        action="store_true",
-        help="Include UDP 5-tuple flows in the shared HyperTor pool",
+        "--include-udp", action=argparse.BooleanOptionalAction, default=True,
+        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+    )
+    p.add_argument(
+        "--pcap-flow-mode", choices=("cicflowmeter", "legacy"), default="cicflowmeter",
+        help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)
@@ -871,6 +876,9 @@ def main():
         augmentation_protocol="train_only_aug_clean_support_clean_query",
         train_fraction=args.train_fraction,
         include_udp=bool(args.include_udp),
+        pcap_flow_mode=args.pcap_flow_mode,
+        idle_timeout=args.idle_timeout,
+        deduplicate=args.deduplicate,
         split_seed=args.split_seed,
         split_protocol="single_pool_flow_disjoint",
         split_cache_key=split_cache_key,

@@ -95,9 +95,10 @@ def load_pool(args, augment):
         idle_timeout=args.idle_timeout,
         label_map=args.label_map,
         strict_labels=True,
-        deduplicate=True,
+        deduplicate=args.deduplicate,
         sampling_seed=args.data_seed,
         include_udp=args.include_udp,
+        flow_mode=args.pcap_flow_mode,
     )
     cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
@@ -109,6 +110,7 @@ def load_pool(args, augment):
         raw_sources = [
             (s, pc._raw_cache(root, s, cache, options, implementation)) for s in unique
         ]
+        pc._log_raw_flow_inventory(raw_sources, options)
         selected, _ = pc._select_flows(
             raw_sources, args.samples_per_label, args.drop_seq_len, args.data_seed
         )
@@ -179,9 +181,9 @@ def load_pool(args, augment):
                                 f"Unexpected augmentation shape: {augmented.shape}"
                             )
                         v.append(signed_sizes(augmented))
-                elif int(protocol) in (6, 17):
+                elif int(protocol) in (0, 6, 17):
                     # Fixed-shape clean placeholders. Test placeholders are discarded
-                    # by split_pool; UDP is never passed to the TCP simulator.
+                    # by split_pool; UDP/mixed flows never enter the TCP simulator.
                     v = [base_row.copy() for _ in range(args.aug_variants)]
                 else:
                     raise ValueError(f"Unsupported transport protocol {protocol}")
@@ -819,6 +821,9 @@ def signature(args, data, labels):
         "seed",
         "data_seed",
         "include_udp",
+        "pcap_flow_mode",
+        "idle_timeout",
+        "deduplicate",
         "train_fraction",
         "split_seed",
         "tcp_aug",
@@ -885,6 +890,9 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         q_query=args.q_query,
         tcp_aug=args.tcp_aug,
         include_udp=bool(args.include_udp),
+        pcap_flow_mode=args.pcap_flow_mode,
+        idle_timeout=args.idle_timeout,
+        deduplicate=args.deduplicate,
         meta_model_params_m=None,
         **stats,
         target_params_m=avg("target_params_m"),
@@ -987,10 +995,14 @@ def parser():
     p.add_argument("--hypertor-root", default="")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action="store_true")
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
-        "--include-udp",
-        action="store_true",
-        help="Include UDP 5-tuple flows in the HyperTor pool",
+        "--include-udp", action=argparse.BooleanOptionalAction, default=True,
+        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+    )
+    p.add_argument(
+        "--pcap-flow-mode", choices=("cicflowmeter", "legacy"), default="cicflowmeter",
+        help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--grow-target", action="store_true")
@@ -1037,7 +1049,7 @@ def parser():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
 
     for k, v in dict(
-        idle_timeout=120.0,
+        idle_timeout=240.0,
         train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,

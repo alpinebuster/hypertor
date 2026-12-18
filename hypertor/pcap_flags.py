@@ -18,14 +18,20 @@ flags.DEFINE_integer(
     256,
     "Cache at most this many original packets per flow (TCP or UDP); >= target_seq_len.",
 )
+flags.DEFINE_enum(
+    "pcap_flow_mode",
+    "cicflowmeter",
+    ["cicflowmeter", "legacy"],
+    "CICFlowMeter 0.4.2 offline partitioning, or the former HyperTor session rules.",
+)
 flags.DEFINE_float(
     "pcap_idle_timeout",
-    30.0,
-    "Flow idle timeout in seconds; applies to TCP and UDP. Zero disables idle splitting.",
+    240.0,
+    "Idle expiry in seconds. Zero disables idle expiry, not CIC duration-based GC.",
 )
 flags.DEFINE_bool(
     "include_udp",
-    False,
+    True,
     "Include UDP flows alongside TCP flows when parsing raw PCAP files.",
 )
 flags.DEFINE_string(
@@ -40,7 +46,7 @@ flags.DEFINE_bool(
 )
 flags.DEFINE_bool(
     "pcap_deduplicate",
-    True,
+    False,
     "Drop byte-identical PCAP copies after SHA-256 verification.",
 )
 flags.DEFINE_enum(
@@ -59,6 +65,7 @@ def options() -> dict:
         "recursive": FLAGS.pcap_recursive,
         "packet_limit": FLAGS.pcap_packet_limit,
         "idle_timeout": FLAGS.pcap_idle_timeout,
+        "flow_mode": FLAGS.pcap_flow_mode,
         "include_udp": FLAGS.include_udp,
         "label_map": FLAGS.pcap_label_map,
         "strict_labels": FLAGS.pcap_strict_labels,

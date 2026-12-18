@@ -5,15 +5,12 @@ Every row is one original test Flow ID and its paired native byte/size/IAT views
 
 import argparse, contextlib, dataclasses, hashlib, importlib.metadata, json, logging, os, random, sys, tempfile
 import zipfile
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 from scapy.plist import PacketList
-from scapy.all import IP, IPv6, TCP, UDP, PcapReader
-from scapy.layers.inet6 import IPv6ExtHdrFragment
-
-from dataset_debias_common import zero_ip_port
+from scapy.all import IP, IPv6, TCP, UDP
 
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
 L = 20
@@ -129,6 +126,9 @@ def make_encoder(args):
 
     debias = None
     if args.debias == "zero_ip_port":
+        # Resolve the optional upstream helper after installing its search paths.
+        from dataset_debias_common import zero_ip_port
+
         def debias(packets):
             # The released helper is TCP-oriented. Apply it to TCP packets and
             # anonymize UDP addresses/ports with the equivalent local operation
@@ -157,6 +157,7 @@ def make_encoder(args):
                 output.append(pkt)
             return PacketList(output)
     elif args.debias == "local-zero-ip-port":
+
         def debias(packets):
             for pkt in packets:
                 ip = pkt[IP] if IP in pkt else pkt[IPv6]
@@ -199,172 +200,24 @@ def make_encoder(args):
 
 
 def replay_test_flows(path, database, wanted_ids, args, pc, encode):
-    """Replay HyperTor TCP/UDP flow IDs and verify each selected raw feature prefix.
+    """Replay the raw DB's exact IDs; keep native frame lengths and rounded IAT."""
 
-    The raw SQLite cache does not contain packet bytes or native frame lengths.
-    The replay preserves the original NetMamba+ len(packet) / rounded IAT
-    convention, but uses HyperTor's bidirectional Flow IDs and direction.
-    Any discrepancy with the raw cache is fatal.
-    """
-    wanted_ids = {int(i) for i in wanted_ids}
-    if not wanted_ids:
-        return {}
-    active = OrderedDict()
-    result, full_counts = {}, {}
-    count = 0
-    watermark = 0
-    idle_ns = (
-        max(1, int(args.idle_timeout * 1_000_000_000)) if args.idle_timeout > 0 else 0
-    )
-    masks = (1, 2, 4, 8, 16, 32, 128, 64)
-
-    def finish(flow):
-        identity = flow["id"]
-        if identity not in wanted_ids:
-            return
-        if identity in result:
-            raise RuntimeError(f"Duplicate replay ID {database.name}:{identity}")
-        expected = pc._load_sequence(database, identity)
-        actual = np.asarray(flow["features"], dtype="<f8").T
-        if actual.shape != expected.shape or not np.array_equal(actual, expected):
+    def paired(flow, expected, prefix, lengths, times):
+        if expected.shape[1] < args.min_flow_packets:
             raise RuntimeError(
-                f"HyperTor feature prefix mismatch: {database.name}:{identity}"
+                f"Selected flow {flow.identity} has insufficient packets"
             )
-        if (
-            actual.shape != (pc.LEN_FEATURES, len(flow["lengths"]))
-            or actual.shape[1] < args.min_flow_packets
-        ):
-            raise RuntimeError(f"Invalid replay prefix: {database.name}:{identity}")
-
-        # Preserve the original NetMamba+ native lengths and nonnegative rounded IAT
-        # The remaining rows are HyperTor's unmodified raw feature rows
+        iat = np.asarray(
+            [0.0]
+            + [max(0.0, round(float(b - a), 6)) for a, b in zip(times, times[1:])],
+            dtype=np.float64,
+        )
         raw = expected.copy()
-        iat = np.asarray(flow["iat"], dtype=np.float64)
-        raw[1] = np.asarray(flow["lengths"], dtype=np.float64)
+        raw[1] = np.asarray(lengths, dtype=np.float64)
         raw[2] = np.cumsum(iat) * 1e6
-        result[identity] = (encode(flow["packets"]), raw, iat, int(flow["protocol"]))
-        full_counts[identity] = flow["full_n"]
+        return encode(prefix), raw, iat, int(flow.protocol)
 
-    with PcapReader(str(path)) as reader:
-        for pkt in reader:
-            time_ns = int(pkt.time * 1_000_000_000)
-            tcp = pkt.getlayer(TCP)
-            udp = pkt.getlayer(UDP) if args.include_udp else None
-            if tcp is not None:
-                transport, protocol = tcp, 6
-                flags, seq, window = int(tcp.flags), int(tcp.seq), int(tcp.window)
-            elif udp is not None:
-                transport, protocol = udp, 17
-                flags = seq = window = 0
-            else:
-                continue
-
-            ip = transport.underlayer
-            while ip is not None and not isinstance(ip, (IP, IPv6)):
-                ip = ip.underlayer
-            if ip is None:
-                continue
-            ipv4 = isinstance(ip, IP)
-            if ipv4 and (int(ip.frag) != 0 or (int(ip.flags) & 1)):
-                continue
-            if IPv6ExtHdrFragment in ip:
-                continue
-
-            src, dst = (
-                (str(ip.src), int(transport.sport)),
-                (str(ip.dst), int(transport.dport)),
-            )
-            key = (4 if ipv4 else 6, protocol, *sorted((src, dst)))
-            watermark = max(watermark, time_ns)
-            if idle_ns:
-                cutoff = watermark - idle_ns
-                while active and next(iter(active.values()))["last_ns"] <= cutoff:
-                    _, old = active.popitem(last=False)
-                    finish(old)
-
-            flow = active.get(key)
-            bare_syn = protocol == 6 and bool(flags & 2) and not bool(flags & 16)
-            if (
-                flow is not None
-                and bare_syn
-                and (flow["syn"] != seq or flow["origin"] != src)
-            ):
-                finish(flow)
-                del active[key]
-                flow = None
-            if flow is None:
-                flow = dict(
-                    id=count,
-                    origin=src,
-                    protocol=protocol,
-                    first_ns=time_ns,
-                    last_ns=watermark,
-                    syn=seq if bare_syn else None,
-                    full_n=0,
-                )
-                if count in wanted_ids:
-                    flow.update(
-                        features=[], lengths=[], iat=[], packets=[], prev_time=None
-                    )
-                count += 1
-                active[key] = flow
-
-            flow["last_ns"] = watermark
-            flow["full_n"] += 1
-            active.move_to_end(key)
-            if flow["id"] in wanted_ids and len(flow["features"]) < args.packet_limit:
-                ipflags = int(ip.flags) if ipv4 else 0
-                flow["features"].append(
-                    [
-                        1 if src == flow["origin"] else -1,
-                        len(ip),
-                        max(0, time_ns - flow["first_ns"]) / 1000.0,
-                        window,
-                        *(int(bool(flags & mask)) for mask in masks),
-                        int(ip.ttl if ipv4 else ip.hlim),
-                        int(bool(ipflags & 2)),
-                        int(bool(ipflags & 1)),
-                    ]
-                )
-                flow["lengths"].append(len(pkt))
-                prev = flow["prev_time"]
-                flow["iat"].append(
-                    0.0 if prev is None else max(0.0, round(float(pkt.time - prev), 6))
-                )
-                flow["prev_time"] = pkt.time
-                if len(flow["packets"]) < 5:
-                    flow["packets"].append(pkt)
-            if protocol == 6 and flags & (1 | 4):
-                finish(flow)
-                del active[key]
-
-    for flow in active.values():
-        finish(flow)
-    with pc._read_db(database) as connection:
-        expected_count = int(
-            connection.execute("SELECT COUNT(*) FROM flows").fetchone()[0]
-        )
-        expected_counts = {}
-        wanted = sorted(wanted_ids)
-        for start in range(0, len(wanted), 500):
-            chunk = wanted[start : start + 500]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = connection.execute(
-                f"SELECT id, packet_count FROM flow_stats WHERE id IN ({placeholders})",
-                chunk,
-            )
-            expected_counts.update({int(i): int(n) for i, n in rows})
-
-    if (
-        count != expected_count
-        or set(result) != wanted_ids
-        or full_counts != expected_counts
-    ):
-        raise RuntimeError(
-            f"HyperTor replay inventory/count mismatch: {path}; no cache published"
-        )
-
-    return result
+    return pc._replay_selected_flows(path, database, wanted_ids, paired)
 
 
 def expected_rows(manifest):
@@ -406,7 +259,7 @@ def read_valid_cache(path, key, manifest, args):
             if (
                 protocols.shape != (m,)
                 or protocols.dtype != np.uint8
-                or not np.isin(protocols, [6, 17]).all()
+                or not np.isin(protocols, [0, 6, 17]).all()
             ):
                 return False
             if z["bytes"].shape != (m, 1600) or z["bytes"].dtype != np.uint8:
@@ -450,10 +303,11 @@ def prepare(args):
         if args.label_map
         else "",
         strict_labels=not args.skip_unknown_labels,
-        deduplicate=not args.no_deduplicate,
+        deduplicate=args.deduplicate,
         fingerprint=args.fingerprint,
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
+        flow_mode=args.pcap_flow_mode,
     )
     records = pc._inventory(root, options)
     scapy_version = importlib.metadata.version("scapy")
@@ -466,6 +320,7 @@ def prepare(args):
             (s, pc._raw_cache(root, s, raw_cache, options, implementation))
             for s in unique
         ]
+        pc._log_raw_flow_inventory(raw_sources, options)
         selected, candidates = pc._select_flows(
             raw_sources,
             args.samples_per_label,
@@ -590,7 +445,7 @@ def prepare(args):
                         )
                         sa, ta = augmented_sequence(raw, simulator, args.size_key, seed)
                     else:
-                        # UDP is retained as observed; TCP-specific simulator is not applied
+                        # UDP/mixed flows are retained as observed; no TCP-specific simulation
                         sa, ta = s.copy(), t.copy()
                     aa.append(sa)
                     tt.append(ta)
@@ -636,9 +491,12 @@ def prepare(args):
             "augmentation_protocol": "none_clean_support_clean_query",
             "byte_debias": args.debias,
             "include_udp": bool(args.include_udp),
+            "pcap_flow_mode": args.pcap_flow_mode,
+            "idle_timeout": args.idle_timeout,
+            "deduplicate": args.deduplicate,
             "protocol_counts": {
                 str(proto): int(np.sum(np.asarray(protocols) == proto))
-                for proto in (6, 17)
+                for proto in (0, 6, 17)
             },
             "tcp_config": dataclasses.asdict(aug_config) if aug_config else None,
         }
@@ -700,11 +558,20 @@ def main():
     p.add_argument("--recursive", action="store_true")
     p.add_argument(
         "--include-udp",
-        action="store_true",
-        help="Include UDP 5-tuple flows in the HyperTor pool",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+    )
+    p.add_argument(
+        "--pcap-flow-mode",
+        choices=("cicflowmeter", "legacy"),
+        default="cicflowmeter",
+        help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--no-deduplicate", action="store_true")
+    p.add_argument(
+        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
+    )
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument(
         "--flow-mode",
@@ -718,7 +585,7 @@ def main():
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
         default="zero_ip_port",
     )
-    p.add_argument("--idle-timeout", type=float, default=120.0)
+    p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument(
         "--min-flow-packets",
@@ -742,7 +609,12 @@ def main():
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)
-    p.add_argument("--aug-variants", type=int, default=0, help="Must be 0: this adapter builds held-out Test data only")
+    p.add_argument(
+        "--aug-variants",
+        type=int,
+        default=0,
+        help="Must be 0: this adapter builds held-out Test data only",
+    )
     p.add_argument("--aug-seed", type=int, default=2000)
     for flag in ("nagle", "packet-shift", "packet-loss", "packet-duplication"):
         p.add_argument(
@@ -755,7 +627,9 @@ def main():
     p.add_argument("--mss", type=int, default=1460)
     a = p.parse_args()
     if a.aug_variants != 0:
-        p.error("NetMamba+ preparation builds a Test-only cache; augmented Test views are forbidden (set --aug-variants 0)")
+        p.error(
+            "NetMamba+ preparation builds a Test-only cache; augmented Test views are forbidden (set --aug-variants 0)"
+        )
     if (
         not 0 < a.train_fraction < 1
         or min(

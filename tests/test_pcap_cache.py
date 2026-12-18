@@ -65,6 +65,7 @@ def records(nflows=5, npackets=8):
             yield pc.PacketRecord(
                 time_ns=1_700_000_000_000_000_000 + flow * 1_000_000 + index * 10_000,
                 version=4,
+                protocol=6,
                 src="10.0.0.1" if upstream else "10.0.0.2",
                 dst="10.0.0.2" if upstream else "10.0.0.1",
                 sport=10000 + flow if upstream else 443,
@@ -86,7 +87,7 @@ def setup_data(tmp_path, monkeypatch):
     (root / "tor-video.pcap").write_bytes(b"video-input-longer")
     calls = []
 
-    def decode(path):
+    def decode(path, capture=None, **kwargs):
         calls.append(path.name)
         yield from records()
 
@@ -101,7 +102,13 @@ def setup_data(tmp_path, monkeypatch):
             simulation_seeds=(2000, 2001),
             simulation_samples_perclass=2,
         ),
-        pcap_options={"packet_limit": 64},
+        pcap_options={
+            "packet_limit": 64,
+            "flow_mode": "legacy",
+            "idle_timeout": 120.0,
+            "include_udp": False,
+            "deduplicate": True,
+        },
         num_samples_per_label=4,
         shuffle_labels_seed=0,
         use_label_subset=[1, 6],
@@ -121,10 +128,12 @@ def test_first_parse_second_cache_hit(setup_data, monkeypatch):
     assert set(first) == {1, 6}  # Missing classes do not renumber other labels.
     assert first[1].shape == (4, 1, 15, 30)
     np.testing.assert_array_equal(first[1][0, 0, 0, :8], [1, -1, 1, -1, 1, -1, 1, -1])
-    np.testing.assert_allclose(first[1][0, 0, 2, :8], np.arange(8) * 10)
+    np.testing.assert_allclose(
+        first[1][0, 0, 2, :8], np.log1p(np.arange(8) * 10) / np.log1p(1e6)
+    )
     assert (first[1][..., 8:] == 0).all()
 
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         raise AssertionError("Cache hit must not decode PCAP or run simulator")
 
     monkeypatch.setattr(pc, "_iter_packet_records", forbidden)
@@ -313,22 +322,24 @@ def test_shape_and_num_flows_fail_fast(setup_data):
     config, _ = setup_data
     with pytest.raises(ValueError, match="flows_shape"):
         pc.load_pcap_dataset(config, (15, 31))
-    config.tcp_aug_config.num_flows = 2
-    with pytest.raises(ValueError, match="num_flows=1"):
+    config.tcp_aug_config.num_newold_flows = 2
+    with pytest.raises(ValueError, match="newold_flows=1"):
         load(config)
 
 
 def test_empty_or_short_flows_fail(setup_data, monkeypatch):
     config, _ = setup_data
-    monkeypatch.setattr(pc, "_iter_packet_records", lambda path: records(npackets=2))
-    with pytest.raises(ValueError, match="No TCP flow"):
+    monkeypatch.setattr(
+        pc, "_iter_packet_records", lambda path, *args, **kwargs: records(npackets=2)
+    )
+    with pytest.raises(ValueError, match="No transport flow"):
         load(config)
 
 
 def test_parse_failure_no_published_partial_cache(setup_data, monkeypatch):
     config, _ = setup_data
 
-    def broken(path):
+    def broken(path, capture=None, **kwargs):
         yield from records(nflows=1)
         raise RuntimeError("bad capture")
 
@@ -350,7 +361,9 @@ def test_same_syn_retransmission_and_new_isn(setup_data, monkeypatch):
         for item in source
     ]
     monkeypatch.setattr(
-        pc, "_iter_packet_records", lambda path: iter(sequence + next_connection)
+        pc,
+        "_iter_packet_records",
+        lambda path, *args, **kwargs: iter(sequence + next_connection),
     )
     assert load(config)[1].shape[0] == 2
 
@@ -359,7 +372,9 @@ def test_prefix_cap_does_not_create_extra_flow(setup_data, monkeypatch):
     config, _ = setup_data
     config.pcap_options["packet_limit"] = 30
     monkeypatch.setattr(
-        pc, "_iter_packet_records", lambda path: records(nflows=1, npackets=100)
+        pc,
+        "_iter_packet_records",
+        lambda path, *args, **kwargs: records(nflows=1, npackets=100),
     )
     assert load(config)[1].shape == (1, 1, 15, 30)
 
@@ -419,14 +434,16 @@ def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
         pcap_path=str(root),
         cache_path=str(tmp_path / "cache"),
         tcp_aug_config=TCPAugmentationConfig(target_seq_len=30),
-        pcap_options={},
+        pcap_options={"flow_mode": "legacy", "include_udp": False},
         num_samples_per_label=0,
         shuffle_labels_seed=0,
     )
     result = load(config)[1]
     assert result.shape == (2, 1, 15, 30)
     np.testing.assert_array_equal(result[0, 0, 0, :4], [1, -1, 1, -1])
-    np.testing.assert_allclose(result[0, 0, 2, :4], [0, 1000, 2000, 3000])
+    np.testing.assert_allclose(
+        result[0, 0, 2, :4], np.log1p([0, 1000, 2000, 3000]) / np.log1p(1e6)
+    )
 
 
 def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
@@ -437,7 +454,7 @@ def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
     config, _ = setup_data
     parsed = tmp_path / "parse_calls.txt"
 
-    def decoder(path):
+    def decoder(path, capture=None, **kwargs):
         with parsed.open("a") as stream:
             stream.write(path.name + "\n")
         yield from records()

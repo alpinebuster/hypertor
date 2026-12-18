@@ -24,7 +24,10 @@ SCRIPT="$HERE/protonet_tor.py"
 : "${PYTHON:=python}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=0}"
+: "${INCLUDE_UDP:=1}"
+: "${PCAP_FLOW_MODE:=cicflowmeter}"
+: "${PCAP_DEDUPLICATE:=0}"
+: "${IDLE_TIMEOUT:=240}"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$HYPERTOR_ROOT:$EASYFSL_ROOT:${PYTHONPATH:-}"
@@ -32,7 +35,7 @@ export PYTHONPATH="$HYPERTOR_ROOT:$EASYFSL_ROOT:${PYTHONPATH:-}"
 # Keep the experiment grid and data split controlled by environment variables
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--k-shot|--tcp-aug|--seed|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp)
+    --dataset|--k-shot|--tcp-aug|--seed|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
       echo "Use batch environment variables instead of $arg" >&2
       exit 2
       ;;
@@ -44,8 +47,11 @@ if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then
   exit 2
 fi
 include_udp_args=()
-if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); fi
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}_clean_support_query"
+if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
+case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
+case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
+include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
 for dataset in $DATASETS; do
   # Same dataset-to-PCAP mapping as run_lexnet_all.sh, run_maml_all.sh,
   # and run_metarocketc_all.sh

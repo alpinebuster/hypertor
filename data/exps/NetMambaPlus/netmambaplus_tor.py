@@ -112,7 +112,7 @@ def load_data(path):
         or ids.shape != (m,)
         or protocols.shape != (m,)
         or protocols.dtype != np.uint8
-        or not np.isin(protocols, [6, 17]).all()
+        or not np.isin(protocols, [0, 6, 17]).all()
         or len(set(ids.tolist())) != m
         or y.shape != (m,)
         or not np.isin(y, range(8)).all()
@@ -466,6 +466,9 @@ def evaluate(data, args, model, groups, device):
         test_query_augmented=False,
         augmentation_protocol="none_clean_support_clean_query_pretrained_checkpoint",
         include_udp=bool(data["meta"].get("include_udp", False)),
+        pcap_flow_mode=data["meta"].get("pcap_flow_mode", "legacy"),
+        idle_timeout=data["meta"].get("idle_timeout", 120.0),
+        deduplicate=data["meta"].get("deduplicate", True),
         protocol_counts=data["meta"].get("protocol_counts", {}),
         meta_model_params_m=None,
         target_params_m=target / 1e6,

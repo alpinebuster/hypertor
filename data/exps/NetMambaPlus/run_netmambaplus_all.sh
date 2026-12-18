@@ -28,10 +28,12 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=0}"
+: "${INCLUDE_UDP:=1}"
+: "${PCAP_FLOW_MODE:=cicflowmeter}"
+: "${PCAP_DEDUPLICATE:=0}"
 : "${AUG_SEED:=2000}"
 : "${PACKET_LIMIT:=256}"
-: "${IDLE_TIMEOUT:=120}"
+: "${IDLE_TIMEOUT:=240}"
 : "${RECURSIVE:=0}"
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
@@ -46,7 +48,7 @@ export CUDA_VISIBLE_DEVICES
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
     case "${arg%%=*}" in
-        --dataset|--cache|--checkpoint|--k-shot|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--idle-timeout|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp)
+        --dataset|--cache|--checkpoint|--k-shot|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
             echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
@@ -59,8 +61,11 @@ for aug in $AUGS; do
 done
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
-if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); fi
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}_clean_support_query"
+if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
+case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
+case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
+include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
 for dataset in $DATASETS; do
     case "$dataset" in
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
@@ -84,7 +89,7 @@ for dataset in $DATASETS; do
         --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
         --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
         --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
-        --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" --idle-timeout "$IDLE_TIMEOUT" \
+        --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
         "${include_udp_args[@]}" \
         --fingerprint "$FINGERPRINT" --aug-variants "$AUG_VARIANTS" --aug-seed "$AUG_SEED" \
         --print-cache-path "${prep_extra[@]}")"

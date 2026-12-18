@@ -1,0 +1,228 @@
+"""Raw cache / native replay agreement without CUDA or model dependencies."""
+
+import argparse
+import ast
+import os
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from hypertor.core import pcap_cache as pc
+from test_cic_flow_partition import pkt
+
+
+class NativePacket:
+    def __init__(self, record, index):
+        self.time = Decimal(record.time_ns) / 10**9
+        self.index = index
+
+    def __len__(self):
+        return 100 + self.index
+
+
+def build(tmp_path, monkeypatch, options):
+    source = tmp_path / "chat.pcap"
+    source.write_bytes(b"synthetic decoded input")
+    database = tmp_path / "raw.sqlite3"
+    # Termination flags, mixed protocols, reverse direction, expiry buckets,
+    # out-of-order timestamps and a flow exceeding the stored prefix cap.
+    records = [
+        pkt(0, flags=2),
+        pkt(1, reverse=True, flags=1),
+        pkt(2, reverse=True, protocol=17, flags=0),
+        pkt(3, flags=4),
+        pkt(4, flags=2, seq=20),
+        pkt(245, reverse=True),
+        pkt(246),
+        pkt(720),
+        pkt(721),
+        pkt(719),
+        pkt(722, version=6),
+    ]
+
+    def decode(path, capture=None, *, with_native=False, **kwargs):
+        for index, record in enumerate(records):
+            if capture is not None:
+                capture["packet_count"] += 1
+            yield (record, NativePacket(record, index)) if with_native else record
+
+    monkeypatch.setattr(pc, "_iter_packet_records", decode)
+    identity = {
+        "stat": pc._stat(source),
+        **{
+            k: getattr(options, k)
+            for k in ("packet_limit", "idle_timeout", "flow_mode", "include_udp")
+        },
+    }
+    pc._extract_to_sqlite(source, database, options, identity)
+    return source, database, records
+
+
+@pytest.mark.parametrize("mode", ["cicflowmeter", "legacy"])
+@pytest.mark.parametrize("include_udp", [True, False])
+def test_shared_native_replay(tmp_path, monkeypatch, mode, include_udp):
+    options = pc.PcapOptions(flow_mode=mode, include_udp=include_udp, packet_limit=3)
+    source, db, records = build(tmp_path, monkeypatch, options)
+    with pc._read_db(db) as conn:
+        rows = conn.execute(
+            "SELECT id,packet_count,protocol FROM flow_stats ORDER BY id"
+        ).fetchall()
+    wanted = {row[0] for row in rows}
+    if mode == "cicflowmeter" and include_udp:
+        assert rows[0] == (0, 5, 0)
+
+    def encode(flow, raw, first_five, lengths, times):
+        assert len(first_five) == min(5, flow.full_n)
+        assert len(lengths) == raw.shape[1] == min(options.packet_limit, flow.full_n)
+        assert lengths == [len(p) for p in first_five[: len(lengths)]]
+        assert times == [p.time for p in first_five[: len(times)]]
+        return ([p.index for p in first_five], flow.protocol)
+
+    result = pc._replay_selected_flows(source, db, wanted, encode)
+    assert set(result) == wanted
+    for fid, n, protocol in rows:
+        assert len(result[fid][0]) == min(n, 5)
+        assert result[fid][1] == protocol
+    if mode == "cicflowmeter" and include_udp:
+        assert result[0] == ([0, 1, 2, 3, 4], 0)
+    assert pc._replay_selected_flows(source, db, {0}, encode) == {0: result[0]}
+
+
+def test_replay_fails_on_wrong_stats(tmp_path, monkeypatch):
+    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions())
+    import sqlite3
+
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE flow_stats SET protocol=6 WHERE id=0")
+    with pytest.raises(RuntimeError, match="disagrees"):
+        pc._replay_selected_flows(source, db, {0}, lambda *args: None)
+
+
+ADAPTERS = [
+    "LEXNet/lexnet_tor.py",
+    "MAML/maml_tor.py",
+    "MetaRockETC/metarocketc_tor.py",
+    "ProtoNet/protonet_tor.py",
+    "NetMamba/netmamba_byte_tor.py",
+    "NetMambaPlus/prepare_netmambaplus_tor.py",
+]
+
+
+def load_functions(relative, names, **namespace):
+    """Exercise real adapter functions without importing optional model packages."""
+    path = Path(__file__).resolve().parents[1] / "data/exps" / relative
+    tree = ast.parse(path.read_text())
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    scope = {
+        "__file__": str(path),
+        "__doc__": "",
+        "argparse": argparse,
+        "Path": Path,
+        "np": np,
+        "os": os,
+        "OFFICIAL_SHA": "dummy",
+        **namespace,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
+    return scope
+
+
+@pytest.mark.parametrize("relative", ADAPTERS)
+def test_adapter_default_and_legacy_flags(relative):
+    # NetMambaPlus defines its parser inside main; execute the parser prefix only.
+    if relative.startswith("NetMambaPlus"):
+        path = Path(__file__).resolve().parents[1] / "data/exps" / relative
+        tree = ast.parse(path.read_text())
+        main = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"
+        )
+        main.body = main.body[
+            : next(
+                i
+                for i, n in enumerate(main.body)
+                if isinstance(n, ast.Assign)
+                and isinstance(n.value, ast.Call)
+                and isinstance(n.value.func, ast.Attribute)
+                and n.value.func.attr == "parse_args"
+            )
+        ]
+        main.body.append(ast.parse("return p").body[0])
+        scope = {
+            "__file__": str(path),
+            "__doc__": "",
+            "argparse": argparse,
+            "Path": Path,
+        }
+        exec(
+            compile(
+                ast.fix_missing_locations(ast.Module(body=[main], type_ignores=[])),
+                str(path),
+                "exec",
+            ),
+            scope,
+        )
+        parser = scope["main"]()
+    else:
+        parser = load_functions(relative, {"parser"})["parser"]()
+    required = []
+    for action in parser._actions:
+        if action.required:
+            required.extend(
+                [
+                    action.option_strings[0],
+                    action.choices[0] if action.choices else "dummy",
+                ]
+            )
+    defaults = parser.parse_args(required)
+    assert defaults.pcap_flow_mode == "cicflowmeter"
+    assert defaults.idle_timeout == 240.0
+    assert defaults.include_udp is True and defaults.deduplicate is False
+    old = parser.parse_args(
+        required
+        + [
+            "--pcap-flow-mode",
+            "legacy",
+            "--idle-timeout",
+            "120",
+            "--no-include-udp",
+            "--deduplicate",
+        ]
+    )
+    assert (old.pcap_flow_mode, old.idle_timeout, old.include_udp, old.deduplicate) == (
+        "legacy",
+        120,
+        False,
+        True,
+    )
+
+
+def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
+    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions(packet_limit=3))
+    args = SimpleNamespace(min_flow_packets=1)
+    byte = load_functions(
+        ADAPTERS[4],
+        {"_extract_selected_hypertor_bytes", "packet_prefix_to_array"},
+        _native_packet_part=lambda p: f"{p.index:02x}" * 320,
+    )
+    plus = load_functions(ADAPTERS[5], {"replay_test_flows"})
+    netmamba = byte["_extract_selected_hypertor_bytes"](source, db, {0}, args, pc)[0]
+    b, raw, iat, proto = plus["replay_test_flows"](
+        source,
+        db,
+        {0},
+        args,
+        pc,
+        lambda p: byte["packet_prefix_to_array"]([f"{x.index:02x}" * 320 for x in p]),
+    )[0]
+    np.testing.assert_array_equal(b, netmamba)
+    np.testing.assert_array_equal(raw[1], [100, 101, 102])
+    np.testing.assert_array_equal(raw[0], [1, -1, -1])
+    np.testing.assert_array_equal(iat, [0, 1, 1])
+    assert proto == 0
