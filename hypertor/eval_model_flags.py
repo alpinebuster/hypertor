@@ -10,6 +10,8 @@ flags.DEFINE_integer(
 flags.DEFINE_integer("num_task_evals", 512, 'Number of different "tasks" to evaluate.')
 flags.DEFINE_string("eval_datasets", "", "List of datasets to evaluate.")
 
+flags.DEFINE_bool("eval_once", False, "Evaluate the final checkpoint once and write results.json.")
+flags.DEFINE_integer("eval_seed", 2027, "Evaluation episode RNG seed.")
 flags.DEFINE_bool(
     "profile_cost",
     False,

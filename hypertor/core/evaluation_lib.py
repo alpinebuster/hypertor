@@ -405,6 +405,7 @@ def apply_layerwise_model(
         transformer_labels,
         cnn_samples,
         mask=transformer_masks,
+        deterministic_inference=False,
     )
 
     pred_labels = predictions.argmax(dim=-1)

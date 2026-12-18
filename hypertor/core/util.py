@@ -697,7 +697,8 @@ def make_optimizer(
         lr=optim_config.learning_rate,
     )
 
-    total_steps = int(train_config.train_steps / 50)
+    total_steps = max(1, train_config.train_steps)
+    warmup = min(max(0, optim_config.push_warmup_steps), total_steps - 1)
 
     def lr_lambda(step):
         """
@@ -708,11 +709,9 @@ def make_optimizer(
         │_____/             \\____ step
            warmup        cosine decay
         """
-        if step < optim_config.push_warmup_steps:
-            return step / optim_config.push_warmup_steps
-        progress = (step - optim_config.push_warmup_steps) / (
-            total_steps - optim_config.push_warmup_steps
-        )
+        if step < warmup:
+            return step / warmup
+        progress = min(1.0, max(0.0, (step - warmup) / (total_steps - warmup)))
         return 0.5 * (1 + math.cos(math.pi * progress))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(

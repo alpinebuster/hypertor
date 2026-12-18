@@ -1,0 +1,607 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import dataclasses
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+DATASETS = ("cicdarknet", "tcub", "safesurf2025", "sc")
+TABLES = ("tcpaug", "vp", "component", "cost", "auxiliary")
+DATA_PATHS = {
+    "cicdarknet": "darknet-dataset-2020/tor",
+    "tcub": "ISCX-Tor-NonTor-2017/Tor",
+    "safesurf2025": "SafeSurf-Darknet-2025/Tor",
+    "sc": "SC/TOR",
+}
+LABELS = {d: "0-7" for d in DATASETS}
+LABELS["safesurf2025"] = "0-3,5-7"
+DISPLAY = (
+    r"\textsc{CICDarknet}",
+    r"\textsc{Tcub}",
+    r"\textsc{SafeSurf2025}",
+    r"\textsc{Sc}",
+)
+AUGS = ("NoAug", "SimAll", "SimLoss", "SimNagle", "SimShift")
+AUX = ("random_selection", "shuffled_fp_guided_selection", "fp_guided_selection")
+US = (1, 2, 3, 4, 6, 9)
+SHOTS = (5, 10, 20)
+LENGTHS = (16, 32, 64, 128, 256)
+COMPONENTS = (
+    (0, 0, 0),
+    (1, 0, 0),
+    (0, 1, 0),
+    (0, 0, 1),
+    (1, 1, 0),
+    (1, 0, 1),
+    (0, 1, 1),
+    (1, 1, 1),
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Run:
+    dataset: str
+    k: int
+    t: int
+    aug: str = "NoAug"
+    vp: str = "off"  # off, fixed1 ... fixed5, variable
+    aux: str = ""
+    u: int = 0
+    profile: bool = False
+    seed: int = 2026
+
+
+def plan(args):
+    """Map every table cell to its runs, reusing identical configurations."""
+    cells = {}
+
+    def add(table, row, col, dataset, k, t, **kw):
+        if table in args.tables and dataset in args.datasets:
+            cells[table, row, col] = tuple(
+                Run(dataset, k, t, seed=s, **kw) for s in args.seeds
+            )
+
+    for d in DATASETS:
+        for aug in AUGS:
+            add("tcpaug", aug, d, d, args.k, args.seq_len, aug=aug)
+        for vp in (*[f"fixed{i}" for i in range(1, 6)], "variable"):
+            add("vp", vp, d, d, args.k, args.seq_len, aug=args.full_aug, vp=vp)
+    for a, v, g in COMPONENTS:
+        for k in SHOTS:
+            add(
+                "component",
+                f"{a}{v}{g}",
+                str(k),
+                "sc",
+                k,
+                args.seq_len,
+                aug=args.full_aug if a else "NoAug",
+                vp="variable" if v else "off",
+                aux=AUX[2] if g else "",
+                u=args.full_u if g else 0,
+            )
+    for t in LENGTHS:
+        add(
+            "cost",
+            str(t),
+            "cost",
+            "sc",
+            args.k,
+            t,
+            aug=args.full_aug,
+            vp="variable",
+            aux=AUX[2],
+            u=args.full_u,
+            profile=True,
+        )
+    add(
+        "auxiliary",
+        "Labeled-only",
+        "baseline",
+        "sc",
+        args.k,
+        args.seq_len,
+        aug=args.full_aug,
+        vp="variable",
+    )
+    for aux in AUX:
+        for u in US:
+            add(
+                "auxiliary",
+                aux,
+                str(u),
+                "sc",
+                args.k,
+                args.seq_len,
+                aug=args.full_aug,
+                vp="variable",
+                aux=aux,
+                u=u,
+            )
+    return cells
+
+
+def read_config(path):
+    if not path:
+        return {}
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Path config must be a JSON object")
+    return data
+
+
+def path_for(args, config, run):
+    cfg = config.get(run.dataset, {})
+    raw = args.data_root / "_traces" / "_raw"
+    pcap = Path(cfg.get("pcap", raw / DATA_PATHS[run.dataset])).expanduser().resolve()
+    labels = cfg.get("labels", LABELS[run.dataset])
+    label_map = cfg.get("label_map", str(ROOT / "label_map.json"))
+    aux_train = aux_test = ""
+    if run.aux:
+        auxcfg = cfg.get("auxiliary", {}).get(run.aux, {})
+        if isinstance(auxcfg, str):
+            auxcfg = {"train": auxcfg, "test": auxcfg}
+        default = str(raw / "SC" / run.aux)
+        aux_train = str(Path(auxcfg.get("train", default)).expanduser().resolve())
+        aux_test = str(Path(auxcfg.get("test", aux_train)).expanduser().resolve())
+    return (
+        pcap,
+        labels,
+        str(Path(label_map).expanduser().resolve()) if label_map else "",
+        aux_train,
+        aux_test,
+    )
+
+
+def boolean(name, value):
+    return f"--{name}={'true' if value else 'false'}"
+
+
+def base_flags(args, config, run):
+    pcap, labels, label_map, aux_train, aux_test = path_for(args, config, run)
+    n = args.n_way
+    # SimAll follows hypertor/aug/fp_multi_flows.py: Nagle + shift + loss;
+    # separate duplication is deliberately off (already simulated in Nagle).
+    out = [
+        f"--train_dataset={run.dataset}:{labels}",
+        f"--test_dataset={run.dataset}:{labels}",
+        f"--eval_datasets={run.dataset}",
+        "--test_split=test",
+        f"--data_pcap_dir={pcap}",
+        f"--data_numpy_dir={args.cache_root / run.dataset / 'cache'}",
+        f"--pcap_label_map={label_map}",
+        f"--num_labels={n}",
+        f"--samples_transformer={n * (run.k + run.u)}",
+        f"--samples_cnn={n * args.q}",
+        f"--eval_batch_size={n * args.q}",
+        f"--flows_shape={args.height},{run.t}",
+        f"--shared_input_dim={args.height}",
+        f"--tcpsim_target_seq_len={run.t}",
+        f"--drop_seq_len={args.drop_seq_len}",
+        f"--samples_per_label={args.samples_per_label}",
+        "--newold_flows=1",
+        "--num_flows=1",
+        "--pcap_flow_mode=cicflowmeter",
+        "--pcap_idle_timeout=240",
+        "--pcap_packet_limit=256",
+        "--pcap_deduplicate=false",
+        "--pcap_strict_labels=true",
+        boolean("pcap_recursive", args.recursive),
+        boolean("include_udp", args.include_udp),
+        f"--pcap_sampling_seed={args.sampling_seed}",
+        f"--pcap_train_fraction={args.train_fraction}",
+        f"--pcap_split_seed={args.split_seed}",
+        "--shuffle_labels_seed=0",
+        f"--experiment_seed={run.seed}",
+        f"--eval_seed={args.eval_seed}",
+        f"--train_steps={args.train_steps}",
+        f"--steps_between_saves={args.save_every}",
+        f"--learning_rate={args.lr}",
+        f"--push_start={args.push_start}",
+        f"--push_freq={args.push_freq}",
+        f"--push_warmup_steps={args.push_warmup}",
+        f"--push_last_steps={args.push_last_steps}",
+        "--warmup_steps=0",
+        "--num_layerwise_features=8",
+        "--default_num_channels=8",
+        "--kernel_size=3",
+        "--stride=1",
+        "--lw_key_query_dim=1.0",
+        "--lw_value_dim=1.0",
+        "--lw_inner_dim=1.0",
+        "--cnn_model_name=maxpool-4-layer",
+        "--embedding_dim=32",
+        "--num_layers=3",
+        "--heads=2",
+        "--shared_feature_extractor=3-layer-bn",
+        "--shared_features_dim=32",
+        "--shared_feature_extractor_padding=same",
+        "--layerwise_generator=joint",
+        "--lw_weight_allocation=output",
+        "--lw_use_nonlinear_feature=false",
+        "--lw_generate_bias=false",
+        "--lw_generate_bn=false",
+        "--use_decoder=false",
+        "--add_trainable_weights=false",
+        "--balanced_batches=true",
+        "--per_label_augmentation=false",
+        "--test_per_label_augmentation=false",
+        "--smooth_probability=0",
+        "--negate_probability=0",
+        "--test_smooth_probability=0",
+        "--test_negate_probability=0",
+        "--number_of_trained_cnn_layers=0",
+        "--use_darkflow=true",
+        "--shared_head_weight=0",
+        boolean("simulate_nagle", run.aug in ("SimAll", "SimNagle")),
+        boolean("simulate_packet_shift", run.aug in ("SimAll", "SimShift")),
+        boolean("simulate_packet_loss", run.aug in ("SimAll", "SimLoss")),
+        "--simulate_packet_duplication=false",
+        f"--simulation_seeds={args.simulation_seeds}",
+        f"--simulation_samples_perclass={args.simulation_samples}",
+        boolean("use_variable_proto", run.vp != "off"),
+        boolean("adaptive_proto_allocation", run.vp == "variable"),
+        f"--prototypes={int(run.vp[5:]) if run.vp.startswith('fixed') else 1}",
+        "--prototype_size=1,1",
+        boolean("use_unlabeled", bool(run.u)),
+        f"--unlabeled_samples_per_class={run.u}",
+        f"--data_unlabeled_pcap_dir={aux_train}",
+        f"--test_unlabeled_pcap_dir={aux_test}",
+        f"--num_task_evals={args.eval_episodes}",
+        "--num_eval_batches=1",
+        f"--profile_episodes={args.profile_episodes}",
+        f"--profile_warmup={args.profile_warmup}",
+        "--use_ddp=false",
+        f"--gpus={args.gpu}",
+        boolean("require_cuda", args.gpu != "-1"),
+    ]
+    return out
+
+
+def code_hash():
+    h = hashlib.sha256()
+    for p in sorted((ROOT / "hypertor").rglob("*.py")) + [Path(__file__)]:
+        h.update(str(p.relative_to(ROOT)).encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def job(args, cfg, run, version):
+    flags = base_flags(args, cfg, run)
+    manifest = {"run": dataclasses.asdict(run), "flags": flags, "code_sha256": version}
+    # Prevent two incompatible configurations from sharing checkpoints.
+    tag = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:16]
+    out = (
+        args.result_root
+        / "runs"
+        / run.dataset
+        / f"{run.k}shot_T{run.t}_{run.aug}_{run.vp}_U{run.u}_{tag}"
+    )
+    flags += [f"--train_log_dir={out}"]
+    train = [args.python, "-m", "hypertor.train", *flags]
+    evaluate = [
+        args.python,
+        "-m",
+        "hypertor.evaluate",
+        *flags,
+        "--eval_once=true",
+        boolean("profile_cost", run.profile),
+    ]
+    return out, manifest, train, evaluate
+
+
+def read_result(out, manifest):
+    try:
+        if json.loads((out / "manifest.json").read_text()) != manifest:
+            return None
+        result = json.loads((out / "eval/results.json").read_text())
+        cost = json.loads((out / "training_cost.json").read_text())
+        test = result["datasets"]["test"]
+        if not 0 <= test["accuracy"] <= 1:
+            return None
+        if manifest["run"]["profile"] and not test.get("cost"):
+            return None
+        return {
+            "accuracy": test["accuracy"],
+            **cost,
+            **{k: v for k, v in test.get("cost", {}).items() if k != "accuracy"},
+        }
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
+def execute(args, cfg, run, spec):
+    out, manifest, train, evaluate = spec
+    if read_result(out, manifest) is not None:
+        print(f"[DONE] {out}", flush=True)
+        return
+    pcap, _, label_map, aux_train, aux_test = path_for(args, cfg, run)
+    for directory in (str(pcap), aux_train, aux_test):
+        if directory and not Path(directory).is_dir():
+            raise FileNotFoundError(
+                f"Missing PCAP directory: {directory}; use --paths-config"
+            )
+    if label_map and not Path(label_map).is_file():
+        raise FileNotFoundError(label_map)
+    # No silent partial-run resume: old checkpoints may use another data pool
+    # and a resumed training cost would omit prior wall-clock time.
+    if out.exists() and any(out.iterdir()):
+        raise RuntimeError(f"Incomplete run at {out}. Move it aside before rerunning.")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    env = dict(
+        os.environ,
+        PYTHONUNBUFFERED="1",
+        CUDA_VISIBLE_DEVICES=args.gpu if args.gpu != "-1" else "",
+    )
+    for phase, command in (("train", train), ("evaluate", evaluate)):
+        print(f"[{phase.upper()}] {out}", flush=True)
+        with (out / f"{phase}.log").open("w", encoding="utf-8") as log:
+            log.write(shlex.join(command) + "\n")
+            log.flush()
+            subprocess.run(
+                command,
+                cwd=ROOT,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+    if read_result(out, manifest) is None:
+        raise RuntimeError(f"Missing/invalid result: {out}")
+
+
+def collect(args, cells, jobs):
+    args.result_root.mkdir(parents=True, exist_ok=True)
+    rows, values = [], {}
+    for key, runs in cells.items():
+        results = []
+        for run in runs:
+            out, manifest, *_ = jobs[run]
+            result = read_result(out, manifest)
+            rows.append(
+                {
+                    "table": key[0],
+                    "row": key[1],
+                    "column": key[2],
+                    **dataclasses.asdict(run),
+                    "status": "complete" if result is not None else "missing",
+                    "run_dir": str(out),
+                    **(result or {}),
+                }
+            )
+            results.append(result)
+        if all(r is not None for r in results):
+            keys = set.intersection(*(set(r) for r in results))
+            values[key] = {
+                k: sum(r[k] for r in results) / len(results)
+                for k in keys
+                if all(
+                    isinstance(r[k], (float, int)) and math.isfinite(r[k])
+                    for r in results
+                )
+            }
+    fields = list(dict.fromkeys(k for row in rows for k in row))
+    with (args.result_root / "results.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    def val(table, row, col, key="accuracy", pct=True):
+        x = values.get((table, row, col), {}).get(key)
+        if x is None:
+            return "--"
+        return f"{100 * x:.2f}\\%" if pct else f"{x:.4f}"
+
+    def tex_table(header, lines, align):
+        return (
+            "\n".join(
+                [
+                    r"\begin{tabular}{" + align + "}",
+                    r"\toprule",
+                    header + r" \\",
+                    r"\midrule",
+                    *lines,
+                    r"\bottomrule",
+                    r"\end{tabular}",
+                ]
+            )
+            + "\n"
+        )
+
+    def line(items):
+        return " & ".join(items) + r" \\"
+
+    tex = {}
+    header = "Configuration & " + " & ".join(DISPLAY)
+    tex["tcpaug"] = tex_table(
+        header,
+        [
+            line(
+                [r"Baseline (NoAug)" if a == "NoAug" else a]
+                + [val("tcpaug", a, d) for d in DATASETS]
+            )
+            for a in AUGS
+        ],
+        "lcccc",
+    )
+    vps = (*[f"fixed{i}" for i in range(1, 6)], "variable")
+    vp_names = [
+        r"Single ($P=1$)",
+        *[f"Fixed-{i} ($P={i}$)" for i in range(2, 6)],
+        r"Variable-$P$ (Ours)",
+    ]
+    tex["vp"] = tex_table(
+        header,
+        [
+            line([name] + [val("vp", v, d) for d in DATASETS])
+            for v, name in zip(vps, vp_names)
+        ],
+        "lcccc",
+    )
+    tex["component"] = tex_table(
+        "TCP-Aug & VP & FGUC & 5-shot & 10-shot & 20-shot",
+        [
+            line(
+                [r"$\checkmark$" if flag else "--" for flag in flags]
+                + [val("component", "".join(map(str, flags)), str(k)) for k in SHOTS]
+            )
+            for flags in COMPONENTS
+        ],
+        "cccccc",
+    )
+    cost_keys = (
+        "generator_params_M",
+        "cnn_params_M",
+        "cnn_macs_M_per_flow",
+        "training_gpu_hours",
+        "peak_eval_gpu_memory_GB",
+        "weight_gen_ms",
+        "cnn_infer_ms",
+    )
+    tex["cost"] = tex_table(
+        "Configuration & Generator (M) & CNN (M) & MACs (M/flow) & GPU-h & Peak GB & Gen. ms & Infer. ms",
+        [
+            line(
+                [f"$T={t}$"]
+                + [
+                    val("cost", str(t), "cost", key, False)
+                    if not (key == "training_gpu_hours" and args.gpu == "-1")
+                    else "--"
+                    for key in cost_keys
+                ]
+            )
+            for t in LENGTHS
+        ],
+        "lccccccc",
+    )
+    names = ("Random selection", "Shuffled fingerprint-guided", "Fingerprint-guided")
+    # A labeled-only baseline has no U dimension; display its actual result in one merged cell.
+    baseline = val("auxiliary", "Labeled-only", "baseline")
+    tex["auxiliary"] = tex_table(
+        "Selection Strategy & " + " & ".join(f"$U_{u}$" for u in US),
+        [line(["Labeled-only", r"\multicolumn{6}{c}{" + baseline + "}"])]
+        + [
+            line([name] + [val("auxiliary", aux, str(u)) for u in US])
+            for aux, name in zip(AUX, names)
+        ],
+        "lcccccc",
+    )
+    for name in args.tables:
+        (args.result_root / f"{name}.tex").write_text(tex[name], encoding="utf-8")
+    print(
+        f"[COLLECT] {len(values)}/{len(cells)} complete table cells: {args.result_root}",
+        flush=True,
+    )
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--tables", nargs="+", choices=TABLES, default=list(TABLES))
+    p.add_argument("--datasets", nargs="+", choices=DATASETS, default=list(DATASETS))
+    p.add_argument("--data-root", type=Path, default=ROOT / "data")
+    p.add_argument("--cache-root", type=Path, default=ROOT / "data")
+    p.add_argument("--result-root", type=Path, default=ROOT / "results/paper_ablation")
+    p.add_argument("--paths-config", type=Path)
+    p.add_argument("--python", default=sys.executable)
+    p.add_argument("--gpu", default="0", help="One CUDA device; -1 for CPU smoke runs")
+    p.add_argument("--n-way", type=int, default=7)
+    p.add_argument(
+        "--k", type=int, default=5, help="K for TCP-Aug, VP, cost and auxiliary tables"
+    )
+    p.add_argument("--q", type=int, default=15, help="query flows per class")
+    p.add_argument("--height", type=int, default=3)
+    p.add_argument("--seq-len", type=int, default=30)
+    p.add_argument("--full-aug", choices=AUGS[1:], default="SimAll")
+    p.add_argument("--full-u", type=int, choices=US, default=3)
+    p.add_argument("--train-steps", type=int, default=60000)
+    p.add_argument("--save-every", type=int, default=1000)
+    p.add_argument("--lr", type=float, default=5e-4)
+    p.add_argument("--push-start", type=int, default=7500)
+    p.add_argument("--push-freq", type=int, default=1000)
+    p.add_argument("--push-warmup", type=int, default=3000)
+    p.add_argument("--push-last-steps", type=int, default=2000)
+    p.add_argument("--eval-episodes", type=int, default=1024)
+    p.add_argument("--profile-episodes", type=int, default=100)
+    p.add_argument("--profile-warmup", type=int, default=20)
+    p.add_argument(
+        "--samples-per-label",
+        type=int,
+        default=0,
+        help="0 means all eligible original flows",
+    )
+    p.add_argument("--drop-seq-len", type=int, default=3)
+    p.add_argument("--simulation-seeds", default="2000,2026")
+    p.add_argument("--simulation-samples", type=int, default=6)
+    p.add_argument("--train-fraction", type=float, default=0.8)
+    p.add_argument("--split-seed", type=int, default=2026)
+    p.add_argument("--sampling-seed", type=int, default=2026)
+    p.add_argument("--seeds", nargs="+", type=int, default=[2026])
+    p.add_argument("--eval-seed", type=int, default=2027)
+    p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--collect-only", action="store_true")
+    return p
+
+
+def main():
+    p = parser()
+    args = p.parse_args()
+    if args.gpu != "-1" and not args.gpu.isdigit():
+        p.error("Use a single GPU index or -1")
+    if (
+        min(
+            args.k,
+            args.q,
+            args.train_steps,
+            args.push_freq,
+            args.eval_episodes,
+            args.n_way,
+            args.profile_episodes,
+            args.save_every,
+        )
+        <= 0
+        or not 0 < args.train_fraction < 1
+        or not 2 <= args.height <= 15
+        or not 2 <= args.seq_len <= 256
+        or not 2 <= args.drop_seq_len <= 256
+        or args.n_way < 2
+    ):
+        p.error("Invalid experiment sizes or train fraction")
+    if min(args.seeds) < 0 or len(set(args.seeds)) != len(args.seeds):
+        p.error("Seeds must be unique and nonnegative")
+    for name in ("data_root", "cache_root", "result_root"):
+        setattr(args, name, getattr(args, name).expanduser().resolve())
+    cfg = read_config(args.paths_config)
+    cells = plan(args)
+    version = code_hash()
+    jobs = {r: job(args, cfg, r, version) for rs in cells.values() for r in rs}
+    if not cells:
+        p.error("No experiments match --tables/--datasets")
+    print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
+    if args.dry_run:
+        for out, _, tr, ev in jobs.values():
+            print(f"\n# {out}\n{shlex.join(tr)}\n{shlex.join(ev)}")
+        return
+    try:
+        if not args.collect_only:
+            for run, spec in jobs.items():
+                execute(args, cfg, run, spec)
+    finally:
+        collect(args, cells, jobs)
+
+
+if __name__ == "__main__":
+    main()

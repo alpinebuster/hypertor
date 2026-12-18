@@ -333,6 +333,8 @@ flags.DEFINE_bool(
     False,
     "If set, use PyTorch DistributedDataParallel for multi-GPU training.",
 )
+flags.DEFINE_integer("experiment_seed", 2026, "Training RNG seed.")
+flags.DEFINE_bool("require_cuda", False, "Fail rather than silently fall back to CPU.")
 flags.DEFINE_bool("use_darkflow", True, "If enabled, utilizes DarkFlow features.")
 
 from hypertor import pcap_flags as _pcap_flags

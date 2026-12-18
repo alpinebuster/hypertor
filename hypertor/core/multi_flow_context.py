@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import random
 from pathlib import Path
 from typing import Optional
 
@@ -105,6 +106,7 @@ def build_batch_providers(
     dataset_config,
     test_dataset_config,
     *,
+    test_numpy_arr=None,
     enabled=False,
     train_path="",
     test_path="",
@@ -113,12 +115,14 @@ def build_batch_providers(
     pretrain_shared_feature=False,
 ):
     """Construct providers once; the disabled branch performs no auxiliary I/O."""
+    if test_numpy_arr is None:
+        test_numpy_arr = numpy_arr
     if not enabled:
         train_cfg = dataclasses.replace(dataset_config, num_unlabeled_per_class=0)
         test_cfg = dataclasses.replace(test_dataset_config, num_unlabeled_per_class=0)
         return (
             lambda: train_lib.make_dataset(numpy_arr, model_config, train_cfg),
-            lambda: train_lib.make_dataset(numpy_arr, model_config, test_cfg),
+            lambda: train_lib.make_dataset(test_numpy_arr, model_config, test_cfg),
         )
 
     if dataset_config.dataset_name.lower() not in {"sc", "self-built"}:
@@ -153,9 +157,10 @@ def build_batch_providers(
             Path(test_path).expanduser().resolve()
             == Path(train_path).expanduser().resolve()
         ):
-            logging.warning(
-                "[UNLABELED] Train/test context directory is identical; verify the split before reporting results"
-            )
+            if not train_cfg.pcap_train_fraction:
+                logging.warning(
+                    "[UNLABELED] Train/test context directory is identical; verify the split before reporting results"
+                )
         test_pool = load_context(
             test_cfg, test_path, model_config.flows_shape, label_map=test_label_map
         )
@@ -173,17 +178,60 @@ def build_batch_providers(
         count if test_pool is not None else 0,
     )
 
-    def provider(cfg, pool):
+    def provider(arr, cfg, pool):
         # Copy only the episode-size config; keep all live model/prototype settings intact
         labeled_model_cfg = dataclasses.replace(
             model_config, num_transformer_samples=labeled_count
         )
-        batch = train_lib.make_dataset(numpy_arr, labeled_model_cfg, cfg)
+        batch = train_lib.make_dataset(arr, labeled_model_cfg, cfg)
         if pool is None:
             return dataclasses.replace(batch, real_class_min=None, real_class_max=None)
 
         return append_context(batch, pool, n, count, cfg)
 
-    return lambda: provider(train_cfg, train_pool), lambda: provider(
-        test_cfg, test_pool
+    return lambda: provider(numpy_arr, train_cfg, train_pool), lambda: provider(
+        test_numpy_arr, test_cfg, test_pool
     )
+
+
+def evaluation_provider(
+    arr, model_config, cfg, path, label_map="", *, context_seed=2027
+):
+    """Use real auxiliary flows in evaluation, never masked labeled examples."""
+    u = cfg.num_unlabeled_per_class
+    labeled = _validate_enabled(model_config, cfg, u)
+    cfg = dataclasses.replace(cfg, num_unlabeled_per_class=0)
+    labeled_cfg = dataclasses.replace(model_config, num_transformer_samples=labeled)
+    count = model_config.num_labels * u
+    pool = (
+        load_context(cfg, path, model_config.flows_shape, label_map=label_map)
+        if path
+        else None
+    )
+    if pool is not None and len(pool) < count:
+        raise ValueError(
+            f"Evaluation needs {count} auxiliary rows; available={len(pool)}"
+        )
+
+    # Context sampling must not advance the labeled episode RNGs.
+    context_rng = np.random.default_rng(context_seed)
+
+    def provider():
+        batch = train_lib.make_dataset(arr, labeled_cfg, cfg)
+        if pool is None:
+            return dataclasses.replace(batch, real_class_min=None, real_class_max=None)
+        py_state, np_state = random.getstate(), np.random.get_state()
+        torch_state = torch.get_rng_state()
+        seed = int(context_rng.integers(0, 2**32 - 1))
+
+        try:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.random.default_generator.manual_seed(seed)
+            return append_context(batch, pool, model_config.num_labels, count, cfg)
+        finally:
+            random.setstate(py_state)
+            np.random.set_state(np_state)
+            torch.set_rng_state(torch_state)
+
+    return provider

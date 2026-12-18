@@ -1,20 +1,13 @@
-"""Meta training binary.
-
-# N way K shots
-for each Episode:
-    Sample N Classes
-
-    for each Class -> Sample K support samples + Q query samples:
-        Compute prototype from support samples
-        Classify query
-        Compute loss and update
-"""
+"""Meta training binary."""
 
 import os
 import functools
 from typing import cast, Optional
 import time
 import json
+import dataclasses
+import random
+import numpy as np
 
 from absl import app, flags, logging
 
@@ -69,6 +62,7 @@ def make_train_config():
     return common.TrainConfig(
         train_steps=FLAGS.train_steps,
         steps_between_saves=FLAGS.steps_between_saves,
+        monitor_test=not bool(FLAGS.pcap_train_fraction),
     )
 
 
@@ -153,8 +147,13 @@ def make_layerwise_model_config():
         l2_reg_weight=FLAGS.l2_reg_weight,
         logits_feature_extractor=FLAGS.logits_feature_extractor,
         shared_head_weight=common_flags.SHARED_HEAD_WEIGHT.value,
+        use_shared_head=(
+            common_flags.PRETRAIN_SHARED_FEATURE.value
+            or common_flags.SHARED_HEAD_WEIGHT.value > 0
+        ),
         use_darkflow=FLAGS.use_darkflow,
         use_variable_proto=FLAGS.use_variable_proto,
+        prototype_activation_func=FLAGS.prototype_activation_func,
         use_prior_proto=FLAGS.use_prior_proto,
         use_l_mask=FLAGS.use_l_mask,
         use_class_specific=FLAGS.use_class_specific,
@@ -186,6 +185,8 @@ def make_dataset_config(dataset_spec=""):
         ),
         num_samples_per_label=FLAGS.samples_per_label,
         pcap_options=pcap_flags.options(),
+        pcap_train_fraction=FLAGS.pcap_train_fraction,
+        pcap_split_seed=FLAGS.pcap_split_seed,
     )
 
 
@@ -202,7 +203,7 @@ def make_test_dataset_config(dataset_spec=""):
     return common_ht.DatasetConfig(
         dataset_name=dataset,
         use_label_subset=label_set,
-        ds_split=FLAGS.test_split,
+        ds_split="test" if FLAGS.pcap_train_fraction else FLAGS.test_split,
         tcp_aug_config=tor.make_tcp_augmentation_config(),
         smooth_probability=_default(
             FLAGS.test_smooth_probability, FLAGS.smooth_probability
@@ -220,6 +221,8 @@ def make_test_dataset_config(dataset_spec=""):
         ),
         num_samples_per_label=FLAGS.samples_per_label,
         pcap_options=pcap_flags.options(),
+        pcap_train_fraction=FLAGS.pcap_train_fraction,
+        pcap_split_seed=FLAGS.pcap_split_seed,
     )
 
 
@@ -370,18 +373,35 @@ def train(
         flows_shape=model_config.flows_shape,
     )
 
-    train_batch_provider, test_batch_provider = multi_flow_context.build_batch_providers(
-        numpy_arr,
-        model_config,
-        dataset_config,
-        test_dataset_config,
-        enabled=FLAGS.use_unlabeled,
-        train_path=FLAGS.data_unlabeled_pcap_dir,
-        test_path=FLAGS.test_unlabeled_pcap_dir,
-        train_label_map=FLAGS.unlabeled_pcap_label_map,
-        test_label_map=FLAGS.test_unlabeled_pcap_label_map,
-        pretrain_shared_feature=common_flags.PRETRAIN_SHARED_FEATURE.value,
+    test_numpy_arr = (
+        train_lib.make_numpy_array(
+            data_config=test_dataset_config,
+            batch_size=model_config.num_transformer_samples,
+            flows_shape=model_config.flows_shape,
+        )
+        if dataset_config.pcap_train_fraction
+        else numpy_arr
     )
+    train_batch_provider, test_batch_provider = (
+        multi_flow_context.build_batch_providers(
+            numpy_arr,
+            model_config,
+            dataset_config,
+            test_dataset_config,
+            test_numpy_arr=test_numpy_arr,
+            enabled=FLAGS.use_unlabeled,
+            train_path=FLAGS.data_unlabeled_pcap_dir,
+            test_path=FLAGS.test_unlabeled_pcap_dir,
+            train_label_map=FLAGS.unlabeled_pcap_label_map,
+            test_label_map=FLAGS.test_unlabeled_pcap_label_map,
+            pretrain_shared_feature=common_flags.PRETRAIN_SHARED_FEATURE.value,
+        )
+    )
+
+    # Exclude PCAP parsing, cache construction and auxiliary loading from training cost.
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    training_started = time.perf_counter()
 
     # Variable prototype
     vp_state = restore_variable_proto(model_config)
@@ -490,6 +510,13 @@ def train(
             )
         state = create_model(**_args)
 
+        if model_config.use_variable_proto:
+            state.vp_state = common_vp.VariableProtoState(
+                step_updated=step_updated,
+                prototype_shape=prototype_shape,
+                prototype_class_identity=prototype_class_identity,
+                prototype_ids_per_class=prototype_ids_per_class,
+            )
         # This will update the values of state
         restored = common.init_training(state, updating_vp)
         if not restored:
@@ -519,10 +546,7 @@ def train(
                     "Check the checkpoint and train_log_dir."
                 )
             counts = prototype_class_identity.sum(dim=0)
-            if (
-                counts.numel() != num_classes
-                or not torch.all(counts == expected_p)
-            ):
+            if counts.numel() != num_classes or not torch.all(counts == expected_p):
                 raise ValueError(
                     f"Fixed-{expected_p} requires exactly "
                     f"{expected_p} prototypes per class, "
@@ -530,21 +554,14 @@ def train(
                 )
             for c in range(num_classes):
                 if len(prototype_ids_per_class.get(c, [])) != expected_p:
-                    raise ValueError(
-                        f"Invalid prototype IDs for class {c}."
-                    )
+                    raise ValueError(f"Invalid prototype IDs for class {c}.")
             logging.info(
                 f"Fixed prototype allocation: "
                 f"{expected_p} prototypes per class, "
                 f"{expected_total} prototypes in total."
             )
 
-            state.vp_state = common_vp.VariableProtoState(
-                step_updated=step_updated,
-                prototype_shape=prototype_shape,
-                prototype_class_identity=prototype_class_identity,
-                prototype_ids_per_class=prototype_ids_per_class,
-            )
+        if model_config.use_variable_proto:
             layer_filter_sizes, layer_strides, layer_paddings = state.model.conv_info()
             proto_layer_rf_info = compute_proto_layer_rf_info(
                 input_size=model_config.flows_shape,
@@ -578,6 +595,11 @@ def train(
         del state
         torch.cuda.empty_cache()
 
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+    return time.perf_counter() - training_started
+
 
 def main(argv):
     # The command-line parameters have been parsed by absl.
@@ -585,7 +607,11 @@ def main(argv):
         del argv
 
     if FLAGS.use_ddp:
-        util.setup_ddp()
+        util.setup_ddp(base_seed=FLAGS.experiment_seed)
+    else:
+        random.seed(FLAGS.experiment_seed)
+        np.random.seed(FLAGS.experiment_seed)
+        torch.manual_seed(FLAGS.experiment_seed)
     if not FLAGS.use_ddp or dist.get_rank() == 0:
         logging.info(f"FLAGS: {FLAGS.flag_values_dict()}")
 
@@ -594,13 +620,17 @@ def main(argv):
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
+    if FLAGS.require_cuda and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is required for this run, but no CUDA device is available"
+        )
     util.print_gpu_detailed_info()
 
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     train_start_time = time.perf_counter()
 
-    train(
+    model_training_seconds = train(
         train_config=make_train_config(),
         optimizer_config=make_optimizer_config(),
         dataset_config=make_dataset_config(),
@@ -619,10 +649,11 @@ def main(argv):
     if rank == 0:
         gpu_count = world_size if torch.cuda.is_available() else 0
         training_cost = {
-            "training_seconds": train_elapsed_seconds,
-            "training_hours": (train_elapsed_seconds / 3600),
+            "training_seconds": model_training_seconds,
+            "training_hours": (model_training_seconds / 3600),
+            "end_to_end_seconds": train_elapsed_seconds,
             "num_gpus": gpu_count,
-            "training_gpu_hours": (train_elapsed_seconds * gpu_count / 3600),
+            "training_gpu_hours": (model_training_seconds * gpu_count / 3600),
         }
         cost_path = os.path.join(
             FLAGS.train_log_dir,

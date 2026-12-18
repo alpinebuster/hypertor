@@ -58,6 +58,8 @@ flags.DEFINE_enum(
 flags.DEFINE_integer(
     "pcap_sampling_seed", 2026, "Local RNG seed for selecting original flows per class."
 )
+flags.DEFINE_float("pcap_train_fraction", 0.0, "Original-flow training fraction; 0 keeps the legacy pool.")
+flags.DEFINE_integer("pcap_split_seed", 2026, "Seed for the stratified original-flow split.")
 
 
 def options() -> dict:

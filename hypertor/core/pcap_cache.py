@@ -1236,6 +1236,30 @@ def _load_view(path: Path, identity: str, target: int, *, unlabeled: bool = Fals
         return None
 
 
+def split_flow_references(selected, fraction, seed):
+    """Same class-stratified original-flow split as the baseline adapters."""
+    if not 0 < fraction < 1 or seed < 0:
+        raise ValueError("Require 0 < pcap_train_fraction < 1 and nonnegative seed")
+
+    train, test = {}, {}
+    for label, refs in sorted(selected.items()):
+        if len(refs) < 2:
+            raise ValueError(
+                f"Class {label}: need at least two original flows to split"
+            )
+        rng = np.random.default_rng(
+            np.random.SeedSequence(
+                [seed, len(CLASS_NAMES) if label == UNLABELED_ID else label]
+            )
+        )
+        order = rng.permutation(len(refs))
+        n = min(max(int(len(refs) * fraction), 1), len(refs) - 1)
+        train[label] = [refs[int(i)] for i in np.sort(order[:n])]
+        test[label] = [refs[int(i)] for i in np.sort(order[n:])]
+
+    return train, test
+
+
 def load_pcap_dataset(
     data_config, flows_shape: tuple[int, int]
 ) -> dict[int, np.ndarray]:
@@ -1243,13 +1267,30 @@ def load_pcap_dataset(
 
     Changing augmentation/seed/sample count reuses raw caches. Changing the raw
     prefix cap/timeout/parser implementation invalidates raw caches as required.
-    All classes are loaded, not only train labels, matching the `train()`
-    function's reuse of `numpy_arr` for train and test task providers.
+    With pcap_train_fraction > 0, split selected original references before
+    augmentation; held-out test is always unaugmented. With zero, preserve the
+    legacy single-pool behavior. Dataset overview counts describe the full
+    selected population; split_statistics describes this particular view.
     """
     from hypertor.aug.tcp import tor
 
     options = PcapOptions(**(getattr(data_config, "pcap_options", None) or {}))
     augmentation = data_config.tcp_aug_config
+    fraction = getattr(data_config, "pcap_train_fraction", 0.0)
+    split_seed = getattr(data_config, "pcap_split_seed", 2026)
+    split = data_config.ds_split if fraction else "all"
+    if fraction and (
+        not 0 < fraction < 1 or split not in {"train", "test"} or split_seed < 0
+    ):
+        raise ValueError("Invalid PCAP train/test split configuration")
+    if augmentation is not None and split == "test":
+        augmentation = dataclasses.replace(
+            augmentation,
+            simulate_nagle=False,
+            simulate_packet_shift=False,
+            simulate_packet_loss=False,
+            simulate_packet_duplication=False,
+        )
     if augmentation is None:
         raise ValueError("tcp_aug_config is required for direct PCAP loading")
     if options.unlabeled and (
@@ -1347,6 +1388,9 @@ def load_pcap_dataset(
         "pcap_options": dataclasses.asdict(options),
         "tcp_augmentation": dataclasses.asdict(augmentation),
         "num_samples_per_label": data_config.num_samples_per_label,
+        "split": split,
+        "train_fraction": fraction,
+        "split_seed": split_seed,
     }
     identity = _digest(signature)
     view_path = cache / "views" / (identity + ".npz")
@@ -1388,6 +1432,22 @@ def load_pcap_dataset(
                     include_udp=options.include_udp,
                     flow_mode=options.flow_mode,
                 )
+                split_selected = selected
+                if fraction:
+                    train_refs, test_refs = split_flow_references(
+                        selected, fraction, split_seed
+                    )
+                    split_selected = train_refs if split == "train" else test_refs
+                    statistics["split_statistics"] = {
+                        "split": split,
+                        "train_fraction": fraction,
+                        "split_seed": split_seed,
+                        "class_counts": {
+                            str(label): len(refs)
+                            for label, refs in split_selected.items()
+                        },
+                        "base_flows": sum(map(len, split_selected.values())),
+                    }
                 # Publish extraction statistics before augmentation begins
                 if _inventory(root, options) != records:
                     raise RuntimeError(
@@ -1410,7 +1470,7 @@ def load_pcap_dataset(
                 )
 
                 output, provenance, counts = _build_arrays(
-                    selected, augmentation, tor.TCPSequenceSimulator
+                    split_selected, augmentation, tor.TCPSequenceSimulator
                 )
                 if _inventory(root, options) != records:
                     raise RuntimeError(
@@ -1522,7 +1582,9 @@ def validate_episode(data_config, model_config, data) -> None:
         )
 
     sizes = [model_config.num_transformer_samples, model_config.num_cnn_samples]
-    if not data_config.balanced_batches:
+    if not data_config.balanced_batches or getattr(
+        data_config, "pcap_train_fraction", 0
+    ):
         sizes = [sum(sizes)]
     required = max(
         (size + model_config.num_labels - 1) // model_config.num_labels

@@ -243,6 +243,32 @@ class TaskGenerator:
             use_labels = use_labels[:]  # type: ignore
             np.random.shuffle(use_labels)
 
+        if self.data_config.pcap_train_fraction and len(batch_sizes) > 1:
+            # Draw one set of distinct rows per class, then partition it into
+            # support and query. Independent draws can reuse support as query.
+            plans = [
+                list(self._sample_random_labels(use_labels, size, same_labels=True))
+                for size in batch_sizes
+            ]
+            output = [([], [], []) for _ in plans]
+            for c, (label, _) in enumerate(plans[0]):
+                sizes = [plan[c][1] for plan in plans]
+                indices = np.random.choice(
+                    len(self.data[label]), sum(sizes), replace=False
+                )
+                offset = 0
+                for (samples, labels, classes), size, unlabeled in zip(
+                    output, sizes, num_unlabeled_per_class
+                ):
+                    samples.append(self.data[label][indices[offset : offset + size]])
+                    y = np.full(size, c)
+                    y[:unlabeled] = self.num_labels
+                    labels.append(y)
+                    classes.append(np.full(size, label))
+                    offset += size
+
+            return output
+
         for batch_size, unlabeled in zip(batch_sizes, num_unlabeled_per_class):
             # Using the same labelset in all batches.
             label_generator = functools.partial(

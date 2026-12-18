@@ -49,6 +49,10 @@ class DatasetConfig:
 
     augment_individually: bool = False
     pcap_options: dict = dataclasses.field(default_factory=dict)
+    # Zero preserves the historical unsplit pool. Positive values split raw
+    # flow references before augmentation (same split for all TCP strategies).
+    pcap_train_fraction: float = 0.0
+    pcap_split_seed: int = 2026
 
 
 @dataclasses.dataclass
@@ -169,6 +173,7 @@ class LayerwiseModelConfig(ModelConfig):
     skip_last_nonlinearity: bool = False
     l2_reg_weight: Optional[float] = None
     shared_head_weight: float = 0.0
+    use_shared_head: bool = True
 
     # -- Additional weight generation parameters
 

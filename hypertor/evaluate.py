@@ -3,6 +3,7 @@
 import functools
 import os
 import json
+import random
 
 from typing import Optional, Callable
 
@@ -21,6 +22,7 @@ from hypertor.core import evaluation_lib as eval_lib
 from hypertor.core import layerwise
 from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import util
+from hypertor.core import train_lib, multi_flow_context
 
 FLAGS = flags.FLAGS
 DS_PRESETS = {
@@ -114,11 +116,16 @@ def run_evaluation(
         # Continuously monitor the training directory.
         # Once there is a new checkpoint, load it and conduct an evaluation.
         # This is an "online evaluation" mechanism
-        checkpoint = eval_lib.wait_for_new_checkpoint(
-            FLAGS.train_log_dir,
-            last_checkpoint,
-            sleep_seconds=SECONDS_SLEEP,
-        )
+        if FLAGS.eval_once:
+            checkpoint = util.latest_checkpoint(FLAGS.train_log_dir)
+            if not checkpoint:
+                raise FileNotFoundError(f"No checkpoint in {FLAGS.train_log_dir}")
+        else:
+            checkpoint = eval_lib.wait_for_new_checkpoint(
+                FLAGS.train_log_dir,
+                last_checkpoint,
+                sleep_seconds=SECONDS_SLEEP,
+            )
         last_checkpoint = checkpoint
         logging.info(f"Evaluating checkpoint: {checkpoint}...")
 
@@ -128,7 +135,7 @@ def run_evaluation(
         batch_provider, _ = info
         dataset = batch_provider()
         # Variable prototype
-        vp_state = train.restore_variable_proto(model_config)
+        vp_state = train.restore_variable_proto(model_config, checkpoint=checkpoint)
         if vp_state:
             num_prototypes = vp_state.prototype_shape[0]
             prototype_shape = vp_state.prototype_shape
@@ -188,8 +195,14 @@ def run_evaluation(
         #  Transformer => Weight Generator
         #  CNN         => Temporarily generated model (without persistent parameters)
         ckpt = torch.load(checkpoint, map_location="cpu")
-        global_step = int(ckpt.get("global_step", 0))
-        model.load_state_dict(ckpt["model"], strict=False)
+        global_step = int(ckpt.get("global_step", 0)) + int(ckpt.get("step_updated", 0))
+        if FLAGS.eval_once and (
+            global_step < FLAGS.train_steps or ckpt.get("vp_pending_expansion")
+        ):
+            raise RuntimeError(
+                f"Checkpoint is not final: {checkpoint}, step={global_step}"
+            )
+        model.load_state_dict(ckpt["model"], strict=FLAGS.eval_once)
         model.eval()
 
         add_scalar = functools.partial(
@@ -197,7 +210,27 @@ def run_evaluation(
             global_step=global_step,
             writer_name=SUMMARY_SUBFOLDER,
         )
+        results = {
+            "checkpoint": checkpoint,
+            "global_step": global_step,
+            "eval_seed": FLAGS.eval_seed,
+            "num_tasks": FLAGS.num_task_evals,
+            "num_eval_batches": FLAGS.num_eval_batches,
+            "datasets": {},
+            "prototypes_per_class": (
+                [
+                    len(prototype_ids_per_class[i])
+                    for i in range(model_config.num_labels)
+                ]
+                if model_config.use_variable_proto
+                else None
+            ),
+        }
         for name, info in dataset_info.items():
+            # Model initialization and training RNG must not change evaluation episodes.
+            random.seed(FLAGS.eval_seed)
+            np.random.seed(FLAGS.eval_seed)
+            torch.manual_seed(FLAGS.eval_seed)
             logging.info(
                 f"\nEvaluating dataset {name}, {info} at step {global_step}/{FLAGS.train_steps}"
             )
@@ -209,6 +242,11 @@ def run_evaluation(
                 eval_config=eval_config,
             )
             add_scalar(f"eval_accuracy/{name}", float(np.mean(accs)))
+            results["datasets"][name] = {
+                "accuracy": float(np.mean(accs)),
+                "episode_accuracy_std": float(np.std(accs)),
+                "task_accuracies": accs,
+            }
 
             # Only profile the final checkpoint on the test dataset.
             if FLAGS.profile_cost and name == "test":
@@ -244,8 +282,16 @@ def run_evaluation(
                 with open(cost_path, "w", encoding="utf-8") as f:
                     json.dump(cost, f, indent=4)
                 logging.info(f"Cost profiling saved to {cost_path}")
+                results["datasets"][name]["cost"] = {
+                    key: value if np.isfinite(value) else None
+                    for key, value in cost.items()
+                }
 
-        if FLAGS.profile_cost or global_step >= FLAGS.train_steps:
+        summary_writer.flush()
+        if FLAGS.eval_once:
+            with open(os.path.join(ss_dir, "results.json"), "w", encoding="utf-8") as f:
+                json.dump(results, f, indent=2, allow_nan=False)
+        if FLAGS.eval_once or global_step >= FLAGS.train_steps:
             break
         global_step += 1
 
@@ -273,10 +319,36 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
         num_task_evals=FLAGS.num_task_evals,
         num_eval_batches=FLAGS.num_eval_batches if not is_metadataset else 1,
     )
-    dataset_info = {
-        name: eval_lib.dataset_with_custom_labels(model_config, config)
-        for name, config in dataset_configs.items()
-    }
+    if FLAGS.eval_once and FLAGS.data_pcap_dir:
+        if FLAGS.pcap_train_fraction and FLAGS.num_eval_batches != 1:
+            raise ValueError(
+                "Flow-disjoint evaluation requires one query batch per task"
+            )
+        config = dataset_configs["test"]
+        arr = train_lib.make_numpy_array(
+            config, model_config.num_transformer_samples, model_config.flows_shape
+        )
+        if FLAGS.use_unlabeled:
+            provider = multi_flow_context.evaluation_provider(
+                arr,
+                model_config,
+                config,
+                FLAGS.test_unlabeled_pcap_dir,
+                FLAGS.test_unlabeled_pcap_label_map,
+                context_seed=FLAGS.eval_seed,
+            )
+        else:
+            provider = lambda: train_lib.make_dataset(arr, model_config, config)
+        dataset_info = {"test": (provider, None)}
+    elif FLAGS.use_unlabeled:
+        raise ValueError("Use --eval_once for actual auxiliary-flow evaluation")
+    elif FLAGS.pcap_train_fraction:
+        raise ValueError("Use --eval_once for flow-disjoint evaluation")
+    else:
+        dataset_info = {
+            name: eval_lib.dataset_with_custom_labels(model_config, config)
+            for name, config in dataset_configs.items()
+        }
     run_evaluation(
         model_config=model_config,
         eval_config=eval_config,
@@ -299,6 +371,10 @@ def main(argv):
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
+    if FLAGS.require_cuda and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is required for this run, but no CUDA device is available"
+        )
     util.print_gpu_detailed_info()
 
     FLAGS.samples_cnn = FLAGS.eval_batch_size

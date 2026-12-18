@@ -464,7 +464,7 @@ def make_numpy_array(
     assert output is not None, (
         f"Dataset {data_config.dataset_name} not found and no cache available."
     )
-    if data_config.shuffle_labels_seed > 0:
+    if not data_config.pcap_path and data_config.shuffle_labels_seed > 0:
         keys = list(output.keys())
         orig_keys = keys[:]
         random.seed(data_config.shuffle_labels_seed)

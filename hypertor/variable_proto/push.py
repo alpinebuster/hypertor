@@ -77,7 +77,7 @@ def _update_prototypes_on_batch(
         search_batch = search_batch_input
 
     with torch.no_grad():
-        search_batch = search_batch.cuda()
+        search_batch = search_batch.to(proto_layer.prototype_vectors.device)
         (
             protoL_input_torch,  # x: (batch_size, channel_size, Hf, Wf)
             proto_dist_torch,  # distances -> (batch_size, num_prototypes, Hf-Hp+1, Wf-Wp+1)
@@ -180,7 +180,7 @@ def _update_prototypes_on_batch(
             # Get the receptive field boundary of the patch that generates the representation
             protoL_rf_info = proto_layer.proto_layer_rf_info
             rf_prototype_j = compute_rf_prototype(
-                search_batch.size(2),
+                (search_batch.size(2), search_batch.size(3)),
                 batch_argmin_proto_dist_j,
                 protoL_rf_info,
             )
@@ -237,8 +237,8 @@ def _update_prototypes_on_batch(
                     rescaled_act_img_j = upsampled_act_img_j - np.amin(
                         upsampled_act_img_j
                     )
-                    rescaled_act_img_j = rescaled_act_img_j / np.amax(
-                        rescaled_act_img_j
+                    rescaled_act_img_j = rescaled_act_img_j / max(
+                        float(np.amax(rescaled_act_img_j)), 1e-12
                     )
                     heatmap = cv2.applyColorMap(  # type: ignore
                         src=np.uint8(255 * rescaled_act_img_j),  # type: ignore
@@ -343,7 +343,7 @@ def push_prototypes(
 
     num_classes = proto_layer.num_classes
 
-    for push_iter in range(0, num_classes, search_batch_size):
+    for push_iter in range(0, search_batch_size, search_batch_size):
         cnn_samples = data.cnn_samples[push_iter : push_iter + search_batch_size]
         cnn_labels = data.cnn_labels[push_iter : push_iter + search_batch_size]
         # `start_index_of_search_batch` keeps track of the index of the sample assigned to serve as prototype
@@ -394,7 +394,11 @@ def push_prototypes(
     prototype_update = np.reshape(global_min_fmap_patches, tuple(prototype_shape))
     assert proto_layer.prototype_vectors is not None
     proto_layer.prototype_vectors.data.copy_(
-        torch.tensor(prototype_update, dtype=torch.float32).cuda()
+        torch.as_tensor(
+            prototype_update,
+            device=proto_layer.prototype_vectors.device,
+            dtype=proto_layer.prototype_vectors.dtype,
+        )
     )
 
     update_kurt = False
@@ -421,7 +425,10 @@ def push_prototypes(
                 output[j, i] = val
 
         # Avg across all samples [n_class]
-        output_class = np.mean(output, axis=0)
+        labels = data.cnn_labels.detach().cpu().numpy()
+        output_class = np.array(
+            [output[labels == c, c].mean() for c in range(num_classes)]
+        )
 
         # Compute Kurtosis
         kurt = kurtosis(output_class)
@@ -461,7 +468,7 @@ def push_prototypes(
                     dim=0,
                 )
 
-            update_kurt = True
+            update_kurt = bool(indices_classes)
             (
                 update_prototype_shape,
                 update_prototype_class_identity,
@@ -476,10 +483,11 @@ def push_prototypes(
             )
 
             # Export
-            np.save(
-                os.path.join(proto_epoch_dir, "prototype_class_identity.npy"),  # type: ignore
-                update_prototype_class_identity,
-            )
+            if proto_epoch_dir is not None:
+                np.save(
+                    os.path.join(proto_epoch_dir, "prototype_class_identity.npy"),
+                    update_prototype_class_identity,
+                )
 
     end = time.time()
     logging.info(

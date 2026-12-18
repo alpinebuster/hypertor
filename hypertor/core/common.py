@@ -38,6 +38,7 @@ class TrainConfig:
     steps_between_saves: int = 1000
     small_summaries_every: int = 100
     large_summaries_every: int = 500
+    monitor_test: bool = True
 
 
 @dataclasses.dataclass
@@ -58,6 +59,7 @@ class TrainState:
 
     checkpoint_dir: str = "logs"
     checkpoint_suffix: str = "model"
+    vp_pending_expansion: bool = False
 
     summary_writer: Optional[util.MultiFileWriter] = None
     small_summaries: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -117,6 +119,7 @@ class TrainState:
                 "prototype_shape": self.vp_state.prototype_shape,
                 "prototype_class_identity": self.vp_state.prototype_class_identity.cpu(),
                 "prototype_ids_per_class": self.vp_state.prototype_ids_per_class,
+                "vp_pending_expansion": self.vp_pending_expansion,
             }
 
         torch.save(
@@ -136,6 +139,25 @@ class TrainState:
             path,
         )
 
+    def load_expanded_model(self, old):
+        """Keep unchanged parameters and the old prefix of enlarged tensors.
+
+        The new prototype slots keep their fresh initialization. Optimizer
+        moments are reset because the parameter topology changed.
+        """
+        new = self.model.state_dict()
+        for name, dst in new.items():
+            src = old.get(name)
+            if src is None:
+                continue
+            if src.shape == dst.shape:
+                new[name] = src
+            elif src.ndim == dst.ndim and all(a <= b for a, b in zip(src.shape, dst.shape)):
+                dst = dst.clone()
+                dst[tuple(slice(0, n) for n in src.shape)] = src
+                new[name] = dst
+        self.model.load_state_dict(new, strict=True)
+
     def load_latest(self) -> tuple[bool, str]:
         ckpt_path = util.latest_checkpoint(self.checkpoint_dir)
         if not ckpt_path:
@@ -144,6 +166,11 @@ class TrainState:
         data = torch.load(ckpt_path, map_location="cpu")
 
         assert not isinstance(self.model, DDP)
+        if data.get("vp_pending_expansion"):
+            self.load_expanded_model(data["model"])
+            self.global_step = 0
+            return True, str(ckpt_path)
+
         self.model.load_state_dict(data["model"], strict=False)
         self.optimizer.load_state_dict(data["optimizer"])
         if self.scheduler is not None:
@@ -427,7 +454,7 @@ def _calculate_loss(
                 #       ↓
                 # (num_prototypes, batch_size)
                 p_layer.prototype_class_identity[:, current_batch.cnn_labels.cpu()]
-            ).cuda()
+            ).to(min_distances.device)
             # The larger the score in the similarity style, the better,
             # so the distance must be reversed
             inverted_distances, _ = torch.max(
@@ -465,7 +492,7 @@ def _calculate_loss(
                 # Preserve the connections of the prototype to **correct** categories (without punishing)
                 #
                 # p_class_identity -> [num_prototypes, num_classes] -> [num_classes, num_prototypes]
-                l2_mask = 1 - torch.t(p_class_identity).cuda()
+                l2_mask = 1 - torch.t(p_class_identity).to(min_distances.device)
                 # last_linear_weight -> [num_prototypes, num_classes] -> [num_classes, num_prototypes]
                 l22 = (last_layer.last_linear_weight.t() * l2_mask).norm(p=2)
             else:
@@ -582,11 +609,23 @@ def train(
         for name, param in state.model.named_parameters():
             logging.info(f"{name}, device: {param.device}, grad: {param.grad is None}")
     state.model.dataset.to(device)
+    # Restore optimizer moments after moving the model to the target device.
+    opt_state = state.optimizer.state_dict()
+    sched_state = state.scheduler.state_dict() if state.scheduler is not None else None
     state.optimizer, state.scheduler = util.make_optimizer(
-        train_config,
-        default_optimizer_config,
-        state.model,
+        train_config, default_optimizer_config, state.model,
     )
+    state.optimizer.load_state_dict(opt_state)
+    if sched_state is not None:
+        state.scheduler.load_state_dict(sched_state)
+    if state.vp_state is not None and state.global_step == 0 and state.vp_state.step_updated:
+        # A rebuilt VP model uses fresh moments but retains the global LR progress.
+        epoch = state.vp_state.step_updated
+        state.scheduler.last_epoch = epoch
+        lrs = [base * fn(epoch) for base, fn in zip(state.scheduler.base_lrs, state.scheduler.lr_lambdas)]
+        for group, lr in zip(state.optimizer.param_groups, lrs):
+            group["lr"] = lr
+        state.scheduler._last_lr = lrs
 
     # DDP
     if FLAGS.use_ddp:
@@ -623,7 +662,7 @@ def train(
     p_ids_per_class = None
 
     starting_time = time.time()
-    while state.global_step <= train_config.train_steps - step_updated:
+    while state.global_step < train_config.train_steps - step_updated:
         if state.vp_state is not None:
             writer_name = f"train-{step_updated}"
         else:
@@ -643,10 +682,11 @@ def train(
         )
 
         train_batch = batch_provider[0]()
-        test_batch = batch_provider[1]()
+        test_batch = batch_provider[1]() if train_config.monitor_test else None
 
         train_batch.to(device)
-        test_batch.to(device)
+        if test_batch is not None:
+            test_batch.to(device)
 
         unwrapped_model = util.unwrap_model(state.model)
         unwrapped_model = cast("layerwise.LayerwiseModel", unwrapped_model)
@@ -671,7 +711,7 @@ def train(
             state.small_summaries["accuracy/shared_head_accuracy"] = shared_head_acc
         else:
             if model_config.use_variable_proto:
-                if state.global_step >= variable_proto_config.push_warmup_steps:
+                if state.global_step + step_updated >= variable_proto_config.push_warmup_steps:
                     unwrapped_model.joint()
                 else:
                     unwrapped_model.warm()
@@ -728,16 +768,21 @@ def train(
         assert state.scheduler is not None
         state.scheduler.step()
 
-        # Push prototype
+        state.global_step += 1  # completed main optimizer updates in this stage
+        total_step = step_updated + state.global_step
+        # Push on the global schedule, not a reset local step after expansion.
         if model_config.use_variable_proto:
-            push_epochs = [
-                i
-                for i in range(train_config.train_steps)
-                if i % variable_proto_config.push_freq == 0
-            ]
-            if (state.global_step >= variable_proto_config.push_start) and (
-                state.global_step in push_epochs
-            ):
+            if (total_step >= variable_proto_config.push_start
+                and total_step < train_config.train_steps
+                and total_step % variable_proto_config.push_freq == 0):
+                # Refresh cached query distances after the optimizer update.
+                unwrapped_model.joint()
+                state.model.eval()
+                with torch.no_grad():
+                    state.model(train_batch.transformer_samples, train_batch.transformer_labels,
+                                train_batch.cnn_samples, mask=train_batch.transformer_masks,
+                                deterministic_inference=False)
+                                
                 assert state.vp_state is not None
                 (
                     update_kurt,
@@ -772,6 +817,8 @@ def train(
                     state.vp_state.prototype_class_identity = p_class_identity
                     state.vp_state.prototype_ids_per_class = p_ids_per_class
 
+                    state.vp_pending_expansion = True
+                    state.global_step = 0
                     state.save()
                     break
 
@@ -783,6 +830,11 @@ def train(
                 assert last_layer.last_linear_weight is not None
                 if p_layer.prototype_activation_func != "linear":
                     unwrapped_model.last_only()
+                    previous_grad = [(p, p.requires_grad) for p in unwrapped_model.parameters()]
+                    for p, _ in previous_grad:
+                        p.requires_grad_(False)
+                    for p in last_layer.generator.parameters():
+                        p.requires_grad_(True)
 
                     for i in range(1, variable_proto_config.push_last_steps + 1):
                         logging.info(f"Last Only Iteration: {i}")
@@ -823,9 +875,14 @@ def train(
                         state.optimizer.zero_grad()
                         lastp_total_loss.backward()
                         state.optimizer.step()
+                    for p, requires_grad in previous_grad:
+                        p.requires_grad_(requires_grad)
 
-        # Test accuracy
-        if not common_flags.PRETRAIN_SHARED_FEATURE.value:
+        # Test always uses the final joint architecture, not the push-only stage.
+        if model_config.use_variable_proto:
+            unwrapped_model.joint()
+        # Never inspect held-out evaluation accuracy during paper training.
+        if test_batch is not None and not common_flags.PRETRAIN_SHARED_FEATURE.value:
             state.model.eval()
             with torch.no_grad():
                 test_predictions = state.model(
@@ -838,7 +895,7 @@ def train(
             test_pred_labels = torch.argmax(test_predictions, dim=-1)
             test_accuracy = (
                 test_pred_labels == test_batch.cnn_labels
-            ).float().sum() / train_batch.cnn_labels.numel()
+            ).float().mean()
             state.small_summaries["accuracy/test_accuracy"] = test_accuracy
 
         if (state.global_step - start_step) % 100 == 1 and (
@@ -862,8 +919,6 @@ def train(
             add_scalars_ddp(state.small_summaries)
         if state.global_step % train_config.large_summaries_every == 0:
             add_scalars_ddp(state.large_summaries)
-
-        state.global_step += 1
 
     if not update_kurt:
         # Final save
@@ -889,7 +944,10 @@ def init_training(state: TrainState, updating_vp: bool = False) -> bool:
         state.summary_writer = util.MultiFileWriter(state.checkpoint_dir)
 
     if updating_vp:
-        # Skip loading model state when updating variable prototype
+        # Load the pending transition checkpoint into the expanded topology.
+        restored, _ = state.load_latest()
+        if not restored:
+            raise RuntimeError("Missing VP expansion checkpoint")
         return True
 
     restored, ckpt_path = state.load_latest()

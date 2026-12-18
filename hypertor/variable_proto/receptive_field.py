@@ -66,10 +66,9 @@ def _compute_layer_rf_info(
         assert n_out == math.floor((n_in - l_filter_size + pad) / l_stride) + 1
         assert pad == (n_out - 1) * l_stride - n_in + l_filter_size
     elif isinstance(l_padding, str) and l_padding.lower() == "valid":
-        n_out = math.ceil(float(n_in - l_filter_size + 1) / float(l_stride))
         pad = 0
-        assert n_out == math.floor((n_in - l_filter_size + pad) / l_stride) + 1
-        assert pad == (n_out - 1) * l_stride - n_in + l_filter_size
+        # Valid pooling/convolution can leave unused trailing pixels.
+        n_out = math.floor((n_in - l_filter_size) / l_stride) + 1
     else:
         # `layer_padding` is an int that is the amount of padding on one side
         assert isinstance(l_padding, int)
@@ -90,7 +89,7 @@ def compute_proto_layer_rf_info(
     layer_filter_sizes: list[tuple[int, int]],
     layer_strides: list[tuple[int, int]],
     layer_paddings: list[tuple[str, str]],
-    prototype_kernel_size: int,
+    prototype_kernel_size: Union[int, tuple[int, int]],
 ) -> dict[str, float]:
     assert len(layer_filter_sizes) == len(layer_strides)
     assert len(layer_filter_sizes) == len(layer_paddings)
@@ -158,7 +157,7 @@ def compute_proto_layer_rf_info(
 
 
 def _compute_rf_protoL_at_spatial_location(
-    size: int,
+    size: Union[int, tuple[int, int]],
     height_index: int,
     width_index: int,
     protoL_rf_info: dict[str, float],
@@ -189,11 +188,12 @@ def _compute_rf_protoL_at_spatial_location(
     center_h = start_h + height_index * j_h
     center_w = start_w + width_index * j_w
 
+    height, width = (size, size) if isinstance(size, int) else size
     rf_start_height_index = max(int(center_h - (r_h / 2)), 0)
-    rf_end_height_index = min(int(center_h + (r_h / 2)), size)
+    rf_end_height_index = min(int(center_h + (r_h / 2)), height)
 
     rf_start_width_index = max(int(center_w - (r_w / 2)), 0)
-    rf_end_width_index = min(int(center_w + (r_w / 2)), size)
+    rf_end_width_index = min(int(center_w + (r_w / 2)), width)
 
     return [
         rf_start_height_index,
@@ -204,7 +204,7 @@ def _compute_rf_protoL_at_spatial_location(
 
 
 def compute_rf_prototype(
-    size: int,
+    size: Union[int, tuple[int, int]],
     prototype_patch_index: list,
     protoL_rf_info: dict[str, float],
 ) -> list:

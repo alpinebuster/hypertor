@@ -524,8 +524,8 @@ class BaseCNNLayer(nn.Module):
         """Creates a layer using a feature extractor and a Transformer."""
         if not self.initialized:
             self._setup(input_tensor)
-            self.enable_weight_generation = enable_weight_generation
             self.initialized = True
+        self.enable_weight_generation = enable_weight_generation
 
         if not self.enable_weight_generation:
             return None
@@ -559,6 +559,9 @@ class BaseCNNLayer(nn.Module):
 
         # 2) If does not generate, registered in the back to the layer parameters (such as the self.weight/self.bias/self.bn)
         if built_weights is None:
+            # Effective kernels are episode-local, never fallback to a previous graph.
+            if isinstance(self, ConvLayer) and short_name in {"kernel", "bias"}:
+                return None
             if hasattr(self, short_name):
                 return getattr(self, short_name)
             return None
@@ -840,8 +843,9 @@ class ConvLayer(BaseCNNLayer):
                 bias = self.default_bias
             else:
                 bias = nn.Parameter(torch.zeros(inputs.shape[1]))
-        self.kernel = kernel
-        self.bias = bias
+        # These are transient references, not additional registered Parameters.
+        object.__setattr__(self, "kernel", kernel)
+        object.__setattr__(self, "bias", bias)
 
         # conv
         if self.padding == "same":
@@ -1141,7 +1145,7 @@ class VariableProtoLayer(BaseCNNLayer):
         else:
             p_vectors = self.prototype_vectors
         self.cached_prototype_vectors = p_vectors.detach().clone()
-        self.used_prototype_vectors = p_vectors
+        object.__setattr__(self, "used_prototype_vectors", p_vectors)
 
         # (batch_size, channel_size, Hf, Wf)
         #                  ↓
@@ -1302,7 +1306,7 @@ class LogitsLayer(BaseCNNLayer):
         W = selected_weights["kernel"]
         B = selected_weights["bias"]
 
-        if W is not None and B is not None:
+        if W is not None:
             # input:  [B, in_features]
             # weight: [out_features, in_features]
             return F.linear(dropout_tensor, weight=W.t(), bias=B)
@@ -1404,7 +1408,7 @@ class FlattenLogitsLayer(LogitsLayer):
         W = selected_weights["kernel"]
         B = selected_weights["bias"]
 
-        if W is not None and B is not None:
+        if W is not None:
             # input:  [B, in_features]
             # weight: [out_features, in_features]
             return F.linear(dropout_tensor, weight=W.t(), bias=B)
@@ -1546,7 +1550,8 @@ class LayerwiseModel(nn.Module):
         self.dataset = dataset
 
         if (
-            model_config.shared_features_dim is not None
+            model_config.use_shared_head
+            and model_config.shared_features_dim is not None
             and dataset.real_class_min is not None
             and dataset.real_class_max is not None
         ):
@@ -1601,6 +1606,11 @@ class LayerwiseModel(nn.Module):
             self.layer_kernel_sizes.append((layer.kernel_size, layer.kernel_size))
             self.layer_strides.append((layer.stride, layer.stride))
             self.layer_paddings.append((layer.padding, layer.padding))
+            if layer.maxpool_size is not None:
+                size = layer.maxpool_size
+                self.layer_kernel_sizes.append((size, size))
+                self.layer_strides.append((size, size))
+                self.layer_paddings.append(("valid", "valid"))
 
     def _train(
         self,
@@ -1666,6 +1676,10 @@ class LayerwiseModel(nn.Module):
             # Just to make Pylance 100% happy!!!
             layer = cast(BaseCNNLayer, layer)
 
+            # Restore requires_grad before generating weights after a stage change.
+            if self.model_config.use_variable_proto:
+                for p in layer.generator.parameters():
+                    p.requires_grad_(do_gen_weights)
             # cnn_builder
             weight_blocks = layer.create(
                 input_tensor=inputs,
@@ -1684,8 +1698,8 @@ class LayerwiseModel(nn.Module):
                 weight_blocks=weight_blocks,
                 separate_bn_variables=self.separate_bn_variables,
             )
-            # cnn_builder_heads
-            if layer.head is not None:
+            # Intermediate heads are only needed for head-supervised warmup.
+            if self.model_config.train_heads and layer.head is not None:
                 head_blocks = layer.head.create(
                     input_tensor=inputs,
                     labels=labels,
@@ -1705,7 +1719,7 @@ class LayerwiseModel(nn.Module):
         ):
             shared_head_loss, shared_head_acc = self.shared_head(
                 shared_features,
-                self.dataset.transformer_real_classes,
+                self.dataset.transformer_real_classes.to(shared_features.device),
             )
             self.shared_head_outputs["loss"] = shared_head_loss
             self.shared_head_outputs["accuracy"] = shared_head_acc
@@ -1745,7 +1759,7 @@ class LayerwiseModel(nn.Module):
 
             # cnn_builder_heads
             head = None
-            if layer.head is not None:
+            if self.model_config.train_heads and layer.head is not None:
                 head = layer.head.apply(
                     inputs,
                     weight_blocks=weight_blocks.head_weight_blocks[layer.name],
