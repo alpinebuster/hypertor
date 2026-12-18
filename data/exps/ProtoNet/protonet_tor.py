@@ -312,7 +312,8 @@ def load_split_data(args):
         selected, args.train_fraction, args.split_seed
     )
     train_aug = build_tcp_augmentation(args, args.tcp_aug)
-    test_aug_enabled = args.tcp_aug and not args.clean_test
+    # Strict protocol: Test Support and Query are always original, unaugmented flows.
+    test_aug_enabled = False
     test_aug = build_tcp_augmentation(args, test_aug_enabled)
 
     try:
@@ -320,7 +321,7 @@ def load_split_data(args):
     except OSError:
         simulator_hash = "unavailable"
     signature = {
-        "schema": "protonet-single-pool-flow-split",
+        "schema": "protonet-single-pool-flow-split-train-only-aug-clean-test-v2",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -371,6 +372,13 @@ def load_split_data(args):
                 )
                 if set(train_arrays) != set(test_arrays):
                     raise ValueError("Train/test extraction produced different classes")
+                if any(
+                    int(count.get("augmented", 0)) != 0
+                    for count in test_aug_counts.values()
+                ):
+                    raise RuntimeError(
+                        "Clean Test invariant violated: HyperTor generated augmented Test samples"
+                    )
                 train_data = {
                     int(label): np.asarray(
                         array[:, :, : args.height, :], dtype=np.float32
@@ -420,6 +428,12 @@ def load_split_data(args):
     train_data, test_data, split_stats = _shuffle_class_ids(
         train_data, test_data, split_stats, args.shuffle_labels_seed
     )
+    for label, array in test_data.items():
+        row = split_stats[str(label)]
+        if int(row.get("test_augmented_samples", -1)) != 0:
+            raise RuntimeError(f"Clean Test invariant violated for class {label}: augmented samples in cache")
+        if len(array) != int(row["test_flows"]):
+            raise RuntimeError(f"Clean Test invariant violated for class {label}: array rows do not equal original Test flows")
 
     def make_episode_config(augmentation):
         return DatasetConfig(
@@ -886,7 +900,11 @@ def main():
         train_labels=tr,
         test_labels=te,
         train_tcp_aug=args.tcp_aug,
-        test_tcp_aug=test_aug,
+        test_tcp_aug=False,
+        test_augmented_samples=0,
+        test_support_augmented=False,
+        test_query_augmented=False,
+        augmentation_protocol="train_only_aug_clean_support_clean_query",
         train_fraction=args.train_fraction,
         include_udp=bool(args.include_udp),
         split_seed=args.split_seed,

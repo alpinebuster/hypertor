@@ -56,7 +56,9 @@ def load_data(path):
         )
 
     if (
-        meta.get("schema") != 3
+        meta.get("schema") != 4
+        or meta.get("aug_variants") != 0
+        or meta.get("test_augmented_samples") != 0
         or meta.get("pool") != "test"
         or meta.get("split_protocol") != "hypertor_flow_level_class_stratified"
     ):
@@ -94,7 +96,9 @@ def load_data(path):
 
     m = len(y)
     if (
-        meta.get("schema") != 3
+        meta.get("schema") != 4
+        or meta.get("aug_variants") != 0
+        or meta.get("test_augmented_samples") != 0
         or meta["seq_len"] != 20
         or b.shape != (m, 1600)
         or b.dtype != np.uint8
@@ -102,6 +106,7 @@ def load_data(path):
         or t.shape != (m, 20)
         or sa.ndim != 3
         or sa.shape[0] != m
+        or sa.shape[1] != 0
         or sa.shape[2] != 20
         or sa.shape != ta.shape
         or ids.shape != (m,)
@@ -282,9 +287,11 @@ def logits(model, b, s, t):
     return model(b, s, t)["logits"]
 
 
-def run_episode(model, groups, initial, support, query, args, device, aug_seed):
+def run_episode(model, groups, initial, support, query, args, device):
     b, s, t, y, sa, ta = support
     qb, qs, qt, qy, _, _ = query
+    if sa is not None or ta is not None:
+        raise RuntimeError("Clean Test invariant violated: Support contains augmented views")
     # Include restore, fresh head, optimizer construction, and all support-only updates
     model.zero_grad(set_to_none=True)
     sync(device)
@@ -297,24 +304,14 @@ def run_episode(model, groups, initial, support, query, args, device, aug_seed):
     model.train()
 
     optimizer = torch.optim.AdamW(groups(), lr=args.ft_lr)
-    gen = torch.Generator(device=device).manual_seed(aug_seed)
     micro = args.ft_batch_size
     ns = len(y)
     for step in range(args.ft_steps):
         optimizer.zero_grad(set_to_none=True)
-        # Both arms see exactly the same number of labeled base flows and optimizer updates
-        if args.tcp_aug:
-            variant = torch.randint(sa.shape[1], (ns,), generator=gen, device=device)
-            rows = torch.arange(ns, device=device)
-            use = torch.rand(ns, generator=gen, device=device) < args.aug_probability
-            ss = torch.where(use[:, None], sa[rows, variant], s)
-            tt = torch.where(use[:, None], ta[rows, variant], t)
-        else:
-            ss, tt = s, t
-
+        # Fine-tune only on original, unaugmented Test Support flows.
         for i in range(0, ns, micro):
             sl = slice(i, min(i + micro, ns))
-            z = logits(model, b[sl], ss[sl], tt[sl])
+            z = logits(model, b[sl], s[sl], t[sl])
             loss = (
                 F.cross_entropy(
                     z, y[sl], reduction="sum", label_smoothing=args.smoothing
@@ -389,8 +386,8 @@ def evaluate(data, args, model, groups, device):
     }
     if small:
         raise ValueError(f"Need {required} base flows per class; insufficient {small}")
-    if args.tcp_aug and not data["aug_sizes"].shape[1]:
-        raise ValueError("cache contains no TCP-Aug variants; rerun preparation")
+    if data["aug_sizes"].shape[1] != 0 or data["aug_intervals"].shape[1] != 0:
+        raise RuntimeError("Clean Test invariant violated: paired cache contains augmented views")
 
     initial = {k: v.detach().clone() for k, v in model.state_dict().items()}
     rows = []
@@ -412,10 +409,10 @@ def evaluate(data, args, model, groups, device):
                 np.random.SeedSequence([args.seed, phase, idx]).generate_state(1)[0]
             )
             seed_all(seed)
-            support = tensors(data, si, sy, device, include_aug=args.tcp_aug)
+            support = tensors(data, si, sy, device, include_aug=False)
             query = tensors(data, qi, qy, device)
             row = run_episode(
-                model, groups, initial, support, query, args, device, seed
+                model, groups, initial, support, query, args, device
             )
 
             if i >= 0:
@@ -461,7 +458,13 @@ def evaluate(data, args, model, groups, device):
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
-        tcp_aug=args.tcp_aug,
+        tcp_aug=False,
+        train_tcp_aug=None,  # external official checkpoint; pretraining augmentation is unknown here
+        test_tcp_aug=False,
+        test_augmented_samples=0,
+        test_support_augmented=False,
+        test_query_augmented=False,
+        augmentation_protocol="none_clean_support_clean_query_pretrained_checkpoint",
         include_udp=bool(data["meta"].get("include_udp", False)),
         protocol_counts=data["meta"].get("protocol_counts", {}),
         meta_model_params_m=None,
@@ -512,7 +515,6 @@ def evaluate(data, args, model, groups, device):
         sampling_protocol="disjoint"
         if args.disjoint
         else "independent_without_replacement",
-        augmentation_protocol="support_sequence_views_only_clean_query",
     )
     (outdir / "results.json").write_text(
         json.dumps(results, indent=2, allow_nan=False) + "\n"
@@ -592,6 +594,8 @@ def main():
         help="CPU synthetic reference only, no real Mamba",
     )
     a = p.parse_args()
+    if a.tcp_aug:
+        p.error("NetMamba+ adapter has no Train split; Test-time augmentation is disabled. Use a clean Test cache and omit --tcp-aug.")
 
     seed_all(a.seed)
     if (
@@ -620,7 +624,7 @@ def main():
         a.ft_steps = 2
         a.eval_episodes = 2
         a.warmup = 1
-        a.tcp_aug = True
+        a.tcp_aug = False
         a.log_every = 1
         labels = [0, 1, 2, 3, 5, 6, 7]
         a.n_way = 7
@@ -632,9 +636,9 @@ def main():
             "bytes": rng.integers(0, 256, (m, 1600), dtype=np.uint8),
             "sizes": rng.uniform(0, 1500, (m, 20)).astype("f"),
             "intervals": rng.uniform(0.5, 1, (m, 20)).astype("f"),
-            "aug_sizes": rng.uniform(0, 1500, (m, 2, 20)).astype("f"),
-            "aug_intervals": rng.uniform(0.5, 1, (m, 2, 20)).astype("f"),
-            "meta": {"size_key": "sizes", "seq_len": 20},
+            "aug_sizes": np.empty((m, 0, 20), dtype="f"),
+            "aug_intervals": np.empty((m, 0, 20), dtype="f"),
+            "meta": {"schema": 4, "pool": "test", "split_protocol": "synthetic_reference", "aug_variants": 0, "test_augmented_samples": 0, "size_key": "sizes", "seq_len": 20},
         }
 
         class Ref(nn.Module):

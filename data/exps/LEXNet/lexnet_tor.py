@@ -63,6 +63,19 @@ def signed_sizes(raw):
     return z
 
 
+def _flow_split_indices(count, label, train_fraction, seed):
+    """Deterministic class-stratified indices shared by cache build and split."""
+    if not 0.0 < train_fraction < 1.0:
+        raise ValueError("train_fraction must be strictly between 0 and 1")
+    if count < 2:
+        raise ValueError(f"class {label} needs at least two flows for train/test split")
+    rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(label)]))
+    order = rng.permutation(count)
+    n_train = int(np.floor(count * train_fraction))
+    n_train = min(max(n_train, 1), count - 1)
+    return np.sort(order[:n_train]), np.sort(order[n_train:])
+
+
 def load_pool(args, augment):
     """Load one labeled PCAP pool through HyperTor's raw-flow cache.
 
@@ -123,6 +136,8 @@ def load_pool(args, augment):
             dataclasses.asdict(options),
             dataclasses.asdict(cfg),
             args.samples_per_label,
+            args.train_fraction,
+            args.split_seed,
             args.aug_variants,
             args.aug_seed,
         ]
@@ -140,13 +155,18 @@ def load_pool(args, augment):
     data = {}
     for label, refs in selected.items():
         base, views = [], []
-        for db, identity, _ in refs:
+        train_idx, _ = _flow_split_indices(
+            len(refs), label, args.train_fraction, args.split_seed
+        )
+        train_flow_indices = set(train_idx.tolist())
+        for flow_index, (db, identity, _) in enumerate(refs):
             raw, protocol = pc._load_sequence_and_protocol(db, identity)
             base_row = signed_sizes(raw)
             base.append(base_row)
             v = []
             if sim is not None:
-                if int(protocol) == 6:
+                if flow_index in train_flow_indices and int(protocol) == 6:
+                    # Augmentation is generated only for original Train TCP flows.
                     for j in range(args.aug_variants):
                         seed = int(
                             pc._digest([args.aug_seed + j, db.stem, identity])[:8], 16
@@ -159,9 +179,9 @@ def load_pool(args, augment):
                                 f"Unexpected augmentation shape: {augmented.shape}"
                             )
                         v.append(signed_sizes(augmented))
-                elif int(protocol) == 17:
-                    # HyperTor TCP simulator must never be applied to UDP
-                    # Repeated clean views keep the fixed per-flow cache shape
+                elif int(protocol) in (6, 17):
+                    # Fixed-shape clean placeholders. Test placeholders are discarded
+                    # by split_pool; UDP is never passed to the TCP simulator.
                     v = [base_row.copy() for _ in range(args.aug_variants)]
                 else:
                     raise ValueError(f"Unsupported transport protocol {protocol}")
@@ -197,11 +217,7 @@ def load_pool(args, augment):
 
 
 def split_pool(data, train_fraction, seed):
-    """Stratified, deterministic split of extracted original flows per class.
-
-    The first dimension of `a` is aligned with `b`, so all augmentation views
-    generated from one original flow remain in that flow's split.
-    """
+    """Split original flows; retain views for Train and make Test view-free."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
 
@@ -214,19 +230,20 @@ def split_pool(data, train_fraction, seed):
                 f"class {label} needs at least two extracted flows for train/test split"
             )
 
-        rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(label)]))
-        order = rng.permutation(len(base))
-        n_train = int(np.floor(len(base) * train_fraction))
-        n_train = min(max(n_train, 1), len(base) - 1)
-        train_idx = np.sort(order[:n_train])
-        test_idx = np.sort(order[n_train:])
+        train_idx, test_idx = _flow_split_indices(
+            len(base), label, train_fraction, seed
+        )
 
         # Explicitly guard against accidental overlap if this logic is changed
         if np.intersect1d(train_idx, test_idx).size:
             raise RuntimeError(f"class {label}: train/test flow overlap")
 
         train[label] = (base[train_idx], views[train_idx])
-        test[label] = (base[test_idx], views[test_idx])
+        # Strict clean Test: no augmented view is retained for Support or Query.
+        test[label] = (
+            base[test_idx],
+            np.empty((len(test_idx), 0, T), dtype=np.float32),
+        )
         summary[str(label)] = {
             "total_flows": int(len(base)),
             "train_flows": int(len(train_idx)),
@@ -275,19 +292,6 @@ def draw_views(b, a, probability, rng):
         idx = np.flatnonzero(mask)
         if len(idx):
             x[idx] = a[idx, rng.integers(a.shape[1], size=len(idx))]
-    return x
-
-
-def draw_views_gpu(b, a, probability, rng):
-    x = b.clone()
-    if a.shape[1] and probability:
-        ids = np.flatnonzero(rng.random(len(b)) < probability)
-        if len(ids):
-            ii = torch.as_tensor(ids, device=b.device)
-            jj = torch.as_tensor(
-                rng.integers(a.shape[1], size=len(ids)), device=b.device
-            )
-            x[ii] = a[ii, jj]
     return x
 
 
@@ -698,7 +702,7 @@ def initialize_target_from_source(args, source_state, chosen_labels, n, device):
     return model, transfer_info
 
 
-def adapt(args, source_state, chosen_labels, n, sb, sa, sy, rng, device):
+def adapt(args, source_state, chosen_labels, n, sb, sy, device):
     model, transfer_info = initialize_target_from_source(
         args, source_state, chosen_labels, n, device
     )
@@ -710,7 +714,7 @@ def adapt(args, source_state, chosen_labels, n, sb, sa, sy, rng, device):
 
     for step in range(1, args.ft_steps + 1):
         stage(model, "joint")
-        update(model, opt, draw_views_gpu(sb, sa, args.aug_probability, rng), y)
+        update(model, opt, sb, y)
         if step == args.ft_steps or (
             args.ft_push_every and step % args.ft_push_every == 0
         ):
@@ -728,7 +732,7 @@ def adapt(args, source_state, chosen_labels, n, sb, sa, sy, rng, device):
 
     stage(model, "head")
     for _ in range(args.ft_head_steps):
-        update(model, opt, draw_views_gpu(sb, sa, args.aug_probability, rng), y)
+        update(model, opt, sb, y)
 
     # Remove stale gradients and optimizer state before query. Training peak includes them
     opt.zero_grad(set_to_none=True)
@@ -739,7 +743,7 @@ def adapt(args, source_state, chosen_labels, n, sb, sa, sy, rng, device):
 
 
 def evaluate(args, state, data, labels, n, device):
-    # Independent RNGs for task sampling, view selection, and model initialization
+    # Independent RNGs for task sampling and model initialization
     records = []
     for i in range(-args.warmup, args.eval_episodes):
         tag = 0 if i >= 0 else 1
@@ -747,30 +751,29 @@ def evaluate(args, state, data, labels, n, device):
         rng = np.random.default_rng(
             np.random.SeedSequence([args.eval_seed, tag, ep_index])
         )
-        vrng = np.random.default_rng(
-            np.random.SeedSequence([args.seed, tag, ep_index, 19])
-        )
         torch.manual_seed(
             int(np.random.SeedSequence([args.seed, tag, ep_index]).generate_state(1)[0])
         )
         sb, sa, sy, qb, qy, chosen_labels = episode(
             data, labels, n, args.k_shot, args.q_query, rng
         )
+        if sa.shape[1] != 0:
+            raise RuntimeError("Clean Test invariant violated: Support contains augmented views")
 
-        # Stage normalized support and query tensors before latency measurement
-        sb, sa, sy = tensor(sb, device), tensor(sa, device), tensor(sy, device)
+        # Stage clean Support and Query tensors before latency measurement
+        sb, sy = tensor(sb, device), tensor(sy, device)
         xq = tensor(qb, device)
         yq = tensor(qy, device)
         sync(device)
         reset_peak(device)
         start = time.perf_counter()
         model, transfer_info = adapt(
-            args, state, chosen_labels, n, sb, sa, sy, vrng, device
+            args, state, chosen_labels, n, sb, sy, device
         )
         sync(device)
         ad = (time.perf_counter() - start) * 1000
         am = peak(device)
-        del sb, sa, sy
+        del sb, sy
         reset_peak(device)
         start = time.perf_counter()
 
@@ -909,7 +912,12 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         device=str(device),
         gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         torch_version=torch.__version__,
-        augmentation_protocol="source_and_support_views_clean_query",
+        train_tcp_aug=bool(args.tcp_aug),
+        test_tcp_aug=False,
+        test_augmented_samples=0,
+        test_support_augmented=False,
+        test_query_augmented=False,
+        augmentation_protocol="source_train_only_aug_clean_support_clean_query",
         config=vars(args),
     )
 
@@ -1113,6 +1121,13 @@ def smoke(args, reference=False):
     args.warmup = 1
     args.batch_size = 16
     state, stats = source_train(args, data, labels, device)
+    clean_test_data = {
+        label: (
+            base,
+            np.empty((len(base), 0, 1, T, 2), dtype=np.float32),
+        )
+        for label, (base, _views) in data.items()
+    }
 
     before = {k: v.clone() for k, v in state["features"].items()}
     source_vectors_before = state["prototype_vectors"].clone()
@@ -1160,7 +1175,7 @@ def smoke(args, reference=False):
         assert probe_info["source_prototypes_transferred"] == 0
     del probe
 
-    rows = evaluate(args, state, data, labels, 7, device)
+    rows = evaluate(args, state, clean_test_data, labels, 7, device)
     assert all(torch.equal(before[k], v) for k, v in state["features"].items())
     assert torch.equal(source_vectors_before, state["prototype_vectors"])
     assert all(
@@ -1253,6 +1268,8 @@ def main():
     scalers = fit_scalers(raw_train, train_labels)
     train = normalized_pool({k: raw_train[k] for k in train_labels}, scalers)
     test = normalized_pool({k: raw_test[k] for k in test_labels}, scalers)
+    if any(test[k][1].shape[1] != 0 for k in test_labels):
+        raise RuntimeError("Clean Test invariant violated: Test contains augmentation views")
     if args.prepare_only:
         print(json.dumps({"data_split": split_stats}, indent=2))
         print("Data prepared")

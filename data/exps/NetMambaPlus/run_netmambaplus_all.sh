@@ -14,7 +14,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${CACHE_ROOT:=$DATA_ROOT}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
 : "${SHOTS:=5 10 20}"
-: "${AUGS:=no_aug aug}"
+: "${AUGS:=no_aug}"
 : "${SEEDS:=2026}"
 : "${HYPERTOR_PYTHON:=python}"
 : "${NETMAMBA_PYTHON:=python}"
@@ -22,7 +22,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=sizes}"
 : "${DEBIAS:=zero_ip_port}"
-: "${AUG_VARIANTS:=2}"
+: "${AUG_VARIANTS:=0}"
 : "${SAMPLES_PER_LABEL:=100}"
 : "${MIN_FLOW_PACKETS:=3}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
@@ -53,14 +53,14 @@ done
 for aug in $AUGS; do
     case "$aug" in
         no_aug) ;;
-        aug) [[ "$AUG_VARIANTS" =~ ^[0-9]+$ && "$AUG_VARIANTS" -gt 0 ]] || { echo "AUGS=aug requires AUG_VARIANTS > 0" >&2; exit 2; };;
+        aug) echo "NetMamba+ adapter has no Train split; Test-time augmentation is forbidden. Use AUGS=no_aug." >&2; exit 2;;
         *) echo "Unknown AUGS value: $aug" >&2; exit 2;;
     esac
 done
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); fi
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}"
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_udp${INCLUDE_UDP}_clean_support_query"
 for dataset in $DATASETS; do
     case "$dataset" in
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
@@ -76,8 +76,8 @@ for dataset in $DATASETS; do
     fi
     if [[ "$RECURSIVE" == 1 ]]; then prep_extra+=(--recursive); fi
     if [[ "$REBUILD_CACHE" == 1 ]]; then prep_extra+=(--rebuild-cache); fi
-    # Always ask the preparer to resolve the fingerprint; a validated cache hit
-    # does not replay raw PCAPs. Both augmentation arms use the exact same cache
+    # Always ask the preparer to resolve the clean Test cache fingerprint;
+    # a validated cache hit does not replay raw PCAPs.
     cache="$(PYTHONPATH="$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
         --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
         --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
@@ -91,8 +91,7 @@ for dataset in $DATASETS; do
     [[ -f "$cache" ]] || { echo "Preparation did not return a valid cache: $cache" >&2; exit 1; }
     for shot in $SHOTS; do
         for aug in $AUGS; do
-            extra=()
-            if [[ "$aug" == aug ]]; then extra+=(--tcp-aug); fi
+            extra=()  # Clean Support and Clean Query only; no Test-time Aug
             for seed in $SEEDS; do
                 PYTHONPATH="$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
                     --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" \

@@ -1037,6 +1037,12 @@ def summary(
         available_global_labels=labels,
         input_byte_length=BYTE_LEN,
         tcp_aug=None,
+        train_tcp_aug=None,  # external official checkpoint; pretraining augmentation is unknown here
+        test_tcp_aug=False,
+        test_augmented_samples=0,
+        test_support_augmented=False,
+        test_query_augmented=False,
+        augmentation_protocol="none_clean_support_clean_query_official_pretrained_checkpoint",
         meta_model_params_m=None,
         target_params_m=target,
         encoder_params_m=encoder,

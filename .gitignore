@@ -22,6 +22,7 @@ __pycache__
 *.tar
 *.out
 *.bak
+*.bak.*
 temp.*
 data/_traces/**/*.pth
 results

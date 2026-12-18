@@ -387,7 +387,9 @@ def read_valid_cache(path, key, manifest, args):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 3
+                meta.get("schema") != 4
+                or meta.get("aug_variants") != 0
+                or meta.get("test_augmented_samples") != 0
                 or meta.get("cache_key") != key
                 or meta.get("split_manifest") != manifest
                 or meta.get("pool") != "test"
@@ -509,7 +511,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-test-paired",
+        "schema": "netmambaplus-hypertor-test-paired-clean-only",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -536,7 +538,8 @@ def prepare(args):
             "length_definition": "native len(packet)",
         },
         "aug_config": dataclasses.asdict(aug_config) if aug_config else None,
-        "aug_variants": args.aug_variants,
+        "aug_variants": 0,
+        "test_augmentation": False,
         "aug_seed": args.aug_seed,
         "encoder_files": encoder_files,
         "simulator_sha256": pc._file_sha256(Path(tor.__file__)),
@@ -605,7 +608,7 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 3,
+            "schema": 4,
             "dataset": args.dataset,
             "pool": "test",
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -628,6 +631,9 @@ def prepare(args):
             "iat_unit": "seconds",
             "direction_definition": "HyperTor bidirectional endpoint origin",
             "byte_augmentation": False,
+            "aug_variants": 0,
+            "test_augmented_samples": 0,
+            "augmentation_protocol": "none_clean_support_clean_query",
             "byte_debias": args.debias,
             "include_udp": bool(args.include_udp),
             "protocol_counts": {
@@ -736,7 +742,7 @@ def main():
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)
-    p.add_argument("--aug-variants", type=int, default=2)
+    p.add_argument("--aug-variants", type=int, default=0, help="Must be 0: this adapter builds held-out Test data only")
     p.add_argument("--aug-seed", type=int, default=2000)
     for flag in ("nagle", "packet-shift", "packet-loss", "packet-duplication"):
         p.add_argument(
@@ -748,6 +754,8 @@ def main():
     p.add_argument("--max-rtt", type=float, default=0.011)
     p.add_argument("--mss", type=int, default=1460)
     a = p.parse_args()
+    if a.aug_variants != 0:
+        p.error("NetMamba+ preparation builds a Test-only cache; augmented Test views are forbidden (set --aug-variants 0)")
     if (
         not 0 < a.train_fraction < 1
         or min(
