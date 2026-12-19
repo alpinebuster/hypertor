@@ -33,6 +33,8 @@ SCRIPT="$HERE/metarocketc_tor.py"
 export CUDA_VISIBLE_DEVICES
 export NUMBA_NUM_THREADS="$NUMBA_THREADS"
 export PYTHONPATH="$HYPERTOR_ROOT:$METAROCKETC_ROOT:${PYTHONPATH:-}"
+source "$HERE/../_experiment_logging.sh"
+init_experiment_logging "$0" "$@"
 
 # Keep the experiment grid controlled by environment variables
 for arg in "$@"; do
@@ -95,7 +97,8 @@ for dataset in $DATASETS; do
       fi
 
       for seed in $SEEDS; do
-        "$PYTHON" "$SCRIPT" \
+        output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+        run_logged "$output_dir" "$PYTHON" "$SCRIPT" \
           --dataset "$dataset" \
           --data-pcap-dir "$data_pcap_dir" \
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
@@ -121,7 +124,7 @@ for dataset in $DATASETS; do
           --eval-seed 2027 \
           --numba-threads "$NUMBA_THREADS" \
           --device cuda:0 \
-          --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed" \
+          --output-dir "$output_dir" \
           "${include_udp_args[@]}" "${extra[@]}" "$@"
       done
     done

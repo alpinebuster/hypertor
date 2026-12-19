@@ -40,6 +40,8 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${LABEL_MAP_ROOT:=}"
 : "${CHECKPOINT:?Set CHECKPOINT to the official fuse3_mamba pre-training .pth file}"
 export CUDA_VISIBLE_DEVICES
+source "$HERE/../_experiment_logging.sh"
+init_experiment_logging "$0" "$@"
 
 [[ -f "$CHECKPOINT" ]] || { echo "Checkpoint not found: $CHECKPOINT" >&2; exit 1; }
 [[ -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]] || { echo "Not a HyperTor checkout: $HYPERTOR_ROOT" >&2; exit 1; }
@@ -83,7 +85,8 @@ for dataset in $DATASETS; do
     if [[ "$REBUILD_CACHE" == 1 ]]; then prep_extra+=(--rebuild-cache); fi
     # Always ask the preparer to resolve the clean Test cache fingerprint;
     # a validated cache hit does not replay raw PCAPs.
-    cache="$(PYTHONPATH="$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
+    prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset"
+    cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
         --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
         --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
         --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
@@ -94,17 +97,19 @@ for dataset in $DATASETS; do
         --fingerprint "$FINGERPRINT" --aug-variants "$AUG_VARIANTS" --aug-seed "$AUG_SEED" \
         --print-cache-path "${prep_extra[@]}")"
     [[ -f "$cache" ]] || { echo "Preparation did not return a valid cache: $cache" >&2; exit 1; }
+    echo "[CACHE] dataset=$dataset path=$cache"
     for shot in $SHOTS; do
         for aug in $AUGS; do
             extra=()  # Clean Support and Clean Query only; no Test-time Aug
             for seed in $SEEDS; do
-                PYTHONPATH="$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
+                output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+                run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
                     --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" \
                     --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
                     --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query 15 \
                     --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
                     --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 --device cuda:0 \
-                    --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed" \
+                    --output-dir "$output_dir" \
                     "${extra[@]}" "$@"
             done
         done

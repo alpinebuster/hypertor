@@ -11,6 +11,10 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import platform
+import socket
+import time
+from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASETS = ("cicdarknet", "tcub", "safesurf2025", "sc")
@@ -44,6 +48,193 @@ COMPONENTS = (
     (0, 1, 1),
     (1, 1, 1),
 )
+
+
+class Tee:
+    """Write console output to both the original stream and a log file."""
+
+    def __init__(self, console, logfile):
+        self.console = console
+        self.logfile = logfile
+
+    def write(self, value):
+        self.console.write(value)
+        self.logfile.write(value)
+        self.logfile.flush()
+        return len(value)
+
+    def flush(self):
+        self.console.flush()
+        self.logfile.flush()
+
+    def isatty(self):
+        return self.console.isatty()
+
+    @property
+    def encoding(self):
+        return getattr(self.console, "encoding", "utf-8")
+
+
+def start_batch_logging(args):
+    args.log_root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+    suffix = 0
+    while True:
+        tail = f"_{suffix}" if suffix else ""
+        log_path = args.log_root / f"run_experiments_{stamp}{tail}.log"
+        command_path = args.log_root / f"run_experiments_{stamp}{tail}.commands.txt"
+        if not log_path.exists() and not command_path.exists():
+            break
+        suffix += 1
+
+    handle = log_path.open("a", encoding="utf-8", buffering=1)
+    old_stdout, old_stderr = sys.stdout, sys.stderr
+    sys.stdout = Tee(old_stdout, handle)
+    sys.stderr = Tee(old_stderr, handle)
+
+    invocation = shlex.join([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    environment_lines = []
+    for name in (
+        "PATH",
+        "LD_LIBRARY_PATH",
+        "CUDA_HOME",
+        "CONDA_PREFIX",
+        "VIRTUAL_ENV",
+        "CUDA_VISIBLE_DEVICES",
+        "PYTHONPATH",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "CUBLAS_WORKSPACE_CONFIG",
+    ):
+        if name in os.environ:
+            environment_lines.append(f"export {name}={shlex.quote(os.environ[name])}")
+    command_path.write_text(
+        "HyperTor experiment launcher command:\n"
+        + invocation
+        + "\n\nRelevant environment:\n"
+        + ("\n".join(environment_lines) if environment_lines else "(none recorded)")
+        + "\n\nExpanded child commands are appended after the experiment plan is built.\n",
+        encoding="utf-8",
+    )
+    print(f"[LOG] batch log: {log_path}", flush=True)
+    print(f"[LOG] launcher command: {invocation}", flush=True)
+    print(f"[LOG] cwd={Path.cwd()} host={socket.gethostname()}", flush=True)
+    print(f"[LOG] python={sys.executable} version={platform.python_version()}", flush=True)
+    return handle, old_stdout, old_stderr, command_path
+
+
+def stop_batch_logging(context):
+    handle, old_stdout, old_stderr, _ = context
+    sys.stdout.flush()
+    sys.stderr.flush()
+    sys.stdout, sys.stderr = old_stdout, old_stderr
+    handle.close()
+
+
+def append_batch_commands(path, jobs):
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("\nExpanded train/evaluate commands (shell-quoted):\n")
+        for run, spec in jobs.items():
+            out, _, train, evaluate = spec
+            stream.write(f"\n# {out}\n")
+            stream.write("TRAIN: " + shlex.join(train) + "\n")
+            stream.write("EVALUATE: " + shlex.join(evaluate) + "\n")
+
+
+def write_run_commands(out, train, evaluate, env):
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"cd -- {shlex.quote(str(ROOT))}"]
+    for name in (
+        "PATH",
+        "LD_LIBRARY_PATH",
+        "CUDA_HOME",
+        "CONDA_PREFIX",
+        "VIRTUAL_ENV",
+        "PYTHONUNBUFFERED",
+        "CUDA_VISIBLE_DEVICES",
+        "PYTHONPATH",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "CUBLAS_WORKSPACE_CONFIG",
+    ):
+        if name in env:
+            lines.append(f"export {name}={shlex.quote(str(env[name]))}")
+    lines.extend(
+        [
+            "",
+            "# Training command",
+            shlex.join(train),
+            "",
+            "# Evaluation command",
+            shlex.join(evaluate),
+            "",
+        ]
+    )
+    path = out / "commands.sh"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def run_phase(phase, command, out, env):
+    phase_path = out / f"{phase}.log"
+    combined_path = out / "run.log"
+    command_line = shlex.join(command)
+    start = datetime.now().astimezone().isoformat(timespec="seconds")
+    started = time.monotonic()
+    header = f"\n[{start}] {phase.upper()} START\nCOMMAND: {command_line}\nCWD: {ROOT}\n"
+
+    with phase_path.open("w", encoding="utf-8") as phase_log, combined_path.open(
+        "a", encoding="utf-8"
+    ) as combined_log:
+        phase_log.write(header)
+        phase_log.flush()
+        combined_log.write(header)
+        combined_log.flush()
+        print(header, end="", flush=True)
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=ROOT,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            assert process.stdout is not None
+            for line in process.stdout:
+                phase_log.write(line)
+                phase_log.flush()
+                combined_log.write(line)
+                combined_log.flush()
+                sys.stdout.write(line)
+            return_code = process.wait()
+        except BaseException as exc:
+            failure = f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {phase.upper()} ERROR: {exc!r}\n"
+            phase_log.write(failure)
+            combined_log.write(failure)
+            phase_log.flush()
+            combined_log.flush()
+            print(failure, end="", flush=True)
+            raise
+
+        elapsed = time.monotonic() - started
+        footer = (
+            f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] "
+            f"{phase.upper()} FINISH exit_code={return_code} elapsed_seconds={elapsed:.3f}\n"
+        )
+        phase_log.write(footer)
+        combined_log.write(footer)
+        phase_log.flush()
+        combined_log.flush()
+        print(footer, end="", flush=True)
+
+    if return_code:
+        raise subprocess.CalledProcessError(return_code, command)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -342,21 +533,39 @@ def execute(args, cfg, run, spec):
         PYTHONUNBUFFERED="1",
         CUDA_VISIBLE_DEVICES=args.gpu if args.gpu != "-1" else "",
     )
-    for phase, command in (("train", train), ("evaluate", evaluate)):
-        print(f"[{phase.upper()}] {out}", flush=True)
-        with (out / f"{phase}.log").open("w", encoding="utf-8") as log:
-            log.write(shlex.join(command) + "\n")
-            log.flush()
-            subprocess.run(
-                command,
-                cwd=ROOT,
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=True,
+    commands_path = write_run_commands(out, train, evaluate, env)
+    metadata = {
+        "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "cwd": str(ROOT),
+        "host": socket.gethostname(),
+        "python": sys.executable,
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "cuda_visible_devices": env.get("CUDA_VISIBLE_DEVICES", ""),
+        "environment": {
+            name: env[name]
+            for name in (
+                "CUDA_VISIBLE_DEVICES",
+                "PYTHONPATH",
+                "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMBA_NUM_THREADS",
+                "CUBLAS_WORKSPACE_CONFIG",
             )
+            if name in env
+        },
+        "commands_file": str(commands_path),
+    }
+    (out / "run_metadata.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[RUN] {out}", flush=True)
+    run_phase("train", train, out, env)
+    run_phase("evaluate", evaluate, out, env)
     if read_result(out, manifest) is None:
         raise RuntimeError(f"Missing/invalid result: {out}")
+    with (out / "run.log").open("a", encoding="utf-8") as log:
+        log.write(f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] RUN COMPLETE\n")
 
 
 def collect(args, cells, jobs):
@@ -512,6 +721,11 @@ def parser():
     p.add_argument("--data-root", type=Path, default=ROOT / "data")
     p.add_argument("--cache-root", type=Path, default=ROOT / "data")
     p.add_argument("--result-root", type=Path, default=ROOT / "results/paper_ablation")
+    p.add_argument(
+        "--log-root",
+        type=Path,
+        help="Directory for the timestamped launcher log and expanded command list",
+    )
     p.add_argument("--paths-config", type=Path)
     p.add_argument("--python", default=sys.executable)
     p.add_argument("--gpu", default="0", help="One CUDA device; -1 for CPU smoke runs")
@@ -584,23 +798,35 @@ def main():
         p.error("Seeds must be unique and nonnegative")
     for name in ("data_root", "cache_root", "result_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
-    cfg = read_config(args.paths_config)
-    cells = plan(args)
-    version = code_hash()
-    jobs = {r: job(args, cfg, r, version) for rs in cells.values() for r in rs}
-    if not cells:
-        p.error("No experiments match --tables/--datasets")
-    print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
-    if args.dry_run:
-        for out, _, tr, ev in jobs.values():
-            print(f"\n# {out}\n{shlex.join(tr)}\n{shlex.join(ev)}")
-        return
+    args.log_root = (
+        args.log_root.expanduser().resolve()
+        if args.log_root
+        else (args.result_root / "_logs").resolve()
+    )
+
+    log_context = start_batch_logging(args)
     try:
-        if not args.collect_only:
-            for run, spec in jobs.items():
-                execute(args, cfg, run, spec)
+        cfg = read_config(args.paths_config)
+        cells = plan(args)
+        version = code_hash()
+        jobs = {r: job(args, cfg, r, version) for rs in cells.values() for r in rs}
+        if not cells:
+            p.error("No experiments match --tables/--datasets")
+        append_batch_commands(log_context[3], jobs)
+        print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
+        print(f"[LOG] expanded commands: {log_context[3]}", flush=True)
+        if args.dry_run:
+            for out, _, tr, ev in jobs.values():
+                print(f"\n# {out}\n{shlex.join(tr)}\n{shlex.join(ev)}")
+            return
+        try:
+            if not args.collect_only:
+                for run, spec in jobs.items():
+                    execute(args, cfg, run, spec)
+        finally:
+            collect(args, cells, jobs)
     finally:
-        collect(args, cells, jobs)
+        stop_batch_logging(log_context)
 
 
 if __name__ == "__main__":

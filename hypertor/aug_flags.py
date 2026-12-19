@@ -9,7 +9,7 @@ flags.DEFINE_bool(
     False,
     "Enable simulation of the Nagle algorithm, which aggregates small packets to reduce transmission overhead.",
 )
-# NOTE: Duplication already simulated in nagle
+# Retransmission-like duplicates are simulated separately from Nagle MSS segmentation.
 flags.DEFINE_bool(
     "simulate_packet_duplication",
     False,

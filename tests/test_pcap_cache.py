@@ -528,3 +528,12 @@ def test_sha256_detects_same_size_same_mtime_changes(setup_data):
     load(config)
     assert calls.count("tor-chat.pcap") == 2
     assert calls.count("tor-video.pcap") == 1
+
+
+def test_nagle_accepts_single_packet_minimum_flow(setup_data):
+    config, _ = setup_data
+    config.tcp_aug_config.simulate_nagle = True
+    config.tcp_aug_config.drop_seq_len = 1
+    output = load(config)
+    assert output[1].shape[1:] == (1, 15, 30)
+    assert np.isfinite(output[1]).all()

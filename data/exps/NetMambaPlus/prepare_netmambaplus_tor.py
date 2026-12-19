@@ -44,11 +44,7 @@ def augmented_sequence(raw, simulator, size_key, seed):
     random.seed(seed)
     np.random.seed(seed)
     try:
-        if raw.shape[1] < 2 and simulator.aug_config.simulate_nagle:
-            # Upstream Nagle assumes at least two packets. No synthetic packet is invented.
-            y = raw.copy()
-        else:
-            y = simulator.augment_tcp_sequence(raw)
+        y = simulator.augment_tcp_sequence(raw)
     finally:
         random.setstate(state)
         np.random.set_state(ns)

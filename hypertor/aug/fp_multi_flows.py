@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 import hypertor.aug.tcp as tcp_aug
-from hypertor.aug import darkflow
+from hypertor.aug import convert_darkflow_features as darkflow
 
 
 # %%
@@ -108,7 +108,7 @@ def _find_related_flows(
         candidate_df = candidate_df[candidate_df["norm_flow_key"] != row.norm_flow_key]
         _combined = pd.concat([base_df, candidate_df])
         _combined = _combined.drop_duplicates()
-        _combined = _combined.head(aug_config.num_flows)
+        _combined = _combined.head(aug_config.num_newold_flows)
         return _combined.reset_index(drop=True)
 
     level1 = fp_df[
@@ -116,7 +116,7 @@ def _find_related_flows(
         & (fp_df["tls_client_fp"] == row.tls_client_fp)
         & (fp_df["path_client_fp"] == row.path_client_fp)
     ]
-    if len(level1) >= aug_config.num_flows:
+    if len(level1) >= aug_config.num_newold_flows:
         return _attach_and_trim(level1)
 
     level2 = fp_df[
@@ -140,7 +140,7 @@ def _find_related_flows(
             )
         level2 = level2.sort_values("path_client_fp_1_diff")
 
-    if len(level2) >= aug_config.num_flows:
+    if len(level2) >= aug_config.num_newold_flows:
         return _attach_and_trim(level2)
 
     level3 = fp_df[
@@ -174,7 +174,7 @@ def _find_related_flows(
             ascending=[False, True],
         )
 
-    if len(level3) >= aug_config.num_flows:
+    if len(level3) >= aug_config.num_newold_flows:
         return _attach_and_trim(level3)
 
     level4 = fp_df[
@@ -199,18 +199,18 @@ def _find_related_flows(
             )
         level4 = level4.sort_values("path_client_fp_1_diff")
 
-    if len(level4) >= aug_config.num_flows:
+    if len(level4) >= aug_config.num_newold_flows:
         return _attach_and_trim(level4)
 
     combined = pd.concat([base_df, level4])
     combined = combined.drop_duplicates()
 
     # Padding
-    pad_count = aug_config.num_flows - len(combined)
+    pad_count = aug_config.num_newold_flows - len(combined)
     if pad_count > 0:
         pad_df = pd.DataFrame([row._asdict()] * pad_count)
         combined = pd.concat([combined, pad_df])
-    return combined.head(aug_config.num_flows).reset_index(drop=True)
+    return combined.head(aug_config.num_newold_flows).reset_index(drop=True)
 
 
 def build_flows(
@@ -220,7 +220,7 @@ def build_flows(
     all_cols,
     aug_config: "tcp_aug.TCPAugmentationConfig",
 ):
-    if aug_config.num_flows > 1:
+    if aug_config.num_newold_flows > 1:
         related_df = _find_related_flows(aug_config, fp_df, row)
     else:
         related_df = pd.DataFrame([row])  # To DataFrame
@@ -233,7 +233,7 @@ def build_flows(
     )  # [F, C, T]
 
     if X is not None:
-        F = aug_config.num_flows
+        F = aug_config.num_newold_flows
         if X.shape[0] < F:
             pad = np.zeros(
                 (F - X.shape[0], X.shape[1], X.shape[2]),
@@ -270,7 +270,7 @@ def build_dataset(
         if X is not None:
             all_data[cls_idx].append(X)
 
-    F = aug_config.num_flows
+    F = aug_config.num_newold_flows
     C = len(all_cols)
     T = aug_config.target_seq_len
 
@@ -454,7 +454,7 @@ def _exp_sc_darknet(aug_config: "tcp_aug.TCPAugmentationConfig", ratio):
     sim_name = get_sim_name(aug_config)
 
     file_name = (
-        f"sc_flows{aug_config.num_flows}"
+        f"sc_flows{aug_config.num_newold_flows}"
         f"_sim{sim_name}"
         f"_len{aug_config.target_seq_len}"
         f"_seed{aug_config.seed}_5d.npy"
@@ -465,7 +465,7 @@ def _exp_sc_darknet(aug_config: "tcp_aug.TCPAugmentationConfig", ratio):
     )
 
     file_name_max = (
-        f"sc_flows{aug_config.num_flows}"
+        f"sc_flows{aug_config.num_newold_flows}"
         f"_sim{sim_name}"
         f"_len{aug_config.target_seq_len}"
         f"_seed{aug_config.seed}_max_5d.npy"
@@ -484,7 +484,7 @@ def run_sc_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
         **sim_flags,
         target_seq_len=seq_len,
         drop_seq_len=3,
-        num_flows=num_flows,
+        num_newold_flows=num_flows,
         seed=seed,
         max_rate=maxrate,
     )

@@ -1317,8 +1317,6 @@ def load_pcap_dataset(
         )
     if augmentation.drop_seq_len > options.packet_limit:
         raise ValueError("drop_seq_len must not exceed pcap_packet_limit")
-    if augmentation.simulate_nagle and augmentation.drop_seq_len < 2:
-        raise ValueError("The existing Nagle simulator requires --drop_seq_len>=2")
     if augmentation.simulate_nagle and (
         augmentation.max_rtt <= 0 or augmentation.mss <= 0
     ):

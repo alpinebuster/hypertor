@@ -31,6 +31,8 @@ SCRIPT="$HERE/protonet_tor.py"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$HYPERTOR_ROOT:$EASYFSL_ROOT:${PYTHONPATH:-}"
+source "$HERE/../_experiment_logging.sh"
+init_experiment_logging "$0" "$@"
 
 # Keep the experiment grid and data split controlled by environment variables
 for arg in "$@"; do
@@ -94,7 +96,8 @@ for dataset in $DATASETS; do
       fi
 
       for seed in $SEEDS; do
-        "$PYTHON" "$SCRIPT" \
+        output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+        run_logged "$output_dir" "$PYTHON" "$SCRIPT" \
           --dataset "$dataset" \
           --data-pcap-dir "$data_pcap_dir" \
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
@@ -116,7 +119,7 @@ for dataset in $DATASETS; do
           --seed "$seed" \
           --eval-seed 2027 \
           --device cuda:0 \
-          --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed" \
+          --output-dir "$output_dir" \
           "${include_udp_args[@]}" "${extra[@]}" "$@"
       done
     done

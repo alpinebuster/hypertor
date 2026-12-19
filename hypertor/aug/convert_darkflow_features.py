@@ -13,7 +13,6 @@ import numpy as np
 import pandas as pd  # type:ignore
 
 import hypertor.aug.tcp as tcp_aug
-from hypertor.core import util
 from hypertor import common_flags  # pylint:disable=unused-import
 from hypertor import eval_model_flags  # pylint:disable=unused-import
 from hypertor import variable_proto_flags  # pylint:disable=unused-import
@@ -116,8 +115,9 @@ def df_to_normalized_numpy(
 
 
 def main(argv):
-    """
-    Run from `hypertor` project's root dir
+    """Run the Darkflow CSV-to-feature conversion command.
+
+    Run from `hypertor` project's root dir.
 
     Input & Output:
        1) csv -> {
@@ -161,6 +161,8 @@ def main(argv):
         ↓
        3) Convert to a 5D tensor [all_classes, all_samples, F, C, T]
     """
+    from hypertor.core import util
+
     # The command-line parameters have been parsed by absl.
     if len(argv) > 1:
         del argv

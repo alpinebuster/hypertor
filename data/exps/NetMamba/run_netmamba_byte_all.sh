@@ -36,6 +36,8 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$NETMAMBA_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}"
+source "$HERE/../_experiment_logging.sh"
+init_experiment_logging "$0" "$@"
 
 SCRIPT="$HERE/netmamba_byte_tor.py"
 
@@ -110,7 +112,8 @@ for dataset in $DATASETS; do
 
   for shot in $SHOTS; do
     for seed in $SEEDS; do
-      "$PYTHON" "$SCRIPT" \
+      output_dir="$RESULT_ROOT/$dataset/${shot}shot/no_aug/$split_tag/seed$seed"
+      run_logged "$output_dir" "$PYTHON" "$SCRIPT" \
         --netmamba-root "$NETMAMBA_ROOT" \
         --hypertor-root "$HYPERTOR_ROOT" \
         --dataset "$dataset" \
@@ -134,7 +137,7 @@ for dataset in $DATASETS; do
         --seed "$seed" \
         --eval-seed 2027 \
         --device cuda:0 \
-        --output-dir "$RESULT_ROOT/$dataset/${shot}shot/no_aug/$split_tag/seed$seed" \
+        --output-dir "$output_dir" \
         "${extra[@]}" "$@"
     done
   done

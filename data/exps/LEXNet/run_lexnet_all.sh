@@ -31,6 +31,8 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$LEXNET_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}"
+source "$HERE/../_experiment_logging.sh"
+init_experiment_logging "$0" "$@"
 
 # Prevent global CLI options from invalidating the experiment grid.
 for arg in "$@"; do
@@ -86,7 +88,8 @@ for dataset in $DATASETS; do
     for seed in $SEEDS; do
       checkpoint="$RESULT_ROOT/$dataset/source/$aug/$split_tag/seed$seed/lexnet_source.pt"
       for shot in $SHOTS; do
-        "$PYTHON" "$HERE/lexnet_tor.py" \
+        output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+        run_logged "$output_dir" "$PYTHON" "$HERE/lexnet_tor.py" \
           --lexnet-root "$LEXNET_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
           --dataset "$dataset" \
           --data-pcap-dir "$data_pcap_dir" \
@@ -96,7 +99,7 @@ for dataset in $DATASETS; do
           --train-steps 10000 --ft-steps 20 --eval-episodes 1024 --warmup 50 \
           --seed "$seed" --eval-seed 2027 --device cuda:0 \
           --source-checkpoint "$checkpoint" \
-          --output-dir "$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed" \
+          --output-dir "$output_dir" \
           "${include_udp_args[@]}" "${extra[@]}" "$@"
       done
     done

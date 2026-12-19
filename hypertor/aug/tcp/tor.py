@@ -1,18 +1,37 @@
-import random
 import dataclasses
-import os
-import functools
+import math
+import random
+from typing import Optional
 
-from typing import Optional, Union
-
-from absl import app, flags, logging
-import pandas as pd
 import numpy as np
-import torch
+from absl import flags
 
-from hypertor.core import util
+# PyTorch is an optional project extra. TCP augmentation itself only needs
+# NumPy; keep deterministic Torch seeding when the extra is installed.
+try:
+    import torch
+except ImportError:  # pragma: no cover - exercised in minimal installations
+    torch = None
 
 FLAGS = flags.FLAGS
+
+
+def _normalize_seed_range(values) -> tuple[int, int]:
+    """Normalize an Abseil list/string to an inclusive (first, last) range."""
+    if isinstance(values, (str, int, np.integer)):
+        raw_values = str(values).split(",")
+    else:
+        raw_values = list(values)
+
+    seeds = [int(value) for value in raw_values if str(value).strip()]
+    if len(seeds) == 1:
+        seeds.append(seeds[0])
+    if len(seeds) < 2:
+        raise ValueError("simulation_seeds must contain at least one integer")
+    first, last = seeds[:2]
+    if first < 0 or last < first:
+        raise ValueError("simulation_seeds must be nonnegative and ordered")
+    return first, last
 
 
 @dataclasses.dataclass
@@ -24,8 +43,7 @@ class TCPAugmentationConfig:
     simulate_packet_loss: bool = False
     simulate_packet_duplication: bool = False
 
-    # random.random() > random.random()*max_rate
-    # X ~ Uniform(a, b) -> E[X]=(a+b)/2 -> E[X]=E[X]/2
+    # Per-flow upper bound for packet loss/shift/duplication probability.
     max_rate: float = 0.365  # 0.404
     max_rtt: float = 0.011  # seconds
     mss: int = 1460
@@ -39,6 +57,36 @@ class TCPAugmentationConfig:
     simulation_seeds: tuple[int, int] = (2000, 2026)
     simulation_samples_perclass: int = 6
 
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.max_rate) or not 0 <= self.max_rate < 1:
+            raise ValueError("max_rate must be finite and in [0, 1)")
+        if not math.isfinite(self.max_rtt) or self.max_rtt < 0:
+            raise ValueError("max_rtt must be finite and nonnegative")
+        integer_parameters = {
+            "mss": self.mss,
+            "target_seq_len": self.target_seq_len,
+            "drop_seq_len": self.drop_seq_len,
+            "num_newold_flows": self.num_newold_flows,
+        }
+        for name, value in integer_parameters.items():
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, np.integer))
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be a positive integer")
+        if not math.isfinite(self.scale) or self.scale <= 0:
+            raise ValueError("scale must be finite and positive")
+        if (
+            not math.isfinite(self.loc)
+            or self.loc < 0
+            or not math.isfinite(self.anomaly_delay)
+            or self.anomaly_delay < 0
+        ):
+            raise ValueError("loc and anomaly_delay must be finite and nonnegative")
+
+        self.simulation_seeds = _normalize_seed_range(self.simulation_seeds)
+
 
 def make_tcp_augmentation_config():
     return TCPAugmentationConfig(
@@ -49,7 +97,7 @@ def make_tcp_augmentation_config():
         target_seq_len=FLAGS.tcpsim_target_seq_len,
         drop_seq_len=FLAGS.drop_seq_len,
         num_newold_flows=FLAGS.newold_flows,
-        simulation_seeds=util.normalize_absl_list(FLAGS.simulation_seeds),
+        simulation_seeds=_normalize_seed_range(FLAGS.simulation_seeds),
         simulation_samples_perclass=FLAGS.simulation_samples_perclass,
     )
 
@@ -84,15 +132,16 @@ class TCPSequenceSimulator:
             random.seed(seed)
             # NumPy random
             np.random.seed(seed)
-            # Torch CPU
-            torch.manual_seed(seed)
+            # Torch is optional for preprocessing-only installations.
+            if torch is not None:
+                torch.manual_seed(seed)
 
-            # Torch CUDA
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed(seed)
-                torch.cuda.manual_seed_all(seed)
-            torch.backends.cudnn.deterministic = True
-            torch.backends.cudnn.benchmark = False
+                # Torch CUDA
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed(seed)
+                    torch.cuda.manual_seed_all(seed)
+                torch.backends.cudnn.deterministic = True
+                torch.backends.cudnn.benchmark = False
 
         # TCP: Round Trip Time
         self.max_rtt = self.aug_config.max_rtt
@@ -116,220 +165,198 @@ class TCPSequenceSimulator:
         self.delays: Optional[list[float]] = None
         self.relative_send_times: Optional[list[float]] = None
 
+    @staticmethod
+    def _validate_sequence(seq: np.ndarray, method: str) -> np.ndarray:
+        """Validate the [features, packets] layout used by TCP augmentation."""
+        array = np.asarray(seq)
+        if array.ndim != 2:
+            raise ValueError(f"{method} expects a 2D [features, packets] array")
+        if array.shape[0] < 3:
+            raise ValueError(
+                f"{method} requires at least 3 feature rows (direction, length, time)"
+            )
+        if array.shape[1] == 0:
+            raise ValueError(f"{method} received an empty packet sequence")
+        if not np.issubdtype(array.dtype, np.number) or not np.isfinite(array).all():
+            raise ValueError(f"{method} requires finite numeric features")
+        return array
+
     def random_delay_distribution(
         self, seq_length: int
     ) -> tuple[list[float], list[float]]:
+        if seq_length < 0:
+            raise ValueError("seq_length must be nonnegative")
+
         delays: list[float] = []
-
         while len(delays) < seq_length:
-            t = random.random()  # Uniform distribution: [0.0, 1.0) in seconds
-
+            t = random.random()
             if t < 0.1:
                 delays.append(self.anomaly_delay)
             else:
-                # Exponential Distribution
-                #
-                # 1. `loc` determines the minimum delay (the starting point of the distribution)
-                #   * Ensures that all generated delays are at least above a minimum value
-                # 2. `scale` determines the average delay and its variability (the width of the distribution).
-                #   * Larger scale  → larger delay variations (network congestion / higher jitter)
-                #      t|
-                #       |  \
-                #       |   \
-                #       |    \
-                #       |     \__________
-                #       +----------------> x
-                #   * Smaller scale → smaller delay variations (a more stable network)
-                #      t|
-                #       | \
-                #       |  \
-                #       |   \____________
-                #       +----------------> x
-                #
                 delays.append(np.random.exponential(scale=self.scale) + self.loc)
-        relative_send_times = np.cumsum(delays).tolist()
 
+        relative_send_times = np.cumsum(delays).tolist()
         return delays, relative_send_times
 
     def simulate_nagle(self, in_seq: np.ndarray, mss: int) -> np.ndarray:
-        """
-        Simulate Nagle's algorithm by aggregating small packets into larger ones based on RTT and MSS.
+        """Coalesce packets within an RTT window and split payloads at MSS.
 
-        :param in_seq: e.g., [1300, 1400, 500, 1460, 1460, 1200]
-        :param mss: e.g., 1460
-        :return: e.g., [1300, 1400, 500, 1460, 1460, 1200] or [300, 1900, 1460, 1460, 1200], etc.
+        One-packet and two-packet flows are valid inputs and pass through
+        unchanged. For longer flows, every input packet is consumed exactly
+        once; an RTT draw of zero therefore cannot stall the outer loop.
         """
+        in_seq = self._validate_sequence(in_seq, "simulate_nagle")
+        if mss <= 0:
+            raise ValueError("mss must be positive")
+        if in_seq.shape[1] <= 2:
+            return in_seq.copy()
+
         seq_t: list[list] = in_seq.T.tolist()
+        # Keep the initial packets as immediate sends, matching the original
+        # simulator's startup behavior.
+        res: list[list] = [seq_t.pop(0), seq_t.pop(0)]
 
-        res: list[list[int]] = []
-        # NOTE: `seq_t.pop(0)` will remove the first element from the original list
-        # Directly add the first two packages to the result,
-        # Nagle usually allows the first package to be sent directly without waiting for merging
-        res.append(seq_t.pop(0))
-        res.append(seq_t.pop(0))
-
-        # In seconds
         self.delays, self.relative_send_times = self.random_delay_distribution(
             len(seq_t)
         )
         assert self.delays is not None
         delay_iter = iter(self.delays)
         time_offset_usec = 0
-        while len(seq_t) > 0:
+
+        while seq_t:
             cur_rtt = random.random() * self.max_rtt
             buf = 0
-            buf_pkt: list = []
+            buf_pkt: Optional[list] = None
 
-            while len(seq_t) > 0 and cur_rtt > 0:
-                # delay = self.delays.pop(0)
+            # Always consume at least one packet per RTT window. This handles
+            # max_rtt == 0 and protects against a zero-valued random draw.
+            while seq_t and (cur_rtt > 0 or buf_pkt is None):
                 delay = next(delay_iter)
-
                 cur_rtt -= delay
 
-                pkt = seq_t.pop(0)  # full feature vector
-                # features: [pkt_dir_seq,pkt_len_seq,pkt_usec_seq,tcp_window_seq,fin_seq,syn_seq,rst_seq,psh_seq,ack_seq,urg_seq,cwr_seq,ece_seq,ttl_seq,ip_df_seq,ip_mf_seq]
-                pkt_len = pkt[1]
-                pkt_time_us = int(pkt[2])
+                pkt = seq_t.pop(0)
 
-                buf += int(pkt_len)
+                # Nagle's algorithm is sender-local: packets travelling in
+                # opposite directions must never be coalesced together.
+                if buf_pkt is not None and pkt[0] != buf_pkt[0]:
+                    buf_pkt[1] = buf
+                    res.append(buf_pkt)
+                    buf = 0
+                    buf_pkt = None
+
+                pkt_len = max(0, int(abs(pkt[1])))
+                pkt_time_us = int(pkt[2])
+                buf += pkt_len
                 buf_pkt = pkt.copy()
 
-                # If buffer exceeds MSS, send in chunks
+                # Emit complete MSS-sized segments. The final remainder is
+                # emitted once the current RTT aggregation window closes.
                 while buf > mss:
                     buf -= mss
-
-                    # Send MSS-sized packet
-                    to_send = pkt.copy()  # copy packet's features
-                    to_send[1] = mss  # set length to MSS
-
-                    # Simulate the sending delay of duplication
+                    to_send = pkt.copy()
+                    to_send[1] = mss
                     to_send[2] = pkt_time_us + time_offset_usec
-                    dup_delay, _ = self.random_delay_distribution(seq_length=1)
-                    dup_delay_usec = int(dup_delay[0] * 1_000_000)
-                    time_offset_usec += dup_delay_usec
-
                     res.append(to_send)
+
+                    dup_delay, _ = self.random_delay_distribution(seq_length=1)
+                    time_offset_usec += int(dup_delay[0] * 1_000_000)
 
                 buf_pkt[2] = pkt_time_us + time_offset_usec
 
-            if buf_pkt is not None and len(buf_pkt) >= 3:
+            if buf_pkt is not None:
                 buf_pkt[1] = buf
                 res.append(buf_pkt)
 
-        return np.array(res).T
+        return np.asarray(res, dtype=in_seq.dtype).T
 
     def simulate_packet_loss(self, in_seq: np.ndarray) -> np.ndarray:
-        """
-        Simulate packet loss by randomly dropping packets based on a loss rate.
-        The first packet is always kept as is. The loss rate is randomly chosen up to a maximum value.
+        """Drop packets at a random per-flow rate, retaining the first packet."""
+        in_seq = self._validate_sequence(in_seq, "simulate_packet_loss")
+        if in_seq.shape[1] <= 1 or self.max_rate == 0:
+            return in_seq.copy()
 
-        :param in_seq: e.g., [1, 2, 3, 4, 5]
-        :return: e.g., [1, 3, 5], [1, 2, 4] or [1, 2, 3, 4, 5], etc.
-        """
-        seq_t: list[list] = in_seq.T.tolist()
-
-        res: list[list] = []
-        # Always keep the first packet
-        res.append(seq_t.pop(0))
-
-        # NOTE: (self.max_rate/2)
-        loss_rate = random.random() * (self.max_rate)
-        for pkt in seq_t:
-            if random.random() > loss_rate:
-                # Packet survives
+        seq_t = in_seq.T.tolist()
+        res: list[list] = [seq_t[0]]
+        loss_rate = random.random() * self.max_rate
+        for pkt in seq_t[1:]:
+            if random.random() >= loss_rate:
                 res.append(pkt)
-
-        return np.array(res).T
+        return np.asarray(res, dtype=in_seq.dtype).T
 
     def simulate_packet_duplication(self, in_seq: np.ndarray) -> np.ndarray:
+        """Duplicate packets using a bounded per-flow probability.
+
+        The first packet is retained without duplication. The probability of
+        an additional copy is halved after each successful duplicate, up to
+        three copies per original packet.
         """
-        Simulate packet duplication by randomly duplicating packets based on a loss rate.
+        in_seq = self._validate_sequence(in_seq, "simulate_packet_duplication")
+        if in_seq.shape[1] <= 1 or self.max_rate == 0:
+            return in_seq.copy()
 
-        :param in_seq: e.g., [1, 2, 3, 4, 5]
-        :return: e.g., [1, 2, 2, 3, 4, 4, 5], [1, 1, 2, 3, 3, 4, 5, 5] or [1, 2, 3, 4, 5, 5], etc.
-        """
-        seq_t: list[list] = in_seq.T.tolist()
-
-        res: list[list] = []
-        # Always keep the first packet
-        res.append(seq_t.pop(0))
-
+        seq_t = in_seq.T.tolist()
+        res: list[list] = [seq_t[0]]
         max_dup = 3
         duplication_rate = random.random() * self.max_rate
         time_offset_usec = 0
-        for pkt in seq_t:
-            pkt_time_us = int(pkt[2])
 
+        for pkt in seq_t[1:]:
+            pkt_time_us = int(pkt[2])
             base_pkt = pkt.copy()
-            # The offset brought by possible previous duplication should be added
             base_pkt[2] = pkt_time_us + time_offset_usec
             res.append(base_pkt)
 
-            # Randomly duplicate packets based on loss rate
-            # It may be repeated multiple times
             dup_count = 0
             cur_rate = duplication_rate
-            while dup_count < max_dup and random.random() > cur_rate:
-                # Simulate the sending delay of duplication
+            # Use '<' so max_rate=0 disables duplication and a smaller rate
+            # really means fewer retransmission-like copies.
+            while dup_count < max_dup and random.random() < cur_rate:
                 dup_delay, _ = self.random_delay_distribution(seq_length=1)
-                dup_delay_usec = int(dup_delay[0] * 1_000_000)
+                time_offset_usec += int(dup_delay[0] * 1_000_000)
 
                 dup_pkt = pkt.copy()
-                time_offset_usec += dup_delay_usec
                 dup_pkt[2] = pkt_time_us + time_offset_usec
-
                 res.append(dup_pkt)
 
                 dup_count += 1
                 cur_rate *= 0.5
 
-        return np.array(res).T
+        return np.asarray(res, dtype=in_seq.dtype).T
 
     def simulate_packet_shift(self, in_seq: np.ndarray) -> np.ndarray:
+        """Reorder packet features while keeping arrival-time slots ordered.
+
+        The first packet is fixed. A random subset of the remaining positions
+        is swapped to model out-of-order arrival without changing the ordered
+        timestamp feature used by downstream models.
         """
-        Perform subsequence shifting by randomly dropping packets to the new sequence based on a loss rate.
+        in_seq = self._validate_sequence(in_seq, "simulate_packet_shift")
+        seq_len = in_seq.shape[1]
+        if seq_len <= 2 or self.max_rate == 0:
+            return in_seq.copy()
 
-        :param in_seq: [num_features, seq_len] -> Example feature: [1, 2, 3, 4, 5]
-        :return: e.g., [1, 3, 5, 2, 4], [1, 2, 4, 3, 5] or [1, 3, 2, 4, 5], etc.
-        """
+        new_order = list(range(seq_len))
+        shift_rate = random.random() * self.max_rate
+        for index in range(1, seq_len):
+            if random.random() < shift_rate:
+                swap_index = random.randrange(1, seq_len)
+                new_order[index], new_order[swap_index] = (
+                    new_order[swap_index],
+                    new_order[index],
+                )
 
-        def _generate_shifted_indices(max_rate, seq_len: int) -> list[int]:
-            indices = list(range(seq_len))
-
-            res = [indices.pop(0)]  # always keep first
-            shift_rate = random.random() * max_rate
-
-            while indices:
-                for i in range(len(indices)):
-                    if random.random() > shift_rate:
-                        res.append(indices.pop(i))
-                        break
-            return res
-
-        num_features, seq_len = in_seq.shape
-        # Generate shifted packet sequence indices
-        new_order = _generate_shifted_indices(self.max_rate, seq_len)
-
-        # [num_features, seq_len]
-        out = np.empty_like(in_seq)
-        # features: [pkt_dir_seq,pkt_len_seq,pkt_usec_seq,tcp_window_seq,fin_seq,syn_seq,rst_seq,psh_seq,ack_seq,urg_seq,cwr_seq,ece_seq,ttl_seq,ip_df_seq,ip_mf_seq]
+        out = in_seq[:, new_order].copy()
+        # Timestamp values represent ordered arrival slots, not the original
+        # packet identity; keep them monotonic while other packet fields move.
         time_idx = 2
-        # Maintain the original order for `pkt_usec_seq`
         out[time_idx] = in_seq[time_idx]
-
-        # Reorder by new_order for other features
-        for f in range(num_features):
-            if f == time_idx:
-                continue
-            out[f] = in_seq[f, new_order]
-
         return out
 
     def augment_tcp_sequence(self, seq: np.ndarray) -> np.ndarray:
         # seq -> [num_features, seq_len] or [C, T]
-        if seq is None or seq.size == 0:
+        if seq is None:
             raise ValueError("Input sequence is empty or None")
-        _data = seq.copy()
+        _data = self._validate_sequence(seq, "augment_tcp_sequence").copy()
 
         # The priority order is:
         #    → RTO timeout retransmission
@@ -359,6 +386,11 @@ class TCPSequenceSimulator:
 
     def _fit_seq(self, seq_x: np.ndarray) -> np.ndarray:
         # [num_features, seq_len]
+        seq_x = np.asarray(seq_x)
+        if seq_x.ndim != 2:
+            raise ValueError("_fit_seq expects a 2D [features, packets] array")
+        if self.target_seq_len <= 0:
+            raise ValueError("target_seq_len must be positive")
         _, current_seq_len = seq_x.shape
 
         if current_seq_len > self.target_seq_len:
