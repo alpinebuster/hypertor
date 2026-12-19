@@ -6,7 +6,6 @@ import argparse
 import csv
 import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import logging
 import math
@@ -102,9 +101,6 @@ def load_pool(args, augment):
     )
     cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
-    implementation = pc._digest(
-        [pc._file_sha256(Path(pc.__file__)), importlib.metadata.version("scapy")]
-    )
     with pc._build_lock(cache / ".build.lock"):
         unique, _ = pc._deduplicate(root, records, cache, options.deduplicate)
         raw_sources = [
@@ -132,7 +128,7 @@ def load_pool(args, augment):
         [
             str(root),
             records,
-            implementation,
+            pc.RAW_CACHE_VERSION,
             pc._file_sha256(Path(tor.__file__)),
             pc._file_sha256(Path(__file__)),
             dataclasses.asdict(options),

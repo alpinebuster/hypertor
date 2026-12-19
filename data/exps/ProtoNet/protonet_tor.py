@@ -5,7 +5,6 @@ Uses EasyFSL's negative (unsquared) Euclidean distance. No inner-loop gradient u
 import argparse
 import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import logging
 import math
@@ -282,11 +281,8 @@ def load_split_data(args):
     )
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
-    try:
-        scapy_version = importlib.metadata.version("scapy")
-    except importlib.metadata.PackageNotFoundError:
-        scapy_version = "not-installed"
-    implementation = pc._digest([pc._file_sha256(Path(pc.__file__)), scapy_version])
+    raw_cache_version = pc.RAW_CACHE_VERSION
+    view_cache_version = pc.VIEW_CACHE_VERSION
 
     # Same raw-cache namespace and lock as HyperTor, LEXNet, MAML and MeTaRockETC
     with pc._build_lock(raw_cache / ".build.lock"):
@@ -294,7 +290,7 @@ def load_split_data(args):
             root, records, raw_cache, options.deduplicate
         )
         raw_sources = [
-            (source, pc._raw_cache(root, source, raw_cache, options, implementation))
+            (source, pc._raw_cache(root, source, raw_cache, options))
             for source in unique
         ]
         pc._log_raw_flow_inventory(raw_sources, options)
@@ -327,8 +323,8 @@ def load_split_data(args):
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
-        "raw_implementation": implementation,
-        "scapy_version": scapy_version,
+        "raw_cache_version": raw_cache_version,
+        "view_cache_version": view_cache_version,
         "simulator_sha256": simulator_hash,
         "protonet_script_sha256": hashlib.sha256(
             Path(__file__).read_bytes()

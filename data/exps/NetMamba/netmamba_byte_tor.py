@@ -10,7 +10,6 @@ NetMamba keeps its native 1600-byte packet-prefix representation and episode FT.
 import argparse
 import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import logging
 import math
@@ -374,11 +373,7 @@ def prepare_data(args, netmamba_root):
     )
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
-    try:
-        scapy_version = importlib.metadata.version("scapy")
-    except importlib.metadata.PackageNotFoundError:
-        scapy_version = "not-installed"
-    raw_implementation = pc._digest([pc._file_sha256(Path(pc.__file__)), scapy_version])
+    raw_cache_version = pc.RAW_CACHE_VERSION
 
     # Same raw SQLite namespace, inventory, deduplication and build lock as
     # HyperTor, LEXNet, MAML, MeTaRockETC and ProtoNet
@@ -389,7 +384,7 @@ def prepare_data(args, netmamba_root):
         raw_sources = [
             (
                 source,
-                pc._raw_cache(root, source, raw_cache, options, raw_implementation),
+                pc._raw_cache(root, source, raw_cache, options),
             )
             for source in unique
         ]
@@ -436,8 +431,7 @@ def prepare_data(args, netmamba_root):
         "root": str(root),
         "records": records,
         "duplicates": duplicates,
-        "raw_implementation": raw_implementation,
-        "scapy_version": scapy_version,
+        "raw_cache_version": raw_cache_version,
         "pcap_options": dataclasses.asdict(options),
         "selection": {
             "samples_per_label": args.samples_per_label,

@@ -3,7 +3,7 @@ Run in HyperTor's Python environment; no fused Mamba imports.
 Every row is one original test Flow ID and its paired native byte/size/IAT views.
 """
 
-import argparse, contextlib, dataclasses, hashlib, importlib.metadata, json, logging, os, random, sys, tempfile
+import argparse, contextlib, dataclasses, hashlib, json, logging, os, random, sys, tempfile
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -306,14 +306,13 @@ def prepare(args):
         flow_mode=args.pcap_flow_mode,
     )
     records = pc._inventory(root, options)
-    scapy_version = importlib.metadata.version("scapy")
-    implementation = pc._digest([pc._file_sha256(Path(pc.__file__)), scapy_version])
+    raw_cache_version = pc.RAW_CACHE_VERSION
     with pc._build_lock(raw_cache / ".build.lock"):
         unique, duplicates = pc._deduplicate(
             root, records, raw_cache, options.deduplicate
         )
         raw_sources = [
-            (s, pc._raw_cache(root, s, raw_cache, options, implementation))
+            (s, pc._raw_cache(root, s, raw_cache, options))
             for s in unique
         ]
         pc._log_raw_flow_inventory(raw_sources, options)
@@ -367,7 +366,7 @@ def prepare(args):
         "root": str(root),
         "records": records,
         "duplicates": duplicates,
-        "raw_implementation": implementation,
+        "raw_cache_version": raw_cache_version,
         "numpy_version": np.__version__,
         "pcap_options": dataclasses.asdict(options),
         "include_udp": bool(args.include_udp),
