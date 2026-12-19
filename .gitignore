@@ -29,3 +29,5 @@ results
 test
 *.patch
 *-old
+*.run
+*.whl

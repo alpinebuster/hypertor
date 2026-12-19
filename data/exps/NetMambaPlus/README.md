@@ -43,7 +43,9 @@
   export CUDA_HOME=/usr/local/cuda-12
   export PATH=$CUDA_HOME/bin:$PATH
   export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
-  pip install --no-build-isolation .
+  pip install ninja
+  pip install numpy==1.26.4
+  pip install --no-build-isolation -v .
   cd ..
   ```
 

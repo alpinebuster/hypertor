@@ -1,7 +1,12 @@
 import torch
 import torch.nn as nn
 from timm.models.layers import DropPath
-from models_mamba import create_block, RMSNorm, rms_norm_fn, StrideEmbed
+# Support both package imports (``src.models_net_mamba``) used by HyperTor
+# and legacy top-level imports (``models_net_mamba``) used by upstream scripts.
+if __package__:
+    from .models_mamba import create_block, RMSNorm, rms_norm_fn, StrideEmbed
+else:
+    from models_mamba import create_block, RMSNorm, rms_norm_fn, StrideEmbed
 from timm.models.layers import trunc_normal_, lecun_normal_
 import math
 from functools import partial

@@ -35,4 +35,4 @@
   - `pip install -r requirements.txt --no-build-isolation`
 - Fast Test
   - `python netmamba_byte_tor.py --smoke-test`
-  - `CUDA_VISIBLE_DEVICES=0 python netmamba_byte_tor.py --cuda-smoke-test --checkpoint ../checkpoints/pre-train.pth`
+  - `CUDA_VISIBLE_DEVICES=0 python netmamba_byte_tor.py --cuda-smoke-test --checkpoint ./pre-train.pth`

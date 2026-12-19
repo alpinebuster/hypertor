@@ -108,7 +108,7 @@ def load_pool(args, augment):
     with pc._build_lock(cache / ".build.lock"):
         unique, _ = pc._deduplicate(root, records, cache, options.deduplicate)
         raw_sources = [
-            (s, pc._raw_cache(root, s, cache, options, implementation)) for s in unique
+            (s, pc._raw_cache(root, s, cache, options)) for s in unique
         ]
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, _ = pc._select_flows(
