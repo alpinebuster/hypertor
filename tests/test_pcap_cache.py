@@ -111,6 +111,7 @@ def setup_data(tmp_path, monkeypatch):
         },
         num_samples_per_label=4,
         shuffle_labels_seed=0,
+        pcap_train_fraction=0.0,
         use_label_subset=[1, 6],
         balanced_batches=True,
     )
@@ -513,6 +514,75 @@ def test_different_aug_combinations_do_not_collide(setup_data):
     load(config)
     assert len(calls) == 2
     assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
+
+
+def test_default_cache_identity_does_not_hash_code_or_cache_files(
+    setup_data, monkeypatch
+):
+    config, calls = setup_data
+
+    def forbidden_hash(path):
+        raise AssertionError(f"Unexpected file-content hashing: {path}")
+
+    monkeypatch.setattr(pc, "_file_sha256", forbidden_hash)
+    first = load(config)
+    second = load(config)
+    np.testing.assert_array_equal(first[1], second[1])
+    assert len(calls) == 2
+
+
+def test_disabled_augmentation_parameters_do_not_invalidate_view(setup_data):
+    config, calls = setup_data
+    first = load(config)
+    config.tcp_aug_config.max_rate = 0.12
+    config.tcp_aug_config.max_rtt = 0.25
+    config.tcp_aug_config.mss = 900
+    config.tcp_aug_config.anomaly_delay = 0.8
+    config.tcp_aug_config.loc = 0.02
+    config.tcp_aug_config.scale = 0.04
+    config.tcp_aug_config.seed = 1234
+    config.tcp_aug_config.simulation_seeds = (10, 20)
+    config.tcp_aug_config.simulation_samples_perclass = 1
+    second = load(config)
+    np.testing.assert_array_equal(first[1], second[1])
+    assert len(calls) == 2
+    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 1
+
+
+def test_only_active_augmentation_parameters_invalidate_view(setup_data):
+    config, calls = setup_data
+    config.tcp_aug_config.simulate_packet_loss = True
+    load(config)
+
+    # Nagle and delay-distribution parameters do not affect packet-loss-only runs.
+    config.tcp_aug_config.max_rtt = 0.25
+    config.tcp_aug_config.mss = 900
+    config.tcp_aug_config.anomaly_delay = 0.8
+    config.tcp_aug_config.loc = 0.02
+    config.tcp_aug_config.scale = 0.04
+    load(config)
+    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 1
+
+    # max_rate is used by packet loss, so this change must create a new view.
+    config.tcp_aug_config.max_rate = 0.12
+    load(config)
+    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
+    assert len(calls) == 2
+
+
+def test_label_map_path_is_not_part_of_cache_identity_when_labels_match(
+    setup_data, tmp_path
+):
+    config, calls = setup_data
+    load(config)
+    label_map = tmp_path / "same_labels.json"
+    label_map.write_text(
+        json.dumps({"tor-chat.pcap": "Chat", "tor-video.pcap": "Video"})
+    )
+    config.pcap_options["label_map"] = str(label_map)
+    load(config)
+    assert len(calls) == 2
+    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 1
 
 
 def test_sha256_detects_same_size_same_mtime_changes(setup_data):

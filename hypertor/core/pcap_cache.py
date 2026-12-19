@@ -12,7 +12,6 @@ import dataclasses
 from datetime import datetime, timezone
 from statistics import mean, median
 import hashlib
-import importlib.metadata
 import json
 import logging
 import math
@@ -30,6 +29,12 @@ import numpy as np
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "hypertor-pcap"
+# Cache keys are based on source inventory and effective preprocessing settings,
+# not hashes of this module, the simulator source, or installed package versions.
+# Bump these versions manually only when the corresponding cached data semantics
+# change (raw packet parsing/flow extraction or final feature construction).
+RAW_CACHE_VERSION = 1
+VIEW_CACHE_VERSION = 1
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -166,11 +171,92 @@ def _digest(value: Any) -> str:
 
 
 def _file_sha256(path: Path) -> str:
+    """Hash an input PCAP only when explicitly requested (or deduplicating)."""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
+    """Only settings that can change the SQLite raw-flow extraction."""
+    return {
+        "packet_limit": int(options.packet_limit),
+        "idle_timeout": float(options.idle_timeout),
+        "include_udp": bool(options.include_udp),
+        "flow_mode": options.flow_mode,
+    }
+
+
+def _effective_augmentation_config(augmentation) -> dict[str, Any]:
+    """Return only TCP augmentation settings that affect this cached view.
+
+    Parameters for disabled augmentations are deliberately omitted. For example,
+    changing MSS must not invalidate a cache when Nagle simulation is disabled.
+    """
+    flags = {
+        name: bool(getattr(augmentation, name))
+        for name in (
+            "simulate_nagle",
+            "simulate_packet_shift",
+            "simulate_packet_loss",
+            "simulate_packet_duplication",
+        )
+    }
+    effective: dict[str, Any] = {
+        "target_seq_len": int(augmentation.target_seq_len),
+        "drop_seq_len": int(augmentation.drop_seq_len),
+        **flags,
+    }
+    enabled = any(flags.values())
+    if not enabled:
+        return effective
+
+    effective["simulation_seeds"] = [
+        int(value) for value in augmentation.simulation_seeds
+    ]
+    sample_limit = augmentation.simulation_samples_perclass
+    effective["simulation_samples_perclass"] = (
+        None if sample_limit is None or int(sample_limit) <= 0 else int(sample_limit)
+    )
+    effective["seed"] = augmentation.seed
+
+    if any(
+        flags[name]
+        for name in (
+            "simulate_packet_shift",
+            "simulate_packet_loss",
+            "simulate_packet_duplication",
+        )
+    ):
+        effective["max_rate"] = float(augmentation.max_rate)
+
+    if flags["simulate_nagle"]:
+        effective["max_rtt"] = float(augmentation.max_rtt)
+        effective["mss"] = int(augmentation.mss)
+
+    if flags["simulate_nagle"] or flags["simulate_packet_duplication"]:
+        effective["anomaly_delay"] = float(augmentation.anomaly_delay)
+        effective["loc"] = float(augmentation.loc)
+        effective["scale"] = float(augmentation.scale)
+
+    return effective
+
+
+def _raw_cache_identity(
+    root: Path, source: dict[str, Any], options: PcapOptions
+) -> dict[str, Any]:
+    """Stable raw-cache identity without hashing generated cache files or code."""
+    return {
+        "schema": SCHEMA,
+        "raw_cache_version": RAW_CACHE_VERSION,
+        "source": str(root / source["path"]),
+        "stat": {key: source[key] for key in ("size", "mtime_ns")},
+        # Present only for the opt-in fingerprint=sha256 mode.
+        "sha256": source.get("sha256"),
+        "parser_options": _raw_parse_options(options),
+    }
 
 
 def _stat(path: Path) -> dict[str, int]:
@@ -796,19 +882,8 @@ def _raw_cache(
     source: dict[str, Any],
     cache: Path,
     options: PcapOptions,
-    implementation: str,
 ) -> Path:
-    identity = {
-        "schema": SCHEMA,
-        "implementation": implementation,
-        "source": str(root / source["path"]),
-        "stat": {k: source[k] for k in ("size", "mtime_ns")},
-        "sha256": source.get("sha256"),
-        "packet_limit": options.packet_limit,
-        "idle_timeout": options.idle_timeout,
-        "include_udp": options.include_udp,
-        "flow_mode": options.flow_mode,
-    }
+    identity = _raw_cache_identity(root, source, options)
     output = cache / "raw" / (_digest(identity) + ".sqlite3")
     if output.is_file():
         try:
@@ -1265,8 +1340,9 @@ def load_pcap_dataset(
 ) -> dict[int, np.ndarray]:
     """Cache-first entry point. Source files must still exist for identity checks.
 
-    Changing augmentation/seed/sample count reuses raw caches. Changing the raw
-    prefix cap/timeout/parser implementation invalidates raw caches as required.
+    Changing augmentation/seed/sample count reuses raw caches. Raw caches are
+    invalidated only by source identity, parser-relevant settings, or an explicit
+    RAW_CACHE_VERSION bump; view caches use effective output-affecting settings.
     With pcap_train_fraction > 0, split selected original references before
     augmentation; held-out test is always unaugmented. With zero, preserve the
     legacy single-pool behavior. Dataset overview counts describe the full
@@ -1366,26 +1442,29 @@ def load_pcap_dataset(
     cache = Path(data_config.cache_path).expanduser().resolve() / "pcap" / dataset
     records = _inventory(root, options)
 
-    try:
-        scapy_version = importlib.metadata.version("scapy")
-    except importlib.metadata.PackageNotFoundError:
-        scapy_version = "not-installed"
-
-    implementation = _digest([_file_sha256(Path(__file__)), scapy_version])
     signature = {
         "schema": SCHEMA,
-        "implementation": implementation,
-        "simulator_sha256": _file_sha256(Path(tor.__file__)),
-        "numpy_version": np.__version__,
+        "view_cache_version": VIEW_CACHE_VERSION,
         "dataset": dataset,
         "root": str(root),
+        # Inventory already contains the effective relative paths, inferred or
+        # overridden labels, file sizes/mtimes, and an optional input-PCAP SHA256.
         "sources": records,
         "classes": CLASS_NAMES,
         "features": FEATURE_NAMES,
         "normalization": dict(NORMALIZATION),
-        "pcap_options": dataclasses.asdict(options),
-        "tcp_augmentation": dataclasses.asdict(augmentation),
-        "num_samples_per_label": data_config.num_samples_per_label,
+        # Parsing options are represented separately from selection/view options.
+        "raw_cache": {
+            "version": RAW_CACHE_VERSION,
+            "parser_options": _raw_parse_options(options),
+        },
+        "inventory_options": {
+            "deduplicate": bool(options.deduplicate),
+            "sampling_seed": int(options.sampling_seed),
+            "unlabeled": bool(options.unlabeled),
+        },
+        "tcp_augmentation": _effective_augmentation_config(augmentation),
+        "num_samples_per_label": int(data_config.num_samples_per_label),
         "split": split,
         "train_fraction": fraction,
         "split_seed": split_seed,
@@ -1404,7 +1483,7 @@ def load_pcap_dataset(
                     root, records, cache, options.deduplicate
                 )
                 raw_sources = [
-                    (source, _raw_cache(root, source, cache, options, implementation))
+                    (source, _raw_cache(root, source, cache, options))
                     for source in unique
                 ]
                 selected, candidates = _select_flows(
