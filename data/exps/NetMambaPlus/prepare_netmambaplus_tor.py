@@ -578,7 +578,7 @@ def main():
     p.add_argument(
         "--debias",
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
-        default="zero_ip_port",
+        default="local-zero-ip-port",
     )
     p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument("--packet-limit", type=int, default=256)
