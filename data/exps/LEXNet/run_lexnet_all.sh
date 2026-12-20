@@ -31,13 +31,14 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$LEXNET_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}"
+source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
 init_experiment_logging "$0" "$@"
 
 # Prevent global CLI options from invalidating the experiment grid.
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--k-shot|--seed|--tcp-aug|--output-dir|--source-checkpoint|--data-pcap-dir|--cache-dir|--lexnet-root|--hypertor-root|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+    --dataset|--k-shot|--seed|--train-labels|--test-labels|--tcp-aug|--output-dir|--source-checkpoint|--data-pcap-dir|--cache-dir|--lexnet-root|--hypertor-root|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
       echo "Use batch environment variables instead of $arg" >&2; exit 2;;
   esac
 done
@@ -73,6 +74,8 @@ for dataset in $DATASETS; do
       ;;
   esac
 
+  class_labels="$(experiment_global_labels "$dataset")"
+
   if [[ ! -d "$data_pcap_dir" ]]; then
     echo "PCAP directory does not exist for dataset '$dataset': $data_pcap_dir" >&2
     echo "Set DATA_ROOT to the directory containing _traces/." >&2
@@ -92,6 +95,7 @@ for dataset in $DATASETS; do
         run_logged "$output_dir" "$PYTHON" "$HERE/lexnet_tor.py" \
           --lexnet-root "$LEXNET_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
           --dataset "$dataset" \
+          --train-labels "$class_labels" --test-labels "$class_labels" \
           --data-pcap-dir "$data_pcap_dir" \
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
           --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \

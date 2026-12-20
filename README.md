@@ -86,6 +86,11 @@ NOTE: The **evaluation** script `evaluate.py` can be executed **in parallel** to
 evaluate produced checkpoints while the model is being trained.
 The evaluation script accepts the same parameters as the training script.
 
+For the SafeSurf2025/Tor and SC/TOR subsets, global class ID 4 (P2P) is
+absent. Use the seven global IDs `0,1,2,3,5,6,7`; the task sampler maps
+them to episode-local labels `0..6` without changing the global IDs stored
+in the PCAP cache.
+
 DDP Supports:
 
 ```sh
@@ -101,8 +106,8 @@ nohup torchrun --nproc_per_node=2 ./hypertor/train.py -- \
   --nolw_generate_bn --nouse_decoder --noadd_trainable_weights --flows_shape=3,30 \
   --balanced_batches --per_label_augmentation \
   --smooth_probability=0.0 --negate_probability=0.0 \
-  --train_dataset='safesurf2025:0-6' \
-  --test_dataset='safesurf2025:0-6' --eval_datasets='safesurf2025' \
+  --train_dataset='safesurf2025:0-3,5-7' \
+  --test_dataset='safesurf2025:0-3,5-7' --eval_datasets='safesurf2025' \
   --num_task_evals=1024 --num_eval_batches=16 --eval_batch_size=210 \
   --shuffle_labels_seed=2026 \
   --test_smooth_probability=0.0 --test_negate_probability=0.0 \

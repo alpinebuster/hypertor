@@ -25,8 +25,15 @@ DATA_PATHS = {
     "safesurf2025": "SafeSurf-Darknet-2025/Tor",
     "sc": "SC/TOR",
 }
+DATASET_CLASS_IDS = {
+    "cicdarknet": tuple(range(8)),
+    "tcub": tuple(range(8)),
+    "safesurf2025": (0, 1, 2, 3, 5, 6, 7),
+    "sc": (0, 1, 2, 3, 5, 6, 7),
+}
 LABELS = {d: "0-7" for d in DATASETS}
 LABELS["safesurf2025"] = "0-3,5-7"
+LABELS["sc"] = "0-3,5-7"
 DISPLAY = (
     r"\textsc{CICDarknet}",
     r"\textsc{Tcub}",
@@ -329,11 +336,55 @@ def read_config(path):
     return data
 
 
+def parse_label_spec(spec):
+    """Parse a comma-separated global class-ID specification."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"Invalid empty class selection: {spec!r}")
+
+    labels = []
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            raise ValueError(f"Invalid class selection: {spec!r}")
+        if "-" in token:
+            parts = token.split("-")
+            if len(parts) != 2:
+                raise ValueError(f"Invalid class range: {token!r}")
+            lo, hi = map(int, parts)
+            if lo > hi:
+                raise ValueError(f"Invalid descending class range: {token!r}")
+            labels.extend(range(lo, hi + 1))
+        else:
+            labels.append(int(token))
+
+    if not labels or len(labels) != len(set(labels)) or any(x not in range(8) for x in labels):
+        raise ValueError(f"Expected unique global class IDs in 0..7, got {labels}")
+        
+    return sorted(labels)
+
+
+def validate_dataset_labels(dataset, labels, context="selected"):
+    allowed = set(DATASET_CLASS_IDS[dataset])
+    invalid = sorted(set(labels) - allowed)
+    if invalid:
+        if dataset in ("safesurf2025", "sc") and 4 in invalid:
+            raise ValueError(
+                f"{dataset} has no P2P class (global ID 4); {context} labels "
+                "must be selected from 0,1,2,3,5,6,7"
+            )
+        raise ValueError(f"Unsupported {context} class IDs for {dataset}: {invalid}")
+    if len(labels) < 2:
+        raise ValueError(f"{dataset} requires at least two selected classes")
+
+
 def path_for(args, config, run):
     cfg = config.get(run.dataset, {})
     raw = args.data_root / "_traces" / "_raw"
     pcap = Path(cfg.get("pcap", raw / DATA_PATHS[run.dataset])).expanduser().resolve()
-    labels = cfg.get("labels", LABELS[run.dataset])
+    labels = str(cfg.get("labels", LABELS[run.dataset]))
+    validate_dataset_labels(
+        run.dataset, parse_label_spec(labels), context="paths-config"
+    )
     label_map = cfg.get("label_map", str(ROOT / "label_map.json"))
     aux_train = aux_test = ""
     if run.aux:
@@ -358,7 +409,13 @@ def boolean(name, value):
 
 def base_flags(args, config, run):
     pcap, labels, label_map, aux_train, aux_test = path_for(args, config, run)
-    n = args.n_way
+    label_ids = parse_label_spec(labels)
+    n = args.n_way if args.n_way is not None else len(label_ids)
+    if not 2 <= n <= len(label_ids):
+        raise ValueError(
+            f"{run.dataset} has {len(label_ids)} selected classes "
+            f"{label_ids}; cannot run {n}-way episodes"
+        )
     # SimAll follows hypertor/aug/fp_multi_flows.py: Nagle + shift + loss;
     # separate duplication is deliberately off (already simulated in Nagle).
     out = [
@@ -729,7 +786,12 @@ def parser():
     p.add_argument("--paths-config", type=Path)
     p.add_argument("--python", default=sys.executable)
     p.add_argument("--gpu", default="0", help="One CUDA device; -1 for CPU smoke runs")
-    p.add_argument("--n-way", type=int, default=7)
+    p.add_argument(
+        "--n-way",
+        type=int,
+        default=None,
+        help="Episode way; default uses every selected class for each dataset",
+    )
     p.add_argument(
         "--k", type=int, default=5, help="K for TCP-Aug, VP, cost and auxiliary tables"
     )
@@ -782,7 +844,6 @@ def main():
             args.train_steps,
             args.push_freq,
             args.eval_episodes,
-            args.n_way,
             args.profile_episodes,
             args.save_every,
         )
@@ -791,7 +852,7 @@ def main():
         or not 2 <= args.height <= 15
         or not 2 <= args.seq_len <= 256
         or not 2 <= args.drop_seq_len <= 256
-        or args.n_way < 2
+        or (args.n_way is not None and args.n_way < 2)
     ):
         p.error("Invalid experiment sizes or train fraction")
     if min(args.seeds) < 0 or len(set(args.seeds)) != len(args.seeds):
@@ -803,7 +864,6 @@ def main():
         if args.log_root
         else (args.result_root / "_logs").resolve()
     )
-
     log_context = start_batch_logging(args)
     try:
         cfg = read_config(args.paths_config)

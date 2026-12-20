@@ -31,13 +31,14 @@ SCRIPT="$HERE/protonet_tor.py"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$HYPERTOR_ROOT:$EASYFSL_ROOT:${PYTHONPATH:-}"
+source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
 init_experiment_logging "$0" "$@"
 
 # Keep the experiment grid and data split controlled by environment variables
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--k-shot|--tcp-aug|--seed|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+    --dataset|--k-shot|--tcp-aug|--seed|--train-labels|--test-labels|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
       echo "Use batch environment variables instead of $arg" >&2
       exit 2
       ;;
@@ -76,6 +77,8 @@ for dataset in $DATASETS; do
       ;;
   esac
 
+  class_labels="$(experiment_global_labels "$dataset")"
+
   if [[ ! -d "$data_pcap_dir" ]]; then
     echo "PCAP directory does not exist for dataset '$dataset': $data_pcap_dir" >&2
     echo "Set DATA_ROOT to the directory containing _traces/." >&2
@@ -99,6 +102,7 @@ for dataset in $DATASETS; do
         output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
         run_logged "$output_dir" "$PYTHON" "$SCRIPT" \
           --dataset "$dataset" \
+          --train-labels "$class_labels" --test-labels "$class_labels" \
           --data-pcap-dir "$data_pcap_dir" \
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
           --train-fraction "$TRAIN_FRACTION" \

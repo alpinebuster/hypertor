@@ -36,6 +36,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$NETMAMBA_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}"
+source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
 init_experiment_logging "$0" "$@"
 
@@ -99,6 +100,8 @@ for dataset in $DATASETS; do
       ;;
   esac
 
+  class_labels="$(experiment_global_labels "$dataset")"
+
   if [[ ! -d "$data_pcap_dir" ]]; then
     echo "PCAP directory does not exist for dataset '$dataset': $data_pcap_dir" >&2
     echo "Set DATA_ROOT to the directory containing _traces/." >&2
@@ -117,6 +120,7 @@ for dataset in $DATASETS; do
         --netmamba-root "$NETMAMBA_ROOT" \
         --hypertor-root "$HYPERTOR_ROOT" \
         --dataset "$dataset" \
+        --labels "$class_labels" \
         --data-pcap-dir "$data_pcap_dir" \
         --cache-dir "$CACHE_ROOT/$dataset/cache" \
         --train-fraction "$TRAIN_FRACTION" \

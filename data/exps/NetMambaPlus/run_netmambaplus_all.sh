@@ -40,6 +40,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${LABEL_MAP_ROOT:=}"
 : "${CHECKPOINT:?Set CHECKPOINT to the official fuse3_mamba pre-training .pth file}"
 export CUDA_VISIBLE_DEVICES
+source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
 init_experiment_logging "$0" "$@"
 
@@ -50,7 +51,7 @@ init_experiment_logging "$0" "$@"
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
     case "${arg%%=*}" in
-        --dataset|--cache|--checkpoint|--k-shot|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+        --dataset|--cache|--checkpoint|--labels|--k-shot|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
             echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
@@ -76,6 +77,7 @@ for dataset in $DATASETS; do
         cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor" ;;
         *) echo "Unsupported dataset: $dataset" >&2; exit 2;;
     esac
+    class_labels="$(experiment_global_labels "$dataset")"
     [[ -d "$data_pcap_dir" ]] || { echo "PCAP directory missing for $dataset: $data_pcap_dir" >&2; exit 1; }
     prep_extra=()
     if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
@@ -105,6 +107,7 @@ for dataset in $DATASETS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
                 run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
                     --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" \
+                    --labels "$class_labels" \
                     --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
                     --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query 15 \
                     --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
