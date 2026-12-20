@@ -21,6 +21,7 @@ import random
 import re
 import sqlite3
 import tempfile
+import time
 from collections import OrderedDict, defaultdict
 from typing import Any, Iterator
 import zipfile
@@ -457,6 +458,7 @@ def _iter_packet_records(
     include_udp: bool = True,
     flow_mode: str = "cicflowmeter",
     with_native: bool = False,
+    progress_callback=None,
 ) -> Iterator[PacketRecord | tuple[PacketRecord, Any]]:
     # Import locally so the partitioning and reporting code can also be tested
     # using decoded PacketRecords without requiring a capture decoder.
@@ -465,7 +467,9 @@ def _iter_packet_records(
 
     cic = flow_mode == "cicflowmeter"
     with PcapReader(str(path)) as packets:
+        packet_count = 0
         for packet in packets:
+            packet_count += 1
             time_ns = int(packet.time * 1_000_000_000)
             # Collection period includes all captured packets, even non-TCP/UDP traffic
             if capture is not None:
@@ -473,6 +477,8 @@ def _iter_packet_records(
                 lo, hi = capture["first_ns"], capture["last_ns"]
                 capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
                 capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
+            if progress_callback is not None:
+                progress_callback(packet_count)
 
             tcp = packet.getlayer(TCP)
             if tcp is not None:
@@ -789,7 +795,9 @@ def _read_db(path: Path):
     )
 
 
-def _replay_selected_flows(path, database, wanted_ids, encode):
+def _replay_selected_flows(
+    path, database, wanted_ids, encode, *, progress_interval: float = 5.0
+):
     """Re-read native packets using the raw DB's partition options.
 
     encode(flow, raw, first_five, frame_lengths, packet_times) is called only
@@ -830,11 +838,107 @@ def _replay_selected_flows(path, database, wanted_ids, encode):
     )
     pending, result = {}, {}
     count = processed = 0
+
+    # The replay scans the complete capture, not only packets belonging to the
+    # selected test flows. Report raw packet progress so long PCAPs do not look
+    # stalled while the flow partitioner is working.
+    total_packets = int(capture.get("packet_count", 0))
+    total_transport_packets = int(capture.get("accepted_packet_count", 0))
+    total_bytes = path.stat().st_size
+    progress_interval = max(1.0, float(progress_interval))
+    started_at = time.monotonic()
+    last_report_at = started_at
+    last_report_packet = 0
+    raw_packets_seen = 0
+
+    def _duration(seconds):
+        seconds = max(0, int(seconds))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours:d}h{minutes:02d}m{seconds:02d}s"
+        if minutes:
+            return f"{minutes:d}m{seconds:02d}s"
+        return f"{seconds:d}s"
+
+    LOG.info(
+        "[RAW REPLAY START] %s | selected_flows=%d/%d | "
+        "raw_packets=%d | transport_packets=%d | size=%.2f MiB | mode=%s",
+        path.name,
+        len(wanted),
+        expected_count,
+        total_packets,
+        total_transport_packets,
+        total_bytes / (1024 * 1024),
+        options.flow_mode,
+    )
+
+    def report_progress(raw_packet_count, force=False):
+        nonlocal last_report_at, last_report_packet, raw_packets_seen
+        raw_packets_seen = raw_packet_count
+        now = time.monotonic()
+        if (
+            not force
+            and now - last_report_at < progress_interval
+            and raw_packet_count - last_report_packet < 25_000
+        ):
+            return
+
+        elapsed = max(now - started_at, 1e-9)
+        rate = raw_packet_count / elapsed
+        eta = (
+            (total_packets - raw_packet_count) / rate
+            if total_packets > raw_packet_count and rate > 0
+            else 0.0
+        )
+        raw_pct = (
+            min(100.0, 100.0 * raw_packet_count / total_packets)
+            if total_packets
+            else 100.0
+        )
+        transport_pct = (
+            min(100.0, 100.0 * processed / total_transport_packets)
+            if total_transport_packets
+            else 100.0
+        )
+        flow_pct = (
+            min(100.0, 100.0 * count / expected_count)
+            if expected_count
+            else 100.0
+        )
+        selected_pct = 100.0 * len(result) / len(wanted)
+        LOG.info(
+            "[RAW REPLAY PROGRESS] %s | packets=%d/%d (%.1f%%) | "
+            "transport=%d/%d (%.1f%%) | flows=%d/%d (%.1f%%) | "
+            "selected=%d/%d (%.1f%%, active=%d) | elapsed=%s | "
+            "speed=%.0f pkt/s | ETA=%s",
+            path.name,
+            raw_packet_count,
+            total_packets,
+            raw_pct,
+            processed,
+            total_transport_packets,
+            transport_pct,
+            count,
+            expected_count,
+            flow_pct,
+            len(result),
+            len(wanted),
+            selected_pct,
+            len(pending),
+            _duration(elapsed),
+            rate,
+            _duration(eta),
+        )
+        last_report_at = now
+        last_report_packet = raw_packet_count
+
     packets = _iter_packet_records(
         path,
         include_udp=options.include_udp,
         flow_mode=options.flow_mode,
         with_native=True,
+        progress_callback=report_progress,
     )
     for flow, record, native in _flow_events(packets, options):
         fid = flow.identity
@@ -867,6 +971,7 @@ def _replay_selected_flows(path, database, wanted_ids, encode):
                 f"Native replay disagrees with raw flow {database.name}:{fid}"
             )
         result[fid] = encode(flow, expected, prefix, lengths, times)
+    report_progress(raw_packets_seen, force=True)
     if (
         count != expected_count
         or count != capture["flow_count"]
@@ -876,6 +981,16 @@ def _replay_selected_flows(path, database, wanted_ids, encode):
         or _stat(path) != identity["stat"]
     ):
         raise RuntimeError(f"Native replay inventory mismatch: {path}")
+    LOG.info(
+        "[RAW REPLAY DONE] %s | selected_flows=%d/%d | "
+        "packets=%d/%d | elapsed=%s",
+        path.name,
+        len(result),
+        len(wanted),
+        raw_packets_seen,
+        total_packets,
+        _duration(time.monotonic() - started_at),
+    )
     return result
 
 
