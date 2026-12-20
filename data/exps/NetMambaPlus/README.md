@@ -4,71 +4,247 @@
 
 ## Getting Started
 
-- Install CUDA:
+### Install CUDA Toolkit
 
-  ```sh
-  # Download CUDA 12.1.1
-  wget https://developer.download.nvidia.com/compute/cuda/12.1.1/local_installers/cuda_12.1.1_530.30.02_linux.run
-  # Install CUDA Toolkit
-  sudo sh cuda_12.1.1_530.30.02_linux.run
-  # Configure CUDA environment
-  export CUDA_HOME=/usr/local/cuda-12.1 && export PATH=$CUDA_HOME/bin:$PATH && export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
-  ```
+Install CUDA Toolkit 12.1.1:
 
-- Create virtual environment with `python-3.10.13+`
+``` sh
+# Download CUDA 12.1.1
+wget https://developer.download.nvidia.com/compute/cuda/12.1.1/local_installers/cuda_12.1.1_530.30.02_linux.run
+# Install CUDA Toolkit
+sudo sh cuda_12.1.1_530.30.02_linux.run
+```
 
-  ```sh
-  curl -fsSL https://pyenv.run | bash
-  pyenv install 3.11.15
-  pyenv shell 3.11.15
-  pyenv virtualenv netmambaplus
-  pyenv activate netmambaplus
-  pip install "setuptools<81"
-  ```
+Configure CUDA for the current shell:
 
-- Install torch-2.2.0 + torchvision-0.17.0 with cu121
+``` sh
+export CUDA_HOME=/usr/local/cuda-12.1
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
 
-  ```sh
-  pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
-  pip install torch==2.2.0 torchvision==0.17.0 --index-url https://download.pytorch.org/whl/cu121
-  ```
+Verify the toolkit and GPU:
 
-- Install mamba_ssm-1.1.1 + causal_conv1d-1.1.2.post1
+``` sh
+which nvcc
+nvcc --version
+nvidia-smi
+```
 
-  ```sh
-  cd mamba-1p1p1
-  # export CUDA_HOME=/usr/local/cuda-12.1 && export PATH=$CUDA_HOME/bin:$PATH && export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
-  pip install -i https://pypi.org/simple ninja packaging numpy==1.26.4
-  # pip install --no-build-isolation -vvvv .
-  CUDA_HOME=/usr/local/cuda-12.1 PATH=/usr/local/cuda-12.1/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda-12.1/lib64:$LD_LIBRARY_PATH MAMBA_FORCE_BUILD=TRUE pip install --no-build-isolation -vvvv .
-  cd ..
-  ```
+The `nvcc` version should report CUDA 12.1.x. `nvidia-smi` should detect
+the NVIDIA GPU and driver.
 
-- Install others
+To make the CUDA environment persistent, add the three `export` lines
+above to `~/.bashrc`, then run `source ~/.bashrc`.
 
-  ```sh
-  pip install -r requirements.txt
-  ```
+### Create the Python environment
 
-- Install flash-attn-2.7.4.post1
+This guide uses Python 3.11.15 with `pyenv`:
 
-  ```sh
-  pip install flash-attn==2.7.4.post1 --no-build-isolation --no-cache-dir
-  ```
+``` sh
+pyenv install -s 3.11.15
+# Run this once when creating the environment.
+pyenv virtualenv 3.11.15 netmambaplus
+pyenv activate netmambaplus
+python --version
+```
 
-- Fast Test
+Install the build tools:
 
-  ```sh
-  DATASETS="sc" \
-  SHOTS="10" \
-  AUGS="no_aug aug" \
-  RESULT_ROOT="./results/debug_netmambaplus" \
-  CHECKPOINT=../checkpoints/fuse3_mamba_pretrain.pth \
-  bash run_netmambaplus_all.sh \
-      --ft-steps 2 \
-      --ft-batch-size 4 \
-      --query-batch-size 16 \
-      --eval-episodes 5 \
-      --warmup 2 \
-      --log-every 1
-  ```
+``` sh
+python -m pip install --upgrade pip wheel
+python -m pip install "setuptools<81"
+```
+
+If the environment already exists, do not recreate it; activate it with:
+
+``` sh
+pyenv activate netmambaplus
+```
+
+### Install PyTorch 2.2.0 with CUDA 12.1
+
+Install the PyTorch and torchvision versions specified by NetMambaPlus:
+
+``` sh
+python -m pip install \
+    torch==2.2.0 \
+    torchvision==0.17.0 \
+    --index-url https://download.pytorch.org/whl/cu121
+```
+
+Verify the installed versions before compiling any CUDA extension:
+
+``` sh
+python - <<'PY'
+import torch
+import torchvision
+
+print("PyTorch:", torch.__version__)
+print("PyTorch CUDA:", torch.version.cuda)
+print("torchvision:", torchvision.__version__)
+print("CUDA available:", torch.cuda.is_available())
+
+assert torch.__version__.startswith("2.2.0"), "Expected PyTorch 2.2.0"
+assert torch.version.cuda == "12.1", "Expected PyTorch CUDA 12.1"
+PY
+```
+
+### Install the project requirements
+
+From the NetMambaPlus repository root:
+
+``` sh
+python -m pip install -r requirements.txt
+```
+
+The `kernels` package is not required by the NetMambaPlus installation
+instructions. Do not add `kernels==0.19.3` to this environment: it
+introduces a separate Hugging Face Hub version constraint.
+
+### Install Mamba 1.1.1 and causal_conv1d 1.1.2.post1
+
+The bundled `mamba-1p1p1/setup.py` declares `causal_conv1d==1.1.2.post1`
+as an installation dependency. Therefore, installing the bundled Mamba
+package with pip also requests that exact causal-conv1d version.
+
+First install the build prerequisites:
+
+``` sh
+python -m pip install ninja packaging wheel numpy==1.26.2
+```
+
+Build and install the bundled Mamba source:
+
+``` sh
+cd mamba-1p1p1
+CUDA_HOME=/usr/local/cuda-12.1 PATH=/usr/local/cuda-12.1/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda-12.1/lib64:$LD_LIBRARY_PATH MAMBA_FORCE_BUILD=TRUE pip install --no-build-isolation -vvvv .
+cd ..
+```
+
+`MAMBA_FORCE_BUILD=TRUE` forces a local Mamba build instead of trying to
+use a prebuilt wheel. `MAX_JOBS=1` limits Ninja's parallel build jobs
+and can reduce peak memory use.
+
+Verify the packages:
+
+``` sh
+python -m pip show mamba-ssm causal-conv1d
+```
+
+### Install FlashAttention 2.7.4.post1
+
+Build FlashAttention from source. The following settings deliberately
+use one Ninja job and one NVCC thread to reduce memory pressure:
+
+``` sh
+set -o pipefail
+FLASH_ATTENTION_FORCE_BUILD=TRUE python -m pip install flash-attn==2.7.4.post1 --no-build-isolation --no-cache-dir -v 2>&1 | tee /tmp/flash-attn-build.log
+```
+
+If the build fails, extract the first actual compiler error rather than
+only the final Python traceback:
+
+``` sh
+grep -n -m 20 -B 5 -A 10 -Ei \
+'FAILED:|error:|fatal error:|nvcc fatal|ptxas fatal|Killed|unsupported GNU' \
+/tmp/flash-attn-build.log
+```
+
+Also check available memory:
+
+``` sh
+free -h
+```
+
+### Verify the complete environment
+
+Run:
+
+``` sh
+python -m pip check
+```
+
+Then verify the core imports and CUDA runtime:
+
+``` sh
+python - <<'PY'
+import torch
+import torchvision
+import triton
+import transformers
+import huggingface_hub
+import flash_attn
+import mamba_ssm
+import causal_conv1d
+
+print("PyTorch:", torch.__version__)
+print("torchvision:", torchvision.__version__)
+print("CUDA:", torch.version.cuda)
+print("CUDA available:", torch.cuda.is_available())
+print("Triton:", triton.__version__)
+print("Transformers:", transformers.__version__)
+print("HuggingFace Hub:", huggingface_hub.__version__)
+print("FlashAttention:", flash_attn.__version__)
+print("Mamba: import OK")
+print("causal_conv1d: import OK")
+PY
+```
+
+A successful import confirms that the Python packages are discoverable.
+For a minimal FlashAttention CUDA execution test:
+
+``` sh
+python - <<'PY'
+import torch
+from flash_attn import flash_attn_func
+
+assert torch.cuda.is_available()
+
+q = torch.randn(1, 128, 4, 64, device="cuda", dtype=torch.float16)
+k = torch.randn(1, 128, 4, 64, device="cuda", dtype=torch.float16)
+v = torch.randn(1, 128, 4, 64, device="cuda", dtype=torch.float16)
+
+out = flash_attn_func(q, k, v)
+print("FlashAttention output:", tuple(out.shape))
+print("FlashAttention CUDA test: OK")
+PY
+```
+
+If `pip check` reports conflicts involving packages that are not part of
+this project (for example, packages left over from an older
+environment), inspect those packages separately. Do not blindly upgrade
+PyTorch, Triton, Transformers, or the pinned project dependencies to
+silence unrelated conflicts.
+
+### Fast Test
+
+After all dependencies are installed and the checkpoint/data paths are
+correct:
+
+``` sh
+DATASETS="sc" \
+SHOTS="10" \
+AUGS="no_aug aug" \
+RESULT_ROOT="./results/debug_netmambaplus" \
+CHECKPOINT=./fuse3_mamba_pretrain.pth \
+bash run_netmambaplus_all.sh \
+    --ft-steps 2 \
+    --ft-batch-size 4 \
+    --query-batch-size 16 \
+    --eval-episodes 5 \
+    --warmup 2 \
+    --log-every 1
+```
+
+Make sure the checkpoint path and dataset paths match the local
+directory layout before running.
+
+## References
+
+-   NetMambaPlus: https://github.com/wangtz19/NetMambaPlus
+-   NetMambaPlus requirements:
+    https://raw.githubusercontent.com/wangtz19/NetMambaPlus/main/requirements.txt
+-   FlashAttention v2.7.4.post1:
+    https://github.com/Dao-AILab/flash-attention/tree/v2.7.4.post1
+-   PyTorch CUDA 12.1 wheels: https://download.pytorch.org/whl/cu121
