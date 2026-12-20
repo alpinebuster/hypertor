@@ -574,7 +574,7 @@ def main():
         default="bi",
         help="Shared HyperTor IDs require bidirectional flows",
     )
-    p.add_argument("--size-key", choices=["sizes", "signed_sizes"], default="sizes")
+    p.add_argument("--size-key", choices=["sizes", "signed_sizes"], default="signed_sizes")
     p.add_argument(
         "--debias",
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
