@@ -44,17 +44,23 @@ class TCPAugmentationConfig:
     simulate_packet_duplication: bool = False
 
     # Per-flow upper bound for packet loss/shift/duplication probability.
-    max_rate: float = 0.365  # 0.404
+    # Conservative default: the simulator draws a per-flow rate uniformly in
+    # [0, max_rate], so 0.365 means an expected 18.25% loss/reorder rate.
+    # Keep the default perturbation small; stronger stress tests should opt in.
+    max_rate: float = 0.05
     max_rtt: float = 0.011  # seconds
     mss: int = 1460
     seed: Optional[int] = None
-    anomaly_delay: float = 0.3  # 300 ms, normal RTT: 10-50 ms, peak RTT: 150-300+ ms
+    anomaly_delay: float = 0.3  # seconds
+    anomaly_probability: float = 0.01
     loc: float = 6e-06  # 6 μs
     scale: float = 0.012  # 12 ms
     target_seq_len: int = 100
     drop_seq_len: int = 3
     num_newold_flows: int = 1
-    simulation_seeds: tuple[int, int] = (2000, 2026)
+    # Inclusive pool of deterministic simulator seeds. The cache builder picks
+    # one seed per selected source Flow; a range never multiplies sample count.
+    simulation_seeds: tuple[int, int] = (2026, 2026)
     simulation_samples_perclass: int = 6
 
     def __post_init__(self) -> None:
@@ -82,8 +88,13 @@ class TCPAugmentationConfig:
             or self.loc < 0
             or not math.isfinite(self.anomaly_delay)
             or self.anomaly_delay < 0
+            or not math.isfinite(self.anomaly_probability)
+            or not 0 <= self.anomaly_probability <= 1
         ):
-            raise ValueError("loc and anomaly_delay must be finite and nonnegative")
+            raise ValueError(
+                "loc/anomaly_delay must be finite and nonnegative and "
+                "anomaly_probability must be in [0, 1]"
+            )
 
         self.simulation_seeds = _normalize_seed_range(self.simulation_seeds)
 
@@ -190,7 +201,7 @@ class TCPSequenceSimulator:
         delays: list[float] = []
         while len(delays) < seq_length:
             t = random.random()
-            if t < 0.1:
+            if t < self.aug_config.anomaly_probability:
                 delays.append(self.anomaly_delay)
             else:
                 delays.append(np.random.exponential(scale=self.scale) + self.loc)

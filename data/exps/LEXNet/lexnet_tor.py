@@ -103,9 +103,7 @@ def load_pool(args, augment):
     records = pc._inventory(root, options)
     with pc._build_lock(cache / ".build.lock"):
         unique, _ = pc._deduplicate(root, records, cache, options.deduplicate)
-        raw_sources = [
-            (s, pc._raw_cache(root, s, cache, options)) for s in unique
-        ]
+        raw_sources = [(s, pc._raw_cache(root, s, cache, options)) for s in unique]
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, _ = pc._select_flows(
             raw_sources, args.samples_per_label, args.drop_seq_len, args.data_seed
@@ -116,9 +114,9 @@ def load_pool(args, augment):
     # Cache raw-derived signed arrays, not HyperTor's normalized tensors
     # Only selected original flows contribute labels. Each augmented view has the same origin
     cfg = TCPAugmentationConfig(
-        simulate_nagle=augment,
-        simulate_packet_shift=augment,
-        simulate_packet_loss=augment,
+        simulate_nagle=augment and args.nagle,
+        simulate_packet_shift=augment and args.shift,
+        simulate_packet_loss=augment and args.loss,
         simulate_packet_duplication=False,
         target_seq_len=T,
         drop_seq_len=args.drop_seq_len,
@@ -167,7 +165,10 @@ def load_pool(args, augment):
                     # Augmentation is generated only for original Train TCP flows.
                     for j in range(args.aug_variants):
                         seed = int(
-                            pc._digest([args.aug_seed + j, db.stem, identity])[:8], 16
+                            pc._digest(
+                                [args.aug_seed + j, str(db.resolve()), identity]
+                            )[:8],
+                            16,
                         )
                         with pc._isolated_seed(seed):
                             augmented = sim.augment_tcp_sequence(raw.copy())
@@ -298,9 +299,18 @@ def episode(data, labels, n, k, q, rng):
     sb, sa, sy, qb, qy = [], [], [], [], []
     for j, label in enumerate(chosen):
         b, a = data[label]
-        # Retains independent support/query sampling as requested.
-        s = rng.choice(len(b), k, replace=False)
-        t = rng.choice(len(b), q, replace=False)
+        if len(b) < k + q:
+            raise ValueError(
+                f"class {label}: only {len(b)} independent source Flows, but a "
+                f"disjoint {k}-shot/{q}-query episode requires {k + q}. "
+                "Increase --samples-per-label or lower --train-fraction; "
+                "Support/Query overlap is disabled."
+            )
+        # Support and Query must be drawn from different original Flow IDs.
+        # Augmentation views are attached to each base row and never become
+        # additional independent examples.
+        selected = rng.choice(len(b), k + q, replace=False)
+        s, t = selected[:k], selected[k:]
         sb.append(b[s])
         sa.append(a[s])
         sy.extend([j] * k)
@@ -756,7 +766,9 @@ def evaluate(args, state, data, labels, n, device):
             data, labels, n, args.k_shot, args.q_query, rng
         )
         if sa.shape[1] != 0:
-            raise RuntimeError("Clean Test invariant violated: Support contains augmented views")
+            raise RuntimeError(
+                "Clean Test invariant violated: Support contains augmented views"
+            )
 
         # Stage clean Support and Query tensors before latency measurement
         sb, sy = tensor(sb, device), tensor(sy, device)
@@ -765,9 +777,7 @@ def evaluate(args, state, data, labels, n, device):
         sync(device)
         reset_peak(device)
         start = time.perf_counter()
-        model, transfer_info = adapt(
-            args, state, chosen_labels, n, sb, sy, device
-        )
+        model, transfer_info = adapt(args, state, chosen_labels, n, sb, sy, device)
         sync(device)
         ad = (time.perf_counter() - start) * 1000
         am = peak(device)
@@ -922,6 +932,8 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         test_support_augmented=False,
         test_query_augmented=False,
         augmentation_protocol="source_train_only_aug_clean_support_clean_query",
+        split_protocol="original_flow_train_test_and_episode_disjoint",
+        episode_protocol="support_query_disjoint_by_original_flow_id",
         config=vars(args),
     )
 
@@ -991,16 +1003,25 @@ def parser():
     p.add_argument("--hypertor-root", default="")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
-        "--include-udp", action=argparse.BooleanOptionalAction, default=True,
+        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
+    )
+    p.add_argument(
+        "--include-udp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
     p.add_argument(
-        "--pcap-flow-mode", choices=("cicflowmeter", "legacy"), default="cicflowmeter",
+        "--pcap-flow-mode",
+        choices=("cicflowmeter", "legacy"),
+        default="cicflowmeter",
         help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--tcp-aug", action="store_true")
+    p.add_argument("--nagle", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--shift", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--loss", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--grow-target", action="store_true")
     p.add_argument("--grow-source", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
@@ -1017,7 +1038,7 @@ def parser():
         n_way=0,
         k_shot=10,
         q_query=15,
-        samples_per_label=100,
+        samples_per_label=200,
         packet_limit=256,
         drop_seq_len=3,
         data_seed=2026,
@@ -1064,6 +1085,7 @@ def smoke(args, reference=False):
     global build_model
 
     if reference:
+
         class Ref(nn.Module):
             def __init__(self, n, owners):
                 super().__init__()
@@ -1226,6 +1248,22 @@ def main():
         raise ValueError("Specify --data-pcap-dir --cache-dir --output-dir")
     if not 0.0 < args.train_fraction < 1.0:
         raise ValueError("--train-fraction must be strictly between 0 and 1")
+    expected_test_flows = args.samples_per_label - math.floor(
+        args.samples_per_label * args.train_fraction
+    )
+    if expected_test_flows < args.k_shot + args.q_query:
+        minimum_samples = args.k_shot + args.q_query
+        while (
+            minimum_samples - math.floor(minimum_samples * args.train_fraction)
+            < args.k_shot + args.q_query
+        ):
+            minimum_samples += 1
+        raise ValueError(
+            f"The requested split yields {expected_test_flows} Test Flows/class, "
+            f"but disjoint {args.k_shot}-shot/{args.q_query}-query evaluation "
+            f"requires {args.k_shot + args.q_query}. Use at least "
+            f"--samples-per-label {minimum_samples}, or lower --train-fraction."
+        )
     if not (
         0 <= args.aug_probability <= 1
         and args.aug_variants >= 1
@@ -1234,6 +1272,10 @@ def main():
         and 1 <= args.prototypes <= args.max_prototypes
     ):
         raise ValueError("Invalid augmentation/prototype configuration")
+    if args.tcp_aug and not any((args.nagle, args.shift, args.loss)):
+        raise ValueError(
+            "--tcp-aug requires at least one of --nagle, --shift, or --loss"
+        )
     if (
         min(
             args.train_steps,
@@ -1270,14 +1312,21 @@ def main():
     if not 2 <= n <= len(test_labels):
         raise ValueError("Invalid N-way")
     for k in test_labels:
-        if len(raw_test[k][0]) < max(args.k_shot, args.q_query):
-            raise ValueError(f"class {k} too few flows")
+        if len(raw_test[k][0]) < args.k_shot + args.q_query:
+            raise ValueError(
+                f"class {k} has {len(raw_test[k][0])} Test Flows, but disjoint "
+                f"{args.k_shot}-shot/{args.q_query}-query evaluation requires "
+                f"{args.k_shot + args.q_query}. Increase --samples-per-label "
+                "or lower --train-fraction."
+            )
 
     scalers = fit_scalers(raw_train, train_labels)
     train = normalized_pool({k: raw_train[k] for k in train_labels}, scalers)
     test = normalized_pool({k: raw_test[k] for k in test_labels}, scalers)
     if any(test[k][1].shape[1] != 0 for k in test_labels):
-        raise RuntimeError("Clean Test invariant violated: Test contains augmentation views")
+        raise RuntimeError(
+            "Clean Test invariant violated: Test contains augmentation views"
+        )
     if args.prepare_only:
         print(json.dumps({"data_split": split_stats}, indent=2))
         print("Data prepared")

@@ -43,11 +43,11 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_list(
     "simulation_seeds",
-    ["2000", "2026"],
-    "Seeds range of tcp-enhanced sequence augmentation.",
+    ["2026", "2026"],
+    "Inclusive seed range for TCP augmentation (default: one deterministic seed).",
 )
 flags.DEFINE_integer(
     "simulation_samples_perclass",
     20,
-    "Number of tcp-enhanced augmentation samples to use.",
+    "Total number of distinct TCP source Flows to augment per class across all seeds.",
 )

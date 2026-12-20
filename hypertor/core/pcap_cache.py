@@ -35,7 +35,7 @@ SCHEMA = "hypertor-pcap"
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
 RAW_CACHE_VERSION = 1
-VIEW_CACHE_VERSION = 1
+VIEW_CACHE_VERSION = 3
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -239,6 +239,9 @@ def _effective_augmentation_config(augmentation) -> dict[str, Any]:
 
     if flags["simulate_nagle"] or flags["simulate_packet_duplication"]:
         effective["anomaly_delay"] = float(augmentation.anomaly_delay)
+        effective["anomaly_probability"] = float(
+            augmentation.anomaly_probability
+        )
         effective["loc"] = float(augmentation.loc)
         effective["scale"] = float(augmentation.scale)
 
@@ -1276,6 +1279,15 @@ def _isolated_seed(seed: int):
 
 
 def _build_arrays(selected, augmentation, simulator_class):
+    """Build one training view per original Flow, optionally replacing it.
+
+    ``simulation_samples_perclass`` is a class-level budget across the whole
+    seed range, not a per-seed multiplier. Each selected TCP Flow receives at
+    most one augmented view in this cache. Replacing the clean row (rather than
+    appending another row) preserves the original Flow sampling weight and
+    prevents augmented copies from being mistaken for independent examples by
+    HyperTor's TaskGenerator.
+    """
     enabled = any(
         getattr(augmentation, name)
         for name in (
@@ -1298,7 +1310,9 @@ def _build_arrays(selected, augmentation, simulator_class):
         ]
         sequences = [sequence for sequence, _ in loaded]
         protocols = [protocol for _, protocol in loaded]
-        base_ids = [f"{db.stem}:{identity}" for db, identity, _ in references]
+        # Include the full resolved capture path: equal PCAP basenames in
+        # different subdirectories must never collapse into one source Flow.
+        base_ids = [f"{db.resolve()}:{identity}" for db, identity, _ in references]
         samples = [
             _normalize_features(_fit(sequence, augmentation.target_seq_len))
             for sequence in sequences
@@ -1307,24 +1321,54 @@ def _build_arrays(selected, augmentation, simulator_class):
         origins = list(base_ids)
         seeds = [-1] * len(samples)
         sample_protocols = list(protocols)
+        augmented_indices: list[int] = []
+
         if enabled:
-            # The simulator models TCP behavior (Nagle/RTO/retransmission)
-            # Keep UDP samples as observed; only augment selected TCP flows
-            tcp_indices = [i for i, protocol in enumerate(protocols) if protocol == 6]
-            take = augmentation.simulation_samples_perclass
+            # The simulator models TCP behavior (Nagle/RTO/retransmission).
+            # Keep UDP samples as observed; only augment selected TCP flows.
+            tcp_indices = np.asarray(
+                [i for i, protocol in enumerate(protocols) if protocol == 6],
+                dtype=np.int64,
+            )
+            requested = augmentation.simulation_samples_perclass
             take = (
                 len(tcp_indices)
-                if take is None or take <= 0
-                else min(take, len(tcp_indices))
+                if requested is None or requested <= 0
+                else min(int(requested), len(tcp_indices))
             )
-            for seed in range(first, last + 1):
-                for index in tcp_indices[:take]:
-                    # Stable per-flow randomness; `simulator.seed` stays None to avoid
-                    # reseeding Torch/CUDA or changing cuDNN backend flags
+            if take:
+                selection_seed = int(
+                    _digest(
+                        [
+                            augmentation.seed,
+                            int(label),
+                            base_ids,
+                            "tcp-source-selection-v3",
+                        ]
+                    )[:8],
+                    16,
+                )
+                selection_rng = np.random.default_rng(selection_seed)
+                selected_tcp = np.sort(
+                    selection_rng.choice(tcp_indices, size=take, replace=False)
+                )
+
+                # The inclusive seed range is a pool of deterministic simulator
+                # seeds. Pick exactly one seed per selected source Flow. Do not
+                # create one copy per seed: that was the source of the 27x
+                # oversampling seen with (2000, 2026).
+                seed_count = last - first + 1
+                for index in selected_tcp.tolist():
+                    seed_token = int(
+                        _digest([base_ids[index], int(label), "tcp-view-seed-v3"])[
+                            :8
+                        ],
+                        16,
+                    )
+                    seed = first + (seed_token % seed_count)
                     derived = int(
                         _digest([seed, augmentation.seed, base_ids[index]])[:8], 16
                     )
-
                     with _isolated_seed(derived):
                         sample = simulator.augment_tcp_sequence(sequences[index])
 
@@ -1334,11 +1378,11 @@ def _build_arrays(selected, augmentation, simulator_class):
                     ):
                         raise ValueError("TCP simulator returned invalid features")
 
-                    samples.append(_normalize_features(sample))
-                    origins.append(base_ids[index])
-                    sources.append(references[index][2])
-                    seeds.append(seed)
-                    sample_protocols.append(6)  # augmented samples are TCP-only
+                    # One row remains one original Flow. The clean view is
+                    # replaced, not duplicated, so sampling weights stay equal.
+                    samples[index] = _normalize_features(sample)
+                    seeds[index] = seed
+                    augmented_indices.append(index)
 
         arrays[label] = np.stack(samples, axis=0)[:, None, :, :]
         provenance[f"base_id_{label}"] = np.asarray(origins)
@@ -1347,7 +1391,9 @@ def _build_arrays(selected, augmentation, simulator_class):
         provenance[f"protocol_{label}"] = np.asarray(sample_protocols, dtype=np.uint8)
         counts[str(label)] = {
             "base": len(sequences),
-            "augmented": len(samples) - len(sequences),
+            "augmented": len(augmented_indices),
+            "unique_augmented_sources": len(augmented_indices),
+            "total_rows": len(samples),
         }
 
     return arrays, provenance, counts

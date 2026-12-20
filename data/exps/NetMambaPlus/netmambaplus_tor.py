@@ -9,8 +9,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from src.util.loader_model import get_model_classifier
-from src.util.lr_decay import param_groups_lrd
 
 def sha(path):
     h = hashlib.sha256()
@@ -56,14 +54,16 @@ def load_data(path):
         )
 
     if (
-        meta.get("schema") != 4
-        or meta.get("aug_variants") != 0
+        meta.get("schema") != 5
+        or not isinstance(meta.get("aug_variants"), int)
+        or meta.get("aug_variants", -1) < 0
         or meta.get("test_augmented_samples") != 0
         or meta.get("pool") != "test"
         or meta.get("split_protocol") != "hypertor_flow_level_class_stratified"
     ):
         raise ValueError(
-            "Expected a new HyperTor Test cache; rerun prepare_netmambaplus_tor.py"
+            "Expected a current HyperTor Test cache with optional Support-only views; "
+            "rerun prepare_netmambaplus_tor.py"
         )
     manifest = meta["split_manifest"]
     digest = hashlib.sha256(
@@ -96,8 +96,8 @@ def load_data(path):
 
     m = len(y)
     if (
-        meta.get("schema") != 4
-        or meta.get("aug_variants") != 0
+        meta.get("schema") != 5
+        or sa.shape[1] != meta.get("aug_variants")
         or meta.get("test_augmented_samples") != 0
         or meta["seq_len"] != 20
         or b.shape != (m, 1600)
@@ -106,7 +106,7 @@ def load_data(path):
         or t.shape != (m, 20)
         or sa.ndim != 3
         or sa.shape[0] != m
-        or sa.shape[1] != 0
+        or sa.shape[1] != meta.get("aug_variants")
         or sa.shape[2] != 20
         or sa.shape != ta.shape
         or ids.shape != (m,)
@@ -140,7 +140,7 @@ def load_data(path):
     )
 
 
-def make_episode(data, labels, n, k, q, rng, disjoint=False):
+def make_episode(data, labels, n, k, q, rng, disjoint=True):
     classes = rng.choice(labels, n, replace=False)
     si = []
     qi = []
@@ -183,6 +183,9 @@ def tensors(data, idx, labels, device, include_aug=False):
     s = torch.as_tensor(data["sizes"][idx], device=device, dtype=torch.float32)
     t = torch.as_tensor(data["intervals"][idx], device=device, dtype=torch.float32)
     y = torch.as_tensor(labels, device=device, dtype=torch.long)
+    tcp_mask = torch.as_tensor(
+        data["protocols"][idx] == 6, device=device, dtype=torch.bool
+    )
     sa = (
         torch.as_tensor(data["aug_sizes"][idx], device=device, dtype=torch.float32)
         if include_aug
@@ -193,10 +196,15 @@ def tensors(data, idx, labels, device, include_aug=False):
         if include_aug
         else None
     )
-    return b, s, t, y, sa, ta
+    return b, s, t, y, sa, ta, tcp_mask
 
 
 def official_model(args, n, size_key, device):
+    # Keep the CPU reference smoke test independent of the optional fused-Mamba
+    # dependencies (timm, causal-conv1d, mamba-ssm).
+    from src.util.loader_model import get_model_classifier
+    from src.util.lr_decay import param_groups_lrd
+
     root = Path(args.netmamba_root).resolve()
     src = root / "src"
     if not (src / "util" / "loader_model.py").is_file():
@@ -288,10 +296,30 @@ def logits(model, b, s, t):
 
 
 def run_episode(model, groups, initial, support, query, args, device):
-    b, s, t, y, sa, ta = support
-    qb, qs, qt, qy, _, _ = query
-    if sa is not None or ta is not None:
-        raise RuntimeError("Clean Test invariant violated: Support contains augmented views")
+    b, s, t, y, sa, ta, tcp_mask = support
+    qb, qs, qt, qy, _, _, _ = query
+    augmented_count = 0
+    if args.tcp_aug:
+        if sa is None or ta is None or sa.shape[1] < 1:
+            raise ValueError(
+                "--tcp-aug requires a cache prepared with --aug-variants >= 1"
+            )
+        if sa.shape != ta.shape or sa.shape[0] != len(y):
+            raise ValueError("invalid Support augmentation tensors")
+        # Augment only TCP Support rows. Query is always created without views.
+        use_aug = (torch.rand(len(y), device=device) < args.aug_probability) & tcp_mask
+        augmented_count = int(use_aug.sum().item())
+        if augmented_count:
+            row = torch.arange(len(y), device=device)
+            variant = torch.randint(sa.shape[1], (len(y),), device=device)
+            chosen_s = sa[row, variant]
+            chosen_t = ta[row, variant]
+            s = torch.where(use_aug[:, None], chosen_s, s)
+            t = torch.where(use_aug[:, None], chosen_t, t)
+    elif sa is not None or ta is not None:
+        # No-Aug arms deliberately ignore cached Support views.
+        sa = ta = None
+
     # Include restore, fresh head, optimizer construction, and all support-only updates
     model.zero_grad(set_to_none=True)
     sync(device)
@@ -308,7 +336,6 @@ def run_episode(model, groups, initial, support, query, args, device):
     ns = len(y)
     for step in range(args.ft_steps):
         optimizer.zero_grad(set_to_none=True)
-        # Fine-tune only on original, unaugmented Test Support flows.
         for i in range(0, ns, micro):
             sl = slice(i, min(i + micro, ns))
             z = logits(model, b[sl], s[sl], t[sl])
@@ -348,6 +375,8 @@ def run_episode(model, groups, initial, support, query, args, device):
 
     return {
         "accuracy_pct": 100 * (out.argmax(1) == qy).float().mean().item(),
+        "support_augmented_count": augmented_count,
+        "support_augmented_fraction": augmented_count / max(1, len(y)),
         "adaptation_ms": elapsed,
         "query_ms_per_episode": q_ms,
         "adaptation_peak_memory_gb": mem,
@@ -376,9 +405,9 @@ def evaluate(data, args, model, groups, device):
     ):
         raise ValueError(f"Invalid N-way or requested labels: {labels}, N={n}")
 
-    required = (
-        args.k_shot + args.q_query if args.disjoint else max(args.k_shot, args.q_query)
-    )
+    # NetMamba+ uses a held-out Support/Query pool. Source Flow IDs must be
+    # disjoint even when Support views are augmented.
+    required = args.k_shot + args.q_query
     small = {
         c: int(np.sum(data["labels"] == c))
         for c in labels
@@ -386,8 +415,10 @@ def evaluate(data, args, model, groups, device):
     }
     if small:
         raise ValueError(f"Need {required} base flows per class; insufficient {small}")
-    if data["aug_sizes"].shape[1] != 0 or data["aug_intervals"].shape[1] != 0:
-        raise RuntimeError("Clean Test invariant violated: paired cache contains augmented views")
+    if args.tcp_aug and data["aug_sizes"].shape[1] == 0:
+        raise ValueError("--tcp-aug requires --aug-variants >= 1 in the prepared cache")
+    if not args.disjoint:
+        raise ValueError("Support/Query overlap is disabled; use --disjoint")
 
     initial = {k: v.detach().clone() for k, v in model.state_dict().items()}
     rows = []
@@ -409,11 +440,9 @@ def evaluate(data, args, model, groups, device):
                 np.random.SeedSequence([args.seed, phase, idx]).generate_state(1)[0]
             )
             seed_all(seed)
-            support = tensors(data, si, sy, device, include_aug=False)
-            query = tensors(data, qi, qy, device)
-            row = run_episode(
-                model, groups, initial, support, query, args, device
-            )
+            support = tensors(data, si, sy, device, include_aug=args.tcp_aug)
+            query = tensors(data, qi, qy, device, include_aug=False)
+            row = run_episode(model, groups, initial, support, query, args, device)
 
             if i >= 0:
                 row.update(
@@ -458,13 +487,22 @@ def evaluate(data, args, model, groups, device):
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
-        tcp_aug=False,
+        tcp_aug=bool(args.tcp_aug),
         train_tcp_aug=None,  # external official checkpoint; pretraining augmentation is unknown here
         test_tcp_aug=False,
         test_augmented_samples=0,
-        test_support_augmented=False,
+        test_support_augmented=bool(args.tcp_aug),
         test_query_augmented=False,
-        augmentation_protocol="none_clean_support_clean_query_pretrained_checkpoint",
+        support_augmented_views=int(data["meta"].get("support_augmented_samples", 0)),
+        support_aug_probability=float(args.aug_probability) if args.tcp_aug else 0.0,
+        mean_support_augmented_per_episode=summarize(
+            rows, "support_augmented_count", np.mean
+        ),
+        augmentation_protocol=(
+            "support_only_tcp_aug_clean_query_pretrained_checkpoint"
+            if args.tcp_aug
+            else "none_clean_support_clean_query_pretrained_checkpoint"
+        ),
         include_udp=bool(data["meta"].get("include_udp", False)),
         pcap_flow_mode=data["meta"].get("pcap_flow_mode", "legacy"),
         idle_timeout=data["meta"].get("idle_timeout", 120.0),
@@ -566,7 +604,12 @@ def main():
     p.add_argument("--n-way", type=int)
     p.add_argument("--k-shot", type=int, default=10)
     p.add_argument("--q-query", type=int, default=15)
-    p.add_argument("--disjoint", action="store_true")
+    p.add_argument(
+        "--disjoint",
+        action="store_true",
+        default=True,
+        help="Require distinct original Flow IDs for Support and Query (always enabled)",
+    )
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--aug-probability", type=float, default=0.5)
     p.add_argument("--ft-steps", type=int, default=20)
@@ -597,9 +640,6 @@ def main():
         help="CPU synthetic reference only, no real Mamba",
     )
     a = p.parse_args()
-    if a.tcp_aug:
-        p.error("NetMamba+ adapter has no Train split; Test-time augmentation is disabled. Use a clean Test cache and omit --tcp-aug.")
-
     seed_all(a.seed)
     if (
         min(
@@ -641,7 +681,17 @@ def main():
             "intervals": rng.uniform(0.5, 1, (m, 20)).astype("f"),
             "aug_sizes": np.empty((m, 0, 20), dtype="f"),
             "aug_intervals": np.empty((m, 0, 20), dtype="f"),
-            "meta": {"schema": 4, "pool": "test", "split_protocol": "synthetic_reference", "aug_variants": 0, "test_augmented_samples": 0, "size_key": "sizes", "seq_len": 20},
+            "protocols": np.asarray([6] * m, dtype=np.uint8),
+            "meta": {
+                "schema": 5,
+                "pool": "test",
+                "split_protocol": "synthetic_reference",
+                "aug_variants": 0,
+                "test_augmented_samples": 0,
+                "support_augmented_samples": 0,
+                "size_key": "sizes",
+                "seq_len": 20,
+            },
         }
 
         class Ref(nn.Module):
@@ -659,11 +709,27 @@ def main():
         model = Ref()
         device = torch.device("cpu")
         with tempfile.TemporaryDirectory() as d:
-            a.output_dir = d
+            a.output_dir = str(Path(d) / "clean")
             result = evaluate(
                 data, a, model, lambda: [{"params": model.parameters()}], device
             )
             assert result["target_params_m"] == 21 / 1e6 and result["gpu_hours"] is None
+
+            # Exercise the Support-only augmentation branch. Every synthetic
+            # source is TCP and aug_probability=1, so each Support row must use
+            # one cached view while Query remains on its clean tensors.
+            data["aug_sizes"] = rng.uniform(0, 1500, (m, 1, 20)).astype("f")
+            data["aug_intervals"] = rng.uniform(0.5, 1, (m, 1, 20)).astype("f")
+            data["meta"].update(aug_variants=1, support_augmented_samples=m)
+            a.tcp_aug = True
+            a.aug_probability = 1.0
+            a.output_dir = str(Path(d) / "support_aug")
+            aug_result = evaluate(
+                data, a, model, lambda: [{"params": model.parameters()}], device
+            )
+            assert aug_result["tcp_aug"] is True
+            assert aug_result["test_query_augmented"] is False
+            assert aug_result["mean_support_augmented_per_episode"] == 14.0
         print("CPU reference smoke test passed (not official Mamba)")
         return
 

@@ -22,6 +22,7 @@ SCRIPT="$HERE/maml_tor.py"
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${PYTHON:=python}"
 : "${TRAIN_FRACTION:=0.8}"
+: "${SAMPLES_PER_LABEL:=200}"
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
@@ -37,7 +38,7 @@ init_experiment_logging "$0" "$@"
 # Keep the experiment grid controlled by environment variables
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--k-shot|--seed|--train-labels|--test-labels|--tcp-aug|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+    --dataset|--samples-per-label|--k-shot|--seed|--train-labels|--test-labels|--tcp-aug|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
       echo "Use batch environment variables instead of $arg" >&2
       exit 2
       ;;
@@ -53,7 +54,7 @@ if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else inclu
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
 for dataset in $DATASETS; do
   # Same dataset-to-PCAP mapping as run_lexnet_all.sh
   case "$dataset" in
@@ -110,7 +111,7 @@ for dataset in $DATASETS; do
           --seq-len 30 \
           --k-shot "$shot" \
           --q-query 15 \
-          --samples-per-label 100 \
+          --samples-per-label "$SAMPLES_PER_LABEL" \
           --channels 64 \
           --norm batch \
           --inner-steps 5 \

@@ -91,6 +91,13 @@ def test_simulate(simulator: TCPSequenceSimulator):
     assert res[0][0] == simulator.data[0][0][0]
 
 
+def test_tcp_augmentation_defaults_are_conservative_and_single_seed():
+    config = TCPAugmentationConfig()
+    assert config.simulation_seeds == (2026, 2026)
+    assert config.max_rate == pytest.approx(0.05)
+    assert config.anomaly_probability == pytest.approx(0.01)
+
+
 def test_nagle_accepts_short_flows_without_mutating_input():
     sequence = np.array(
         [

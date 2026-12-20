@@ -23,6 +23,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${PYTHON:=python}"
 : "${TRAIN_FRACTION:=0.8}"
+: "${SAMPLES_PER_LABEL:=200}"
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
@@ -38,7 +39,7 @@ init_experiment_logging "$0" "$@"
 # Prevent global CLI options from invalidating the experiment grid.
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--k-shot|--seed|--train-labels|--test-labels|--tcp-aug|--output-dir|--source-checkpoint|--data-pcap-dir|--cache-dir|--lexnet-root|--hypertor-root|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+    --dataset|--samples-per-label|--k-shot|--seed|--train-labels|--test-labels|--tcp-aug|--output-dir|--source-checkpoint|--data-pcap-dir|--cache-dir|--lexnet-root|--hypertor-root|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
       echo "Use batch environment variables instead of $arg" >&2; exit 2;;
   esac
 done
@@ -52,7 +53,7 @@ if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else inclu
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
 for dataset in $DATASETS; do
   # Map LEXNet dataset IDs to HyperTor's actual raw PCAP directories
   case "$dataset" in
@@ -99,7 +100,7 @@ for dataset in $DATASETS; do
           --data-pcap-dir "$data_pcap_dir" \
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
           --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
-          --k-shot "$shot" --q-query 15 --samples-per-label 100 \
+          --k-shot "$shot" --q-query 15 --samples-per-label "$SAMPLES_PER_LABEL" \
           --train-steps 10000 --ft-steps 20 --eval-episodes 1024 --warmup 50 \
           --seed "$seed" --eval-seed 2027 --device cuda:0 \
           --source-checkpoint "$checkpoint" \

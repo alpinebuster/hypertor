@@ -817,7 +817,7 @@ def parser():
         help="0 means all eligible original flows",
     )
     p.add_argument("--drop-seq-len", type=int, default=3)
-    p.add_argument("--simulation-seeds", default="2000,2026")
+    p.add_argument("--simulation-seeds", default="2026,2026")
     p.add_argument("--simulation-samples", type=int, default=6)
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)

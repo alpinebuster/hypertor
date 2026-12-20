@@ -111,7 +111,9 @@ def split_flow_references(selected, train_fraction, split_seed):
 
 def _flow_reference_manifest(refs):
     return {
-        str(label): [f"{Path(db).stem}:{int(identity)}" for db, identity, _ in rows]
+        str(label): [
+            f"{Path(db).resolve()}:{int(identity)}" for db, identity, _ in rows
+        ]
         for label, rows in sorted(refs.items())
     }
 
@@ -236,9 +238,10 @@ def read_valid_cache(path, key, manifest, args):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 4
-                or meta.get("aug_variants") != 0
+                meta.get("schema") != 5
+                or meta.get("aug_variants") != args.aug_variants
                 or meta.get("test_augmented_samples") != 0
+                or meta.get("support_augmented_samples", -1) < 0
                 or meta.get("cache_key") != key
                 or meta.get("split_manifest") != manifest
                 or meta.get("pool") != "test"
@@ -257,6 +260,9 @@ def read_valid_cache(path, key, manifest, args):
                 or protocols.dtype != np.uint8
                 or not np.isin(protocols, [0, 6, 17]).all()
             ):
+                return False
+            expected_support_views = int(np.sum(protocols == 6) * args.aug_variants)
+            if meta.get("support_augmented_samples") != expected_support_views:
                 return False
             if z["bytes"].shape != (m, 1600) or z["bytes"].dtype != np.uint8:
                 return False
@@ -311,10 +317,7 @@ def prepare(args):
         unique, duplicates = pc._deduplicate(
             root, records, raw_cache, options.deduplicate
         )
-        raw_sources = [
-            (s, pc._raw_cache(root, s, raw_cache, options))
-            for s in unique
-        ]
+        raw_sources = [(s, pc._raw_cache(root, s, raw_cache, options)) for s in unique]
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, candidates = pc._select_flows(
             raw_sources,
@@ -361,7 +364,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-test-paired-clean-only",
+        "schema": "netmambaplus-hypertor-test-support-views-v1",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -388,8 +391,9 @@ def prepare(args):
             "length_definition": "native len(packet)",
         },
         "aug_config": dataclasses.asdict(aug_config) if aug_config else None,
-        "aug_variants": 0,
-        "test_augmentation": False,
+        "aug_variants": int(args.aug_variants),
+        "support_augmentation": bool(args.aug_variants),
+        "query_augmentation": False,
         "aug_seed": args.aug_seed,
         "encoder_files": encoder_files,
         "simulator_sha256": pc._file_sha256(Path(tor.__file__)),
@@ -426,7 +430,7 @@ def prepare(args):
         bs, ss, ts, avs, avt, protocols = [], [], [], [], [], []
         for c, refs in sorted(te.items()):
             for db, identity, _ in refs:
-                fid = f"{Path(db).stem}:{int(identity)}"
+                fid = f"{Path(db).resolve()}:{int(identity)}"
                 b, raw, iat, protocol = paired[Path(db)][int(identity)]
                 s, t = native_sequence(raw[0] * raw[1], iat, args.size_key)
                 aa, tt = [], []
@@ -458,7 +462,7 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 4,
+            "schema": 5,
             "dataset": args.dataset,
             "pool": "test",
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -481,9 +485,18 @@ def prepare(args):
             "iat_unit": "seconds",
             "direction_definition": "HyperTor bidirectional endpoint origin",
             "byte_augmentation": False,
-            "aug_variants": 0,
+            "aug_variants": int(args.aug_variants),
+            # Views are stored beside each original Test Flow but are consumed
+            # only for the labeled Support subset. Query always uses clean data.
+            "support_augmented_samples": int(
+                sum(protocol == 6 for protocol in protocols) * args.aug_variants
+            ),
             "test_augmented_samples": 0,
-            "augmentation_protocol": "none_clean_support_clean_query",
+            "augmentation_protocol": (
+                "support_only_tcp_aug_clean_query"
+                if args.aug_variants
+                else "clean_support_clean_query"
+            ),
             "byte_debias": args.debias,
             "include_udp": bool(args.include_udp),
             "pcap_flow_mode": args.pcap_flow_mode,
@@ -574,7 +587,9 @@ def main():
         default="bi",
         help="Shared HyperTor IDs require bidirectional flows",
     )
-    p.add_argument("--size-key", choices=["sizes", "signed_sizes"], default="signed_sizes")
+    p.add_argument(
+        "--size-key", choices=["sizes", "signed_sizes"], default="signed_sizes"
+    )
     p.add_argument(
         "--debias",
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
@@ -608,30 +623,31 @@ def main():
         "--aug-variants",
         type=int,
         default=0,
-        help="Must be 0: this adapter builds held-out Test data only",
+        help="Number of TCP views stored per held-out flow for Support-only augmentation (0 disables)",
     )
     p.add_argument("--aug-seed", type=int, default=2000)
     for flag in ("nagle", "packet-shift", "packet-loss", "packet-duplication"):
         p.add_argument(
             "--" + flag,
             action=argparse.BooleanOptionalAction,
-            default=flag != "packet-duplication",
+            default=flag == "nagle",
         )
-    p.add_argument("--max-rate", type=float, default=0.365)
+    p.add_argument("--max-rate", type=float, default=0.05)
     p.add_argument("--max-rtt", type=float, default=0.011)
     p.add_argument("--mss", type=int, default=1460)
     a = p.parse_args()
-    if a.aug_variants != 0:
-        p.error(
-            "NetMamba+ preparation builds a Test-only cache; augmented Test views are forbidden (set --aug-variants 0)"
-        )
+    if a.aug_variants > 4:
+        p.error("--aug-variants must be between 0 and 4; keep Support views bounded")
+    if a.aug_variants and not any(
+        [a.nagle, a.packet_shift, a.packet_loss, a.packet_duplication]
+    ):
+        p.error("--aug-variants requires at least one TCP simulation operation")
     if (
         not 0 < a.train_fraction < 1
         or min(
             a.split_seed,
             a.pcap_sampling_seed,
             a.aug_seed,
-            a.aug_variants,
             a.samples_per_label,
         )
         < 0
@@ -639,6 +655,7 @@ def main():
         or not 2 <= a.min_flow_packets <= a.packet_limit
         or not np.isfinite(a.idle_timeout)
         or a.idle_timeout < 0
+        or not 0 <= a.aug_variants <= 4
         or not 0 <= a.max_rate < 1
         or not np.isfinite(a.max_rtt)
         or a.max_rtt <= 0

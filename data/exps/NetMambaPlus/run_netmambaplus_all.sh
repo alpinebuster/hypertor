@@ -14,7 +14,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${CACHE_ROOT:=$DATA_ROOT}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
 : "${SHOTS:=5 10 20}"
-: "${AUGS:=no_aug}"
+: "${AUGS:=no_aug aug}"
 : "${SEEDS:=2026}"
 : "${HYPERTOR_PYTHON:=python}"
 : "${NETMAMBA_PYTHON:=python}"
@@ -22,8 +22,8 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=signed_sizes}"
 : "${DEBIAS:=local-zero-ip-port}"
-: "${AUG_VARIANTS:=0}"
-: "${SAMPLES_PER_LABEL:=100}"
+: "${AUG_VARIANTS:=1}"
+: "${SAMPLES_PER_LABEL:=200}"
 : "${MIN_FLOW_PACKETS:=3}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
 : "${TRAIN_FRACTION:=0.8}"
@@ -55,20 +55,26 @@ for arg in "$@"; do
             echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
+need_aug=0
 for aug in $AUGS; do
     case "$aug" in
         no_aug) ;;
-        aug) echo "NetMamba+ adapter has no Train split; Test-time augmentation is forbidden. Use AUGS=no_aug." >&2; exit 2;;
+        aug) need_aug=1 ;;
         *) echo "Unknown AUGS value: $aug" >&2; exit 2;;
     esac
 done
+prep_aug_variants=0
+if [[ "$need_aug" == 1 ]]; then
+    [[ "$AUG_VARIANTS" =~ ^[1-4]$ ]] || { echo "AUG_VARIANTS must be 1..4 when AUGS includes aug" >&2; exit 2; }
+    prep_aug_variants="$AUG_VARIANTS"
+fi
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query"
 for dataset in $DATASETS; do
     case "$dataset" in
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
@@ -96,13 +102,16 @@ for dataset in $DATASETS; do
         --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
         --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
         "${include_udp_args[@]}" \
-        --fingerprint "$FINGERPRINT" --aug-variants "$AUG_VARIANTS" --aug-seed "$AUG_SEED" \
+        --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
         --print-cache-path "${prep_extra[@]}")"
     [[ -f "$cache" ]] || { echo "Preparation did not return a valid cache: $cache" >&2; exit 1; }
     echo "[CACHE] dataset=$dataset path=$cache"
     for shot in $SHOTS; do
         for aug in $AUGS; do
-            extra=()  # Clean Support and Clean Query only; no Test-time Aug
+            extra=()
+            if [[ "$aug" == "aug" ]]; then
+                extra+=(--tcp-aug)
+            fi
             for seed in $SEEDS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
                 run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \

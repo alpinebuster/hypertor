@@ -146,13 +146,13 @@ def test_first_parse_second_cache_hit(setup_data, monkeypatch):
         np.testing.assert_array_equal(first[label], second[label])
 
 
-def test_aug_change_reuses_raw_and_inclusive_seed_count(setup_data):
+def test_aug_change_reuses_raw_and_preserves_source_flow_count(setup_data):
     config, calls = setup_data
     load(config)
     config.tcp_aug_config.simulate_packet_loss = True
     output = load(config)
     assert len(calls) == 2
-    assert output[1].shape == (4 + 2 * 2, 1, 15, 30)
+    assert output[1].shape == (4, 1, 15, 30)
     assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
 
 
@@ -170,24 +170,30 @@ def test_all_aug_flags_are_connected(setup_data, flag):
     setattr(config.tcp_aug_config, flag, True)
     output = load(config)
     assert len(calls) == 2
-    assert output[6].shape[0] == 8
+    assert output[6].shape[0] == 4
     assert np.isfinite(output[6]).all()
 
 
-def test_disabled_aug_has_no_seed_copies(setup_data):
+def test_disabled_aug_preserves_original_flow_count(setup_data):
     config, _ = setup_data
     config.tcp_aug_config.simulation_seeds = (2000, 2026)
     config.tcp_aug_config.simulation_samples_perclass = 6
     assert load(config)[1].shape[0] == 4
 
 
-def test_enabled_aug_27_seeds_semantics(setup_data):
+def test_seed_range_is_seed_pool_not_sample_multiplier(setup_data):
     config, _ = setup_data
     config.tcp_aug_config.simulate_packet_shift = True
     config.tcp_aug_config.simulation_seeds = (2000, 2026)
     config.tcp_aug_config.simulation_samples_perclass = 6
-    # There are only 4 selected originals, so min(6, 4) views per seed.
-    assert load(config)[1].shape[0] == 4 + 27 * 4
+    # The seed range supplies deterministic choices; the class-level budget
+    # caps distinct augmented source Flows and never multiplies rows by 27.
+    output = load(config)
+    assert output[1].shape[0] == 4
+    view = next(Path(config.cache_path).rglob("*.npz"))
+    with np.load(view, allow_pickle=False) as stored:
+        assert len(np.unique(stored["base_id_1"])) == 4
+        assert np.sum(stored["seed_1"] >= 0) == 4
 
 
 def test_rngs_unchanged_and_rebuild_deterministic(setup_data):
@@ -311,12 +317,13 @@ def test_sample_limit_and_provenance(setup_data):
     config.num_samples_per_label = 0
     config.tcp_aug_config.simulate_packet_loss = True
     config.tcp_aug_config.simulation_samples_perclass = 0
-    assert load(config)[1].shape[0] == 5 + 2 * 5
+    assert load(config)[1].shape[0] == 5
     file = next(Path(config.cache_path).rglob("*.npz"))
     with np.load(file, allow_pickle=False) as stored:
         assert len(set(stored["base_id_1"])) == 5
-        assert len(stored["source_1"]) == 15
-        assert set(stored["seed_1"]) == {-1, 2000, 2001}
+        assert len(stored["source_1"]) == 5
+        assert set(stored["seed_1"]) <= {-1, 2000, 2001}
+        assert np.sum(stored["seed_1"] >= 0) == 5
 
 
 def test_shape_and_num_flows_fail_fast(setup_data):

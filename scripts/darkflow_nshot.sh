@@ -11,5 +11,5 @@
   --use_darkflow --flows_shape=3,30 --shared_input_dim=3 \
   --newold_flows=1 \
   --nosimulate_nagle --nosimulate_packet_shift --nosimulate_packet_loss \
-  --tcpsim_target_seq_len=30 --simulation_seeds=2000,2026 --simulation_samples_perclass=6 \
+  --tcpsim_target_seq_len=30 --simulation_seeds=2026,2026 --simulation_samples_perclass=6 \
   --gpus=0 $@

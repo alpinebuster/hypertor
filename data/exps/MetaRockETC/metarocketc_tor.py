@@ -155,6 +155,14 @@ def _read_metarocketc_split_cache(path, cache_key, height, seq_len):
             labels = [int(x) for x in metadata["labels"]]
             train = {label: stored[f"train_class_{label}"].copy() for label in labels}
             test = {label: stored[f"test_class_{label}"].copy() for label in labels}
+            train_groups = {
+                label: stored[f"train_groups_{label}"].astype(str, copy=True)
+                for label in labels
+            }
+            test_groups = {
+                label: stored[f"test_groups_{label}"].astype(str, copy=True)
+                for label in labels
+            }
 
         expected = (1, height, seq_len)
         for split_name, data in (("train", train), ("test", test)):
@@ -170,7 +178,18 @@ def _read_metarocketc_split_cache(path, cache_key, height, seq_len):
                         f"Invalid {split_name} cache array for class {label}: "
                         f"shape={array.shape}, dtype={array.dtype}"
                     )
-        return train, test, metadata
+                groups = (
+                    train_groups[label] if split_name == "train" else test_groups[label]
+                )
+                if (
+                    groups.ndim != 1
+                    or len(groups) != len(array)
+                    or np.any(groups == "")
+                ):
+                    raise ValueError(
+                        f"Invalid {split_name} source Flow IDs for class {label}"
+                    )
+        return train, test, train_groups, test_groups, metadata
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
         logging.warning(
             "[METAROCKETC SPLIT CACHE INVALID] %s: %s; rebuilding", path, exc
@@ -178,7 +197,9 @@ def _read_metarocketc_split_cache(path, cache_key, height, seq_len):
         return None
 
 
-def _save_metarocketc_split_cache(path, cache_key, train, test, metadata):
+def _save_metarocketc_split_cache(
+    path, cache_key, train, test, train_groups, test_groups, metadata
+):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "metadata": np.asarray(
@@ -189,6 +210,10 @@ def _save_metarocketc_split_cache(path, cache_key, train, test, metadata):
         payload[f"train_class_{label}"] = array
     for label, array in test.items():
         payload[f"test_class_{label}"] = array
+    for label, groups in train_groups.items():
+        payload[f"train_groups_{label}"] = np.asarray(groups, dtype=str)
+    for label, groups in test_groups.items():
+        payload[f"test_groups_{label}"] = np.asarray(groups, dtype=str)
 
     fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
@@ -201,10 +226,10 @@ def _save_metarocketc_split_cache(path, cache_key, train, test, metadata):
         Path(name).unlink(missing_ok=True)
 
 
-def _shuffle_class_ids(train, test, split_stats, seed):
+def _shuffle_class_ids(train, test, split_stats, seed, train_groups, test_groups):
     """Match HyperTor pcap_cache's optional post-extraction label permutation."""
     if seed <= 0:
-        return train, test, split_stats
+        return train, test, split_stats, train_groups, test_groups
 
     keys = sorted(train)
     if sorted(test) != keys:
@@ -214,13 +239,15 @@ def _shuffle_class_ids(train, test, split_stats, seed):
     random.Random(seed).shuffle(order)
     train = {new: train[original] for new, original in zip(keys, order)}
     test = {new: test[original] for new, original in zip(keys, order)}
+    train_groups = {new: train_groups[original] for new, original in zip(keys, order)}
+    test_groups = {new: test_groups[original] for new, original in zip(keys, order)}
     remapped_stats = {}
     for new, original in zip(keys, order):
         row = dict(split_stats[str(original)])
         row["original_class_id"] = int(original)
         remapped_stats[str(new)] = row
 
-    return train, test, remapped_stats
+    return train, test, remapped_stats, train_groups, test_groups
 
 
 def load_split_data(args):
@@ -291,7 +318,7 @@ def load_split_data(args):
     except OSError:
         simulator_hash = "unavailable"
     signature = {
-        "schema": "metarocketc-single-pool-flow-split-train-only-aug-clean-test-v2",
+        "schema": "metarocketc-flow-group-disjoint-episodes-train-only-aug-clean-test-v3",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -334,10 +361,10 @@ def load_split_data(args):
             )
             if cached is None:
                 logging.info("[METAROCKETC SPLIT CACHE MISS] %s", split_cache)
-                train_arrays, _, train_aug_counts = pc._build_arrays(
+                train_arrays, train_provenance, train_aug_counts = pc._build_arrays(
                     train_selected, train_aug, TCPSequenceSimulator
                 )
-                test_arrays, _, test_aug_counts = pc._build_arrays(
+                test_arrays, test_provenance, test_aug_counts = pc._build_arrays(
                     test_selected, test_aug, TCPSequenceSimulator
                 )
                 if set(train_arrays) != set(test_arrays):
@@ -361,6 +388,18 @@ def load_split_data(args):
                     )
                     for label, array in test_arrays.items()
                 }
+                train_groups = {
+                    int(label): np.asarray(
+                        train_provenance[f"base_id_{label}"], dtype=str
+                    )
+                    for label in train_arrays
+                }
+                test_groups = {
+                    int(label): np.asarray(
+                        test_provenance[f"base_id_{label}"], dtype=str
+                    )
+                    for label in test_arrays
+                }
                 if pc._inventory(root, options) != records:
                     raise RuntimeError(
                         "PCAP inventory changed during split-cache construction"
@@ -381,6 +420,12 @@ def load_split_data(args):
                     row["eligible_flows_before_sampling"] = int(
                         candidate_counts.get(label, 0)
                     )
+                    row["train_unique_source_flows"] = int(
+                        len(np.unique(train_groups[label]))
+                    )
+                    row["test_unique_source_flows"] = int(
+                        len(np.unique(test_groups[label]))
+                    )
 
                 metadata = {
                     "cache_key": cache_key,
@@ -390,22 +435,37 @@ def load_split_data(args):
                     "duplicates": duplicates,
                 }
                 _save_metarocketc_split_cache(
-                    split_cache, cache_key, train_data, test_data, metadata
+                    split_cache,
+                    cache_key,
+                    train_data,
+                    test_data,
+                    train_groups,
+                    test_groups,
+                    metadata,
                 )
-                cached = (train_data, test_data, metadata)
+                cached = (train_data, test_data, train_groups, test_groups, metadata)
                 logging.info("[METAROCKETC SPLIT CACHE SAVE] %s", split_cache)
 
-    train_data, test_data, metadata = cached
+    train_data, test_data, train_groups, test_groups, metadata = cached
     split_stats = metadata["split_stats"]
-    train_data, test_data, split_stats = _shuffle_class_ids(
-        train_data, test_data, split_stats, args.shuffle_labels_seed
+    train_data, test_data, split_stats, train_groups, test_groups = _shuffle_class_ids(
+        train_data,
+        test_data,
+        split_stats,
+        args.shuffle_labels_seed,
+        train_groups,
+        test_groups,
     )
     for label, array in test_data.items():
         row = split_stats[str(label)]
         if int(row.get("test_augmented_samples", -1)) != 0:
-            raise RuntimeError(f"Clean Test invariant violated for class {label}: augmented samples in cache")
+            raise RuntimeError(
+                f"Clean Test invariant violated for class {label}: augmented samples in cache"
+            )
         if len(array) != int(row["test_flows"]):
-            raise RuntimeError(f"Clean Test invariant violated for class {label}: array rows do not equal original Test flows")
+            raise RuntimeError(
+                f"Clean Test invariant violated for class {label}: array rows do not equal original Test flows"
+            )
 
     def make_episode_config(augmentation):
         return DatasetConfig(
@@ -425,8 +485,10 @@ def load_split_data(args):
     return (
         make_episode_config(train_aug),
         train_data,
+        train_groups,
         make_episode_config(test_aug),
         test_data,
+        test_groups,
         split_stats,
         cache_key,
         str(split_cache),
@@ -435,8 +497,8 @@ def load_split_data(args):
 
 
 class Episodes:
-    def __init__(self, cfg, data, labels, n_way, k, q, shape):
-        from hypertor.core.datasets import TaskGenerator, AugmentationConfig
+    def __init__(self, cfg, data, labels, n_way, k, q, shape, groups=None):
+        from hypertor.core.flow_episodes import sample_disjoint_flow_episode
 
         self.n_way, self.k, self.q = n_way, k, q
         labels = sorted(data) if labels is None else labels
@@ -448,23 +510,33 @@ class Episodes:
                 raise ValueError(f"Missing class {c}; available={sorted(data)}")
             if data[c].shape[1:] != (1, *shape):
                 raise ValueError(f"Invalid class {c} shape: {data[c].shape}")
-            if len(data[c]) < max(k, q):
-                raise ValueError(f"Class {c}: {len(data[c])} samples; need {max(k, q)}")
-
-        self.gen = TaskGenerator(
-            dataclasses.replace(cfg, use_label_subset=labels),
-            data,
-            n_way,
-            use_label_subset=labels,
-        )
-        self.aug = AugmentationConfig()  # TCP-Aug already applied by pcap_cache.py
+            group_count = (
+                len(np.unique(groups[c]))
+                if groups is not None and c in groups
+                else len(data[c])
+            )
+            if group_count < k + q:
+                raise ValueError(
+                    f"Class {c}: only {group_count} independent source Flows; "
+                    f"disjoint {k}-shot/{q}-query episodes require {k + q}. "
+                    "Increase --samples-per-label or lower --train-fraction."
+                )
+        self.data = data
+        self.groups = groups
+        self.sample_episode = sample_disjoint_flow_episode
+        self.n_way, self.k, self.q = n_way, k, q
         self.labels = labels
 
     def __call__(self):
-        (xs, ys, _), (xq, yq, _) = self.gen.get_batches(
-            [self.n_way * self.k, self.n_way * self.q], self.aug, [0, 0]
+        xs, ys, xq, yq = self.sample_episode(
+            self.data,
+            self.labels,
+            self.n_way,
+            self.k,
+            self.q,
+            self.groups,
         )
-        return xs.float(), ys.long(), xq.float(), yq.long()
+        return xs, ys, xq, yq
 
 
 # Upstream uses NumPy and Numba RNGs. Keep its NumPy RNG separate from
@@ -711,6 +783,7 @@ def evaluate(model, episodes, args, device, reference=False):
         else seed_rocket(args.eval_seed, args.numba_threads)
     )
     with open(os.devnull, "w") as sink:
+
         def one():
             task = to_device(episodes(), device)
             with rng.use(), contextlib.redirect_stdout(sink):
@@ -781,17 +854,23 @@ def parser():
     p.add_argument("--output-dir", default="./metarocketc_results")
     p.add_argument("--recursive", action="store_true")
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
+    )
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
     p.add_argument(
-        "--include-udp", action=argparse.BooleanOptionalAction, default=True,
+        "--include-udp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
     p.add_argument(
-        "--pcap-flow-mode", choices=("cicflowmeter", "legacy"), default="cicflowmeter",
+        "--pcap-flow-mode",
+        choices=("cicflowmeter", "legacy"),
+        default="cicflowmeter",
         help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
@@ -800,21 +879,27 @@ def parser():
     p.add_argument("--height", type=int, default=3)
     p.add_argument("--seq-len", type=int, default=30)
     p.add_argument("--drop-seq-len", type=int, default=3)
-    p.add_argument("--samples-per-label", type=int, default=100)
+    p.add_argument("--samples-per-label", type=int, default=200)
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--clean-test", action="store_true")
 
     for flag, default in [
         ("nagle", True),
-        ("shift", True),
-        ("loss", True),
+        ("shift", False),
+        ("loss", False),
         ("duplication", False),
     ]:
         p.add_argument(
             "--" + flag, action=argparse.BooleanOptionalAction, default=default
         )
 
-    p.add_argument("--simulation-seeds", type=int, nargs=2, default=[2000, 2026])
+    p.add_argument(
+        "--simulation-seeds",
+        type=int,
+        nargs=2,
+        default=[2026, 2026],
+        help="Inclusive TCP augmentation seed range; default creates one view per selected TCP Flow.",
+    )
     p.add_argument("--simulation-samples-perclass", type=int, default=20)
     p.add_argument("--tcp-config-json")
     p.add_argument("--n-way", type=int, default=None)
@@ -1051,6 +1136,22 @@ def main():
         raise ValueError("--tcp-aug requires at least one simulator flag")
     if not 0.0 < args.train_fraction < 1.0:
         raise ValueError("--train-fraction must be strictly between 0 and 1")
+    expected_test_flows = args.samples_per_label - math.floor(
+        args.samples_per_label * args.train_fraction
+    )
+    if expected_test_flows < args.k_shot + args.q_query:
+        minimum_samples = args.k_shot + args.q_query
+        while (
+            minimum_samples - math.floor(minimum_samples * args.train_fraction)
+            < args.k_shot + args.q_query
+        ):
+            minimum_samples += 1
+        raise ValueError(
+            f"The requested split yields {expected_test_flows} Test Flows/class, "
+            f"but disjoint {args.k_shot}-shot/{args.q_query}-query evaluation "
+            f"requires {args.k_shot + args.q_query}. Use at least "
+            f"--samples-per-label {minimum_samples}, or lower --train-fraction."
+        )
     if not args.data_pcap_dir:
         raise ValueError("--data-pcap-dir is required")
     if (
@@ -1076,8 +1177,10 @@ def main():
     (
         cfg_train,
         data_train,
+        groups_train,
         cfg_test,
         data_test,
+        groups_test,
         split_stats,
         split_cache_key,
         split_cache_path,
@@ -1107,8 +1210,12 @@ def main():
         )
 
     shape = (args.height, args.seq_len)
-    train_ep = Episodes(cfg_train, data_train, tr, n, args.k_shot, args.q_query, shape)
-    test_ep = Episodes(cfg_test, data_test, te, n, args.k_shot, args.q_query, shape)
+    train_ep = Episodes(
+        cfg_train, data_train, tr, n, args.k_shot, args.q_query, shape, groups_train
+    )
+    test_ep = Episodes(
+        cfg_test, data_test, te, n, args.k_shot, args.q_query, shape, groups_test
+    )
     print(
         "train counts:",
         {c: len(data_train[c]) for c in tr},
@@ -1166,7 +1273,7 @@ def main():
                 model_config=model_config,
                 data_config=data_config,
                 split_cache_key=split_cache_key,
-                split_protocol="single_pool_flow_disjoint",
+                split_protocol="original_flow_train_test_and_episode_disjoint",
             ),
             out / "metarocketc.pt",
         )
@@ -1194,7 +1301,8 @@ def main():
         idle_timeout=args.idle_timeout,
         deduplicate=args.deduplicate,
         split_seed=args.split_seed,
-        split_protocol="single_pool_flow_disjoint",
+        split_protocol="original_flow_train_test_and_episode_disjoint",
+        episode_protocol="support_query_disjoint_by_original_flow_id",
         split_cache_key=split_cache_key,
         split_cache_path=split_cache_path,
         shuffle_labels_seed=args.shuffle_labels_seed,

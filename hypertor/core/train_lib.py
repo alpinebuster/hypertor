@@ -75,9 +75,10 @@ def _get_cached_npy_filename_prefix(data_config: DatasetConfig) -> tuple[str, st
 
 def merge_npy_files(data_config: DatasetConfig):
     """
-    Merge files for seeds 2020-2026 based on current configuration.
+    Merge a clean legacy cache with at most one TCP-augmented seed view.
 
-    If sim == 'none', only need the file with seed 2026.
+    Legacy 5-D arrays lack source-Flow provenance, so combining multiple seed
+    files would over-weight repeated views of the same captured Flow.
     """
     assert data_config.tcp_aug_config is not None
 
@@ -112,38 +113,39 @@ def merge_npy_files(data_config: DatasetConfig):
             arrays.append(simnone_arr)
 
         simulation_seeds = data_config.tcp_aug_config.simulation_seeds
+        # Legacy 5-D files do not carry source-Flow IDs. Merging multiple seeds
+        # would therefore treat several views of the same captured Flow as
+        # independent examples and multiply its sampling weight. Use one
+        # deterministic available seed file; the direct-PCAP cache stores full
+        # provenance and is preferred for multi-view experiments.
+        chosen_seed_path = None
         for seed in range(simulation_seeds[0], simulation_seeds[1] + 1):
-            file_path = os.path.join(
+            candidate = os.path.join(
                 data_config.cache_path,
                 f"{prefix}_seed{seed}_5d.npy",
             )
+            if os.path.exists(candidate):
+                chosen_seed_path = candidate
+                break
+            logging.info(f"{util.get_ddp_msg()}[WARNING] Missing {candidate}")
 
-            if not os.path.exists(file_path):
-                logging.info(f"{util.get_ddp_msg()}[WARNING] Missing {file_path}")
-                continue
-
-            logging.info(f"{util.get_ddp_msg()}Loading {file_path}")
-            if os.path.exists(file_path):
-                arr: np.ndarray = np.load(file_path)
-                if arr.ndim != 5:
-                    raise ValueError(f"Expected 5D array, got shape {arr.shape}")
-                if (
-                    data_config.tcp_aug_config.simulation_samples_perclass is not None
-                    and data_config.tcp_aug_config.simulation_samples_perclass > 0
-                ):
-                    arrays.append(
-                        arr[
-                            :,
-                            : data_config.tcp_aug_config.simulation_samples_perclass,
-                            :,
-                            :,
-                            :,
-                        ]
-                    )
-                else:
-                    arrays.append(arr)
-            else:
-                continue
+        if chosen_seed_path is not None:
+            logging.info(
+                f"{util.get_ddp_msg()}Loading one provenance-free augmentation view "
+                f"from {chosen_seed_path}"
+            )
+            arr: np.ndarray = np.load(chosen_seed_path)
+            if arr.ndim != 5:
+                raise ValueError(f"Expected 5D array, got shape {arr.shape}")
+            limit = data_config.tcp_aug_config.simulation_samples_perclass
+            if limit is not None and limit > 0:
+                arr = arr[:, :limit, :, :, :]
+            arrays.append(arr)
+        else:
+            logging.warning(
+                "%sNo legacy TCP augmentation seed file found; using clean cache only.",
+                util.get_ddp_msg(),
+            )
 
         if len(arrays) == 0:
             raise RuntimeError("No matching npy files found.")

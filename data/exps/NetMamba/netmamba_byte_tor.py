@@ -266,7 +266,7 @@ def split_flow_references(selected, train_fraction, split_seed):
 
 def _flow_reference_manifest(refs):
     return {
-        str(label): [f"{Path(db).stem}:{int(identity)}" for db, identity, _ in rows]
+        str(label): [f"{Path(db).resolve()}:{int(identity)}" for db, identity, _ in rows]
         for label, rows in sorted(refs.items())
     }
 

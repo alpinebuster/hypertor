@@ -96,7 +96,7 @@ if __name__ == "__main__":
         --nosimulate_packet_shift \
         --nosimulate_packet_loss \
         --nosimulate_packet_duplication \
-        --simulation_seeds=2000,2026 \
+        --simulation_seeds=2026,2026 \
         --simulation_samples_perclass=20 \
         --include_udp=true
     """
