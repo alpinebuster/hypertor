@@ -23,7 +23,7 @@ class NativePacket:
         return 100 + self.index
 
 
-def build(tmp_path, monkeypatch, options):
+def build(tmp_path, monkeypatch, options, *, legacy_identity=False):
     source = tmp_path / "chat.pcap"
     source.write_bytes(b"synthetic decoded input")
     database = tmp_path / "raw.sqlite3"
@@ -50,22 +50,27 @@ def build(tmp_path, monkeypatch, options):
             yield (record, NativePacket(record, index)) if with_native else record
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
-    identity = {
-        "stat": pc._stat(source),
-        **{
-            k: getattr(options, k)
-            for k in ("packet_limit", "idle_timeout", "flow_mode", "include_udp")
-        },
-    }
+    identity = pc._raw_cache_identity(
+        source.parent, {"path": source.name, **pc._stat(source)}, options
+    )
+    if legacy_identity:
+        # Exercise compatibility with raw caches created before parser_options
+        # was introduced as a nested identity field.
+        identity = {"stat": identity["stat"], **identity["parser_options"]}
     pc._extract_to_sqlite(source, database, options, identity)
     return source, database, records
 
 
 @pytest.mark.parametrize("mode", ["cicflowmeter", "legacy"])
 @pytest.mark.parametrize("include_udp", [True, False])
-def test_shared_native_replay(tmp_path, monkeypatch, mode, include_udp):
+@pytest.mark.parametrize("legacy_identity", [False, True])
+def test_shared_native_replay(
+    tmp_path, monkeypatch, mode, include_udp, legacy_identity
+):
     options = pc.PcapOptions(flow_mode=mode, include_udp=include_udp, packet_limit=3)
-    source, db, records = build(tmp_path, monkeypatch, options)
+    source, db, records = build(
+        tmp_path, monkeypatch, options, legacy_identity=legacy_identity
+    )
     with pc._read_db(db) as conn:
         rows = conn.execute(
             "SELECT id,packet_count,protocol FROM flow_stats ORDER BY id"

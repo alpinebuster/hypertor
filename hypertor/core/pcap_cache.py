@@ -820,9 +820,11 @@ def _replay_selected_flows(path, database, wanted_ids, encode):
             )
     if set(expected_stats) != wanted or _stat(path) != identity["stat"]:
         raise RuntimeError(f"Raw cache/source mismatch: {database}")
+
+    parser_options = identity.get("parser_options", identity)
     options = PcapOptions(
         **{
-            k: identity[k]
+            k: parser_options[k]
             for k in ("packet_limit", "idle_timeout", "include_udp", "flow_mode")
         }
     )
