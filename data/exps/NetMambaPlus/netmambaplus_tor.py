@@ -586,7 +586,7 @@ def evaluate(data, args, model, groups, device):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--netmamba-root", default=str(Path(__file__).resolve().parent.parent)
+        "--netmamba-root", default=str(Path(__file__).resolve().parent)
     )
     p.add_argument(
         "--dataset", default="sc", choices=["cicdarknet", "tcub", "safesurf2025", "sc"]

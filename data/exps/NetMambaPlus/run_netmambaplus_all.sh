@@ -7,9 +7,12 @@
 set -euo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-: "${NETMAMBA_ROOT:=$(cd "$HERE/.." && pwd)}"
-: "${HYPERTOR_ROOT:=/workspace/hypertor}"
-: "${DATA_ROOT:=/data}"
+# This checkout vendors NetMambaPlus under data/exps/NetMambaPlus. Resolve
+# roots from the launcher location so it can be started from any working dir.
+PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
+: "${NETMAMBA_ROOT:=$HERE}"
+: "${HYPERTOR_ROOT:=$PROJECT_ROOT}"
+: "${DATA_ROOT:=$HYPERTOR_ROOT/data}"
 : "${RESULT_ROOT:=./results/netmambaplus}"
 : "${CACHE_ROOT:=$DATA_ROOT}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
@@ -46,6 +49,7 @@ init_experiment_logging "$0" "$@"
 
 [[ -f "$CHECKPOINT" ]] || { echo "Checkpoint not found: $CHECKPOINT" >&2; exit 1; }
 [[ -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]] || { echo "Not a HyperTor checkout: $HYPERTOR_ROOT" >&2; exit 1; }
+[[ -f "$HERE/prepare_netmambaplus_tor.py" && -f "$HERE/netmambaplus_tor.py" ]] || { echo "NetMambaPlus launcher scripts are missing under: $HERE" >&2; exit 1; }
 [[ -f "$NETMAMBA_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBA_ROOT/src/util/loader_model.py" ]] || { echo "Not a NetMambaPlus checkout: $NETMAMBA_ROOT" >&2; exit 1; }
 [[ "$FLOW_MODE" == bi ]] || { echo "Shared HyperTor Flow IDs require FLOW_MODE=bi" >&2; exit 2; }
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
@@ -91,9 +95,12 @@ for dataset in $DATASETS; do
     fi
     if [[ "$RECURSIVE" == 1 ]]; then prep_extra+=(--recursive); fi
     if [[ "$REBUILD_CACHE" == 1 ]]; then prep_extra+=(--rebuild-cache); fi
-    # Always ask the preparer to resolve the clean Test cache fingerprint;
-    # a validated cache hit does not replay raw PCAPs.
+    # Preparation is part of this launcher: run it once per dataset before
+    # any Shot/Aug/Seed jobs. The resulting paired cache is then shared by all
+    # jobs for this dataset. If AUGS contains aug, prepare Support-only views;
+    # otherwise prepare a clean cache. A validated cache hit avoids PCAP replay.
     prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset"
+    echo "[PREPARE] dataset=$dataset train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED aug_variants=$prep_aug_variants python=$HYPERTOR_PYTHON"
     cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
         --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
         --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
@@ -104,8 +111,8 @@ for dataset in $DATASETS; do
         "${include_udp_args[@]}" \
         --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
         --print-cache-path "${prep_extra[@]}")"
-    [[ -f "$cache" ]] || { echo "Preparation did not return a valid cache: $cache" >&2; exit 1; }
-    echo "[CACHE] dataset=$dataset path=$cache"
+    [[ -f "$cache" && "$cache" == *.npz ]] || { echo "Preparation did not return a valid .npz cache: $cache" >&2; exit 1; }
+    echo "[PREPARE READY] dataset=$dataset cache=$cache"
     for shot in $SHOTS; do
         for aug in $AUGS; do
             extra=()

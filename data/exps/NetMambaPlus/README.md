@@ -217,6 +217,37 @@ environment), inspect those packages separately. Do not blindly upgrade
 PyTorch, Triton, Transformers, or the pinned project dependencies to
 silence unrelated conflicts.
 
+### One-command preparation, fine-tuning, and evaluation
+
+You do **not** need to run `prepare_netmambaplus_tor.py` manually before the
+experiment launcher. `run_netmambaplus_all.sh` automatically invokes it once
+per dataset, captures and validates the resulting paired `.npz` cache, and
+then passes that cache to `netmambaplus_tor.py` for every requested Shot/Aug/Seed
+combination. When `AUGS` includes `aug`, the preparer stores Support-only TCP
+views in that same cache; the `no_aug` arm ignores those views and Query remains
+clean. A validated cache hit is reused automatically.
+
+From the HyperTor checkout root, for example:
+
+```sh
+DATASETS="sc" \
+SHOTS="5 10 20" \
+AUGS="no_aug aug" \
+CHECKPOINT="/path/to/fuse3_mamba_pretrain.pth" \
+HYPERTOR_PYTHON="/path/to/hypertor-env/bin/python" \
+NETMAMBA_PYTHON="/path/to/netmambaplus-env/bin/python" \
+bash data/exps/NetMambaPlus/run_netmambaplus_all.sh
+```
+
+The launcher defaults `NETMAMBA_ROOT` to its own directory,
+`HYPERTOR_ROOT` to the enclosing HyperTor checkout, and `DATA_ROOT` to
+`$HYPERTOR_ROOT/data`. Override these variables only when your checkout or
+PCAP layout differs. `HYPERTOR_PYTHON` must provide HyperTor/Scapy dependencies;
+`NETMAMBA_PYTHON` must provide the official NetMambaPlus CUDA/Mamba dependencies.
+
+Run `prepare_netmambaplus_tor.py` separately only when you intentionally want
+to prebuild or inspect a cache outside the launcher workflow.
+
 ### Fast Test
 
 After all dependencies are installed and the checkpoint/data paths are

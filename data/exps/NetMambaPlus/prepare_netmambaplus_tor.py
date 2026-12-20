@@ -544,7 +544,7 @@ def prepare(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--netmamba-root", default=str(Path(__file__).resolve().parent.parent)
+        "--netmamba-root", default=str(Path(__file__).resolve().parent)
     )
     p.add_argument("--hypertor-root", required=True)
     p.add_argument("--data-pcap-dir", "--pcap-dir", dest="data_pcap_dir", required=True)
