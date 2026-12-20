@@ -7,20 +7,17 @@
 - Install CUDA:
 
   ```sh
-  wget https://developer.download.nvidia.com/compute/cuda/12.9.2/local_installers/cuda_12.9.2_575.57.08_linux.run
-  sudo sh cuda_12.9.2_575.57.08_linux.run
-  export CUDA_HOME=/usr/local/cuda-12.9
-  export PATH=$CUDA_HOME/bin:$PATH
-  export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+  # Download CUDA 12.1.1
+  wget https://developer.download.nvidia.com/compute/cuda/12.1.1/local_installers/cuda_12.1.1_530.30.02_linux.run
+  # Install CUDA Toolkit
+  sudo sh cuda_12.1.1_530.30.02_linux.run
+  # Configure CUDA environment
+  export CUDA_HOME=/usr/local/cuda-12.1 && export PATH=$CUDA_HOME/bin:$PATH && export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
   ```
 
 - Create virtual environment with `python-3.10.13+`
 
   ```sh
-  conda create -n MAMBA python=3.10.13
-  conda activate MAMBA
-
-  # or
   curl -fsSL https://pyenv.run | bash
   pyenv install 3.11.15
   pyenv shell 3.11.15
@@ -40,12 +37,10 @@
 
   ```sh
   cd mamba-1p1p1
-  export CUDA_HOME=/usr/local/cuda-12
-  export PATH=$CUDA_HOME/bin:$PATH
-  export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
-  pip install ninja
-  pip install numpy==1.26.4
-  pip install --no-build-isolation -v .
+  # export CUDA_HOME=/usr/local/cuda-12.1 && export PATH=$CUDA_HOME/bin:$PATH && export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
+  pip install -i https://pypi.org/simple ninja packaging numpy==1.26.4
+  # pip install --no-build-isolation -vvvv .
+  CUDA_HOME=/usr/local/cuda-12.1 PATH=/usr/local/cuda-12.1/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda-12.1/lib64:$LD_LIBRARY_PATH MAMBA_FORCE_BUILD=TRUE pip install --no-build-isolation -vvvv .
   cd ..
   ```
 
