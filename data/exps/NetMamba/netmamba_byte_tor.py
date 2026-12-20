@@ -292,38 +292,59 @@ def _read_byte_split_cache(path, cache_key):
             metadata = json.loads(str(stored["metadata"].item()))
             if metadata.get("cache_key") != cache_key:
                 raise ValueError("NetMamba byte split cache key mismatch")
+            if metadata.get("cache_schema") != 2:
+                raise ValueError("Unsupported NetMamba byte split cache schema")
             labels = [int(value) for value in metadata["labels"]]
-            data = {label: stored[f"class_{label}"].copy() for label in labels}
-        for label, array in data.items():
-            if (
-                array.ndim != 2
-                or array.shape[1] != BYTE_LEN
-                or array.dtype != np.uint8
-                or len(array) == 0
-            ):
-                raise ValueError(
-                    f"Invalid byte cache for class {label}: "
-                    f"shape={array.shape}, dtype={array.dtype}"
-                )
-            expected = int(metadata["test_flow_counts"][str(label)])
-            if len(array) != expected:
-                raise ValueError(
-                    f"Class {label} byte count {len(array)} != split count {expected}"
-                )
-        return data, metadata
+            train_data = {
+                label: stored[f"train_class_{label}"].copy() for label in labels
+            }
+            test_data = {
+                label: stored[f"test_class_{label}"].copy() for label in labels
+            }
+
+        for split_name, data, count_key in (
+            ("train", train_data, "train_flow_counts"),
+            ("test", test_data, "test_flow_counts"),
+        ):
+            for label, array in data.items():
+                if (
+                    array.ndim != 2
+                    or array.shape[1] != BYTE_LEN
+                    or array.dtype != np.uint8
+                    or len(array) == 0
+                ):
+                    raise ValueError(
+                        f"Invalid {split_name} byte cache for class {label}: "
+                        f"shape={array.shape}, dtype={array.dtype}"
+                    )
+                expected = int(metadata[count_key][str(label)])
+                if len(array) != expected:
+                    raise ValueError(
+                        f"Class {label} {split_name} byte count {len(array)} "
+                        f"!= split count {expected}"
+                    )
+                    
+        if set(train_data) != set(test_data):
+            raise ValueError("Train/test byte cache class sets differ")
+        return train_data, test_data, metadata
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
         logging.warning("[NETMAMBA BYTE CACHE INVALID] %s: %s; rebuilding", path, exc)
         return None
 
 
-def _save_byte_split_cache(path, data, metadata):
+def _save_byte_split_cache(path, train_data, test_data, metadata):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "metadata": np.asarray(
             json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
         )
     }
-    payload.update({f"class_{label}": array for label, array in data.items()})
+    payload.update(
+        {f"train_class_{label}": array for label, array in train_data.items()}
+    )
+    payload.update(
+        {f"test_class_{label}": array for label, array in test_data.items()}
+    )
     fd, name = tempfile.mkstemp(
         prefix=path.name + ".", suffix=".tmp.npz", dir=path.parent
     )
@@ -338,13 +359,16 @@ def _save_byte_split_cache(path, data, metadata):
 
 
 def prepare_data(args, netmamba_root):
-    """Build NetMamba's native-byte Test Cache from HyperTor's shared Flow IDs.
+    """Build native-byte Train and Test caches from HyperTor's shared Flow IDs.
 
     HyperTor remains the authority for PCAP inventory, deduplication, raw-flow
     extraction, eligible-flow sampling and train/test splitting. Since its raw
-    SQLite cache intentionally omits payload bytes, selected Test flows are
-    replayed from the source PCAPs and checked against their HyperTor feature
-    rows before their native NetMamba byte arrays are accepted.
+    SQLite cache intentionally omits payload bytes, selected Train and Test
+    flows are replayed from source PCAPs and checked against their HyperTor
+    feature rows before their native NetMamba byte arrays are accepted.
+
+    Few-shot episodes always draw Support from Train and Query from Test. The
+    two pools are disjoint by HyperTor flow identity, not merely by array index.
     """
     from hypertor.core import pcap_cache as pc
 
@@ -426,7 +450,7 @@ def prepare_data(args, netmamba_root):
     manifest_sha256 = pc._digest(manifest)
     encoder_path = netmamba_root / "dataset" / "dataset_common.py"
     signature = {
-        "schema": "netmamba-hypertor-byte-flow-split",
+        "schema": "netmamba-hypertor-byte-flow-split-v2",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -475,9 +499,10 @@ def prepare_data(args, netmamba_root):
             if cached is None:
                 logging.info("[NETMAMBA BYTE SPLIT CACHE MISS] %s", split_cache)
                 wanted_by_database = defaultdict(set)
-                for refs in test_selected.values():
-                    for database, identity, _ in refs:
-                        wanted_by_database[Path(database)].add(int(identity))
+                for split_refs in (train_selected, test_selected):
+                    for refs in split_refs.values():
+                        for database, identity, _ in refs:
+                            wanted_by_database[Path(database)].add(int(identity))
 
                 byte_by_database = {}
                 source_by_database = {
@@ -494,19 +519,26 @@ def prepare_data(args, netmamba_root):
                         capture_path, database, wanted, args, pc
                     )
 
-                data = {}
-                for label, refs in sorted(test_selected.items()):
-                    rows = [
-                        byte_by_database[Path(database)][int(identity)]
-                        for database, identity, _ in refs
-                    ]
-                    data[int(label)] = np.stack(rows).astype(np.uint8, copy=False)
+                def build_split(split_refs, split_name):
+                    split_data = {}
+                    for label, refs in sorted(split_refs.items()):
+                        rows = [
+                            byte_by_database[Path(database)][int(identity)]
+                            for database, identity, _ in refs
+                        ]
+                        array = np.stack(rows).astype(np.uint8, copy=False)
+                        if array.shape != (len(refs), BYTE_LEN):
+                            raise RuntimeError(
+                                f"Unexpected {split_name} class {label} byte cache "
+                                f"shape: {array.shape}"
+                            )
+                        split_data[int(label)] = array
+                    return split_data
 
-                for label, array in data.items():
-                    if array.shape != (len(test_selected[label]), BYTE_LEN):
-                        raise RuntimeError(
-                            f"Unexpected class {label} byte cache shape: {array.shape}"
-                        )
+                train_data = build_split(train_selected, "train")
+                test_data = build_split(test_selected, "test")
+                if set(train_data) != set(test_data):
+                    raise RuntimeError("Train/test byte cache class sets differ")
 
                 if pc._inventory(root, options) != records:
                     raise RuntimeError(
@@ -514,10 +546,12 @@ def prepare_data(args, netmamba_root):
                     )
 
                 metadata = {
+                    "cache_schema": 2,
                     "cache_key": cache_key,
                     "dataset": args.dataset,
-                    "labels": sorted(data),
+                    "labels": sorted(train_data),
                     "split_protocol": "hypertor_flow_level_class_stratified",
+                    "episode_protocol": "train_support_test_query_flow_disjoint",
                     "include_udp": bool(args.include_udp),
                     "pcap_flow_mode": args.pcap_flow_mode,
                     "idle_timeout": args.idle_timeout,
@@ -547,13 +581,16 @@ def prepare_data(args, netmamba_root):
                     "byte_encoder": "NetMamba.dataset_common.raw_packet_to_string",
                     "packets_per_flow": 5,
                 }
-                _save_byte_split_cache(split_cache, data, metadata)
-                cached = (data, metadata)
+                _save_byte_split_cache(
+                    split_cache, train_data, test_data, metadata
+                )
+                cached = (train_data, test_data, metadata)
                 logging.info("[NETMAMBA BYTE SPLIT CACHE SAVE] %s", split_cache)
 
-    data, metadata = cached
+    train_data, test_data, metadata = cached
     split_info = {
         "split_protocol": metadata["split_protocol"],
+        "episode_protocol": metadata["episode_protocol"],
         "include_udp": bool(metadata.get("include_udp", False)),
         "pcap_flow_mode": metadata["pcap_flow_mode"],
         "idle_timeout": metadata["idle_timeout"],
@@ -568,14 +605,15 @@ def prepare_data(args, netmamba_root):
         "test_flow_counts": metadata["test_flow_counts"],
         "eligible_flow_counts": metadata["eligible_flow_counts"],
     }
-    print(
-        "NetMamba Test Cache counts:",
-        {
-            f"{label}:{CLASSES[label]}": len(array)
-            for label, array in sorted(data.items())
-        },
-        flush=True,
-    )
+    for split_name, split_data in (("Train", train_data), ("Test", test_data)):
+        print(
+            f"NetMamba {split_name} Cache counts:",
+            {
+                f"{label}:{CLASSES[label]}": len(array)
+                for label, array in sorted(split_data.items())
+            },
+            flush=True,
+        )
     print(
         "Flow split:",
         json.dumps(
@@ -589,46 +627,63 @@ def prepare_data(args, netmamba_root):
         ),
         flush=True,
     )
-    return data, cache_key, split_info
+    return train_data, test_data, cache_key, split_info
 
 
-def choose_classes(data, args):
-    labels = parse_labels(args.labels) or sorted(data)
-    missing = sorted(set(labels) - set(data))
-    if missing:
-        raise ValueError(f"Missing global classes {missing}; present={sorted(data)}")
+def choose_classes(train_data, test_data, args):
+    train_labels, test_labels = set(train_data), set(test_data)
+    if train_labels != test_labels:
+        raise ValueError(
+            "Train/test global class sets differ: "
+            f"train={sorted(train_labels)}, test={sorted(test_labels)}"
+        )
+    labels = parse_labels(args.labels) or sorted(train_labels)
+    missing_train = sorted(set(labels) - train_labels)
+    missing_test = sorted(set(labels) - test_labels)
+    if missing_train or missing_test:
+        raise ValueError(
+            f"Missing classes: train={missing_train}, test={missing_test}; "
+            f"present={sorted(train_labels)}"
+        )
 
     n_way = args.n_way if args.n_way is not None else len(labels)
     if not 2 <= n_way <= min(8, len(labels)):
         raise ValueError(f"N-way={n_way} incompatible with available labels={labels}")
 
-    required = (
-        args.k_shot + args.q_query if args.disjoint else max(args.k_shot, args.q_query)
-    )
-    small = {k: len(data[k]) for k in labels if len(data[k]) < required}
-    if small:
+    small_train = {
+        k: len(train_data[k]) for k in labels if len(train_data[k]) < args.k_shot
+    }
+    small_test = {
+        k: len(test_data[k]) for k in labels if len(test_data[k]) < args.q_query
+    }
+    if small_train or small_test:
         raise ValueError(
-            f"Need {required} flows/class, insufficient: {small}; do not silently drop classes"
+            "Insufficient flow-disjoint episode pools: "
+            f"need Support={args.k_shot}/class, Query={args.q_query}/class; "
+            f"train={small_train}, test={small_test}. "
+            "Increase --samples-per-label or adjust --train-fraction."
         )
 
     return labels, n_way
 
 
-def sample_episode(data, labels, n_way, k, q, rng, disjoint=False):
+def sample_episode(train_data, test_data, labels, n_way, k, q, rng):
     selected = rng.choice(labels, size=n_way, replace=False).tolist()
     sx, sy, qx, qy = [], [], [], []
     for local, global_id in enumerate(selected):
-        pool = data[global_id]
-        if disjoint:
-            ids = rng.choice(len(pool), size=k + q, replace=False)
-            si, qi = ids[:k], ids[k:]
-        else:
-            si = rng.choice(len(pool), size=k, replace=False)
-            qi = rng.choice(len(pool), size=q, replace=False)
+        train_pool = train_data[global_id]
+        test_pool = test_data[global_id]
+        if len(train_pool) < k or len(test_pool) < q:
+            raise ValueError(
+                f"Class {global_id} needs {k} train and {q} test flows; "
+                f"got {len(train_pool)} train and {len(test_pool)} test"
+            )
+        si = rng.choice(len(train_pool), size=k, replace=False)
+        qi = rng.choice(len(test_pool), size=q, replace=False)
 
-        sx.append(pool[si])
+        sx.append(train_pool[si])
         sy.extend([local] * k)
-        qx.append(pool[qi])
+        qx.append(test_pool[qi])
         qy.extend([local] * q)
 
     def shuffle(xs, ys):
@@ -638,7 +693,7 @@ def sample_episode(data, labels, n_way, k, q, rng, disjoint=False):
 
     xs, ys = shuffle(sx, sy)
     xq, yq = shuffle(qx, qy)
-    return xs, ys, xq, yq
+    return xs, ys, xq, yq, selected
 
 
 def normalized(x, device):
@@ -726,7 +781,7 @@ def peak(device):
 
 
 def run_episode(model, source, episode, args, device, group_fn):
-    xs, ys, xq, yq = episode
+    xs, ys, xq, yq, selected = episode
     xs, xq = normalized(xs, device), normalized(xq, device)
     ys, yq = torch.from_numpy(ys).to(device), torch.from_numpy(yq).to(device)
     # Input transfer and normalization excluded consistently with other baseline timers
@@ -778,15 +833,52 @@ def run_episode(model, source, episode, args, device, group_fn):
     query_peak = peak(device)
     if not torch.isfinite(logits).all():
         raise FloatingPointError("Non-finite query logits; check LR/checkpoint/CUDA")
-    accuracy = (logits.argmax(1) == yq).float().mean().item() * 100
+    predictions = logits.argmax(1)
+    accuracy = (predictions == yq).float().mean().item() * 100
 
-    return accuracy, adapt_ms, query_ms, adapt_peak, query_peak
+    # Store an episode-local confusion matrix. evaluate() maps it back to the
+    # sparse global class IDs so the aggregate diagnostics remain interpretable.
+    truth_np = yq.detach().cpu().numpy()
+    prediction_np = predictions.detach().cpu().numpy()
+    confusion = np.zeros((len(selected), len(selected)), dtype=np.int64)
+    np.add.at(confusion, (truth_np, prediction_np), 1)
+
+    return accuracy, adapt_ms, query_ms, adapt_peak, query_peak, selected, confusion
 
 
 def summary(
     records, args, model, source, digest, labels, n_way, fingerprint, device, split_info
 ):
     arr = np.asarray([r[:3] for r in records], dtype=float)
+
+    # Aggregate query predictions in global label space (the dataset uses sparse
+    # IDs such as 0,1,2,3,5,6,7 rather than a dense 0..N-1 mapping).
+    label_to_index = {int(label): i for i, label in enumerate(labels)}
+    confusion = np.zeros((len(labels), len(labels)), dtype=np.int64)
+    for record in records:
+        selected, local_confusion = record[5], np.asarray(record[6], dtype=np.int64)
+        if local_confusion.shape != (len(selected), len(selected)):
+            raise RuntimeError(
+                f"Invalid episode confusion matrix: {local_confusion.shape}"
+            )
+        for local_true, global_true in enumerate(selected):
+            for local_pred, global_pred in enumerate(selected):
+                confusion[
+                    label_to_index[int(global_true)], label_to_index[int(global_pred)]
+                ] += local_confusion[local_true, local_pred]
+
+    query_counts = confusion.sum(axis=1)
+    per_class_accuracy = {
+        str(label): (
+            float(100.0 * confusion[i, i] / query_counts[i])
+            if query_counts[i]
+            else None
+        )
+        for i, label in enumerate(labels)
+    }
+    observed_class_accuracies = [
+        value for value in per_class_accuracy.values() if value is not None
+    ]
 
     def mem(i):
         return max(r[i] for r in records) if device.type == "cuda" else None
@@ -818,6 +910,9 @@ def summary(
         test_support_augmented=False,
         test_query_augmented=False,
         augmentation_protocol="none_clean_support_clean_query_official_pretrained_checkpoint",
+        episode_protocol=split_info.get(
+            "episode_protocol", "train_support_test_query_flow_disjoint"
+        ),
         meta_model_params_m=None,
         target_params_m=target,
         encoder_params_m=encoder,
@@ -828,6 +923,20 @@ def summary(
         adaptation_gpu_hours=ft_gpu_h,
         accuracy_pct=float(arr[:, 0].mean()),
         episode_accuracy_std_pct=float(arr[:, 0].std(ddof=1)) if len(arr) > 1 else None,
+        per_class_query_accuracy_pct=per_class_accuracy,
+        per_class_query_count={
+            str(label): int(query_counts[i]) for i, label in enumerate(labels)
+        },
+        macro_per_class_query_accuracy_pct=(
+            float(np.mean(observed_class_accuracies))
+            if observed_class_accuracies
+            else None
+        ),
+        query_confusion_matrix={
+            "global_labels": [int(label) for label in labels],
+            "class_names": {str(label): CLASSES[int(label)] for label in labels},
+            "matrix": confusion.tolist(),
+        },
         adaptation_ms=float(arr[:, 1].mean()),
         query_ms_per_episode=float(arr[:, 2].mean()),
         adaptation_p50_ms=float(np.percentile(arr[:, 1], 50)),
@@ -903,7 +1012,7 @@ def save_result(result, records, args):
         out / "episodes.csv",
         np.array(
             [
-                [i + 1, *[np.nan if v is None else v for v in r]]
+                [i + 1, *[np.nan if v is None else v for v in r[:5]]]
                 for i, r in enumerate(records)
             ]
         ),
@@ -916,7 +1025,8 @@ def save_result(result, records, args):
 def evaluate(
     model,
     source,
-    data,
+    train_data,
+    test_data,
     labels,
     n_way,
     args,
@@ -941,7 +1051,7 @@ def evaluate(
             % (2**32)
         )
         episode = sample_episode(
-            data, labels, n_way, args.k_shot, args.q_query, rng, args.disjoint
+            train_data, test_data, labels, n_way, args.k_shot, args.q_query, rng
         )
         row = run_episode(model, source, episode, args, device, group_fn)
         if i >= 0:
@@ -979,8 +1089,12 @@ def reference_test(args):
     # Reference control-flow test, deliberately not a substitute for real Mamba
     torch.set_num_threads(1)
     rng = np.random.default_rng(10)
-    data = {
-        k: rng.integers(0, 256, size=(12, 1600), dtype=np.uint8)
+    train_data = {
+        k: rng.integers(0, 128, size=(8, 1600), dtype=np.uint8)
+        for k in (0, 1, 2, 3, 5, 6, 7)
+    }
+    test_data = {
+        k: rng.integers(128, 256, size=(6, 1600), dtype=np.uint8)
         for k in (0, 1, 2, 3, 5, 6, 7)
     }
 
@@ -1009,11 +1123,13 @@ def reference_test(args):
     args.ft_batch_size = 4
     args.query_batch_size = 0
 
-    labels, n = choose_classes(data, args)
+    labels, n = choose_classes(train_data, test_data, args)
     assert n == 7 and 4 not in labels
-    ep = sample_episode(data, labels, n, 2, 3, rng, True)
+    ep = sample_episode(train_data, test_data, labels, n, 2, 3, rng)
     assert ep[0].shape == (14, 1600) and ep[2].shape == (21, 1600)
     assert set(ep[1]) == set(range(7)) and set(ep[3]) == set(range(7))
+    assert int(ep[0].max()) < 128 and int(ep[2].min()) >= 128
+    assert len(ep[4]) == 7
     assert normalized(
         np.array([[0, 255] * 800], dtype=np.uint8), torch.device("cpu")
     ).flatten()[:2].tolist() == [-1, 1]
@@ -1102,7 +1218,10 @@ def parser():
     p.add_argument(
         "--disjoint",
         action="store_true",
-        help="Use distinct support/query flow indices within each Test episode",
+        help=(
+            "Deprecated compatibility flag; Support is now always sampled from "
+            "Train and Query from the flow-disjoint Test split"
+        ),
     )
     p.add_argument(
         "--checkpoint",
@@ -1213,7 +1332,11 @@ def main():
         rng = np.random.default_rng(1)
         labels = list(range(7 if args.n_way == 7 else 8))
         n_way = len(labels)
-        data = {
+        train_data = {
+            key: rng.integers(0, 256, size=(3, BYTE_LEN), dtype=np.uint8)
+            for key in labels
+        }
+        test_data = {
             key: rng.integers(0, 256, size=(3, BYTE_LEN), dtype=np.uint8)
             for key in labels
         }
@@ -1223,10 +1346,17 @@ def main():
         if not args.data_pcap_dir:
             raise ValueError("--data-pcap-dir is required")
         logging.basicConfig(level=logging.INFO)
-        data, fingerprint, split_info = prepare_data(args, netmamba_root)
+        train_data, test_data, fingerprint, split_info = prepare_data(
+            args, netmamba_root
+        )
         if args.prepare_only:
             return
-        labels, n_way = choose_classes(data, args)
+        labels, n_way = choose_classes(train_data, test_data, args)
+        if args.disjoint:
+            logging.warning(
+                "--disjoint is deprecated and has no effect: Support/Query are "
+                "always sampled from separate Train/Test flow pools"
+            )
 
     device = torch.device(args.device)
     if device.type != "cuda" or not torch.cuda.is_available():
@@ -1244,7 +1374,7 @@ def main():
     model, source, digest = load_official(args, n_way, device)
     if args.cuda_smoke_test:
         episode = sample_episode(
-            data, labels, n_way, 1, 1, np.random.default_rng(42), True
+            train_data, test_data, labels, n_way, 1, 1, np.random.default_rng(42)
         )
         print(
             "Official CUDA smoke:",
@@ -1255,13 +1385,14 @@ def main():
 
     print(
         f"{n_way}-way {args.k_shot}-shot; classes={labels}; "
-        f"Support/Query disjoint={args.disjoint}",
+        "Support=Train, Query=Test (flow-disjoint)",
         flush=True,
     )
     evaluate(
         model,
         source,
-        data,
+        train_data,
+        test_data,
         labels,
         n_way,
         args,
