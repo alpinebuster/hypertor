@@ -42,6 +42,7 @@ DISPLAY = (
 )
 AUGS = ("NoAug", "SimAll", "SimLoss", "SimNagle", "SimShift")
 AUX = ("random_selection", "shuffled_fp_guided_selection", "fp_guided_selection")
+MAX_PROB_REMOVE_UNLABELED = 0.7
 US = (1, 2, 3, 4, 6, 9)
 SHOTS = (5, 10, 20)
 LENGTHS = (16, 32, 64, 128, 256)
@@ -123,7 +124,7 @@ def start_batch_logging(args):
         + invocation
         + "\n\nRelevant environment:\n"
         + ("\n".join(environment_lines) if environment_lines else "(none recorded)")
-        + "\n\nExpanded child commands are appended after the experiment plan is built.\n",
+        + "\n\nTraining/evaluation subcommands are executed internally.\n",
         encoding="utf-8",
     )
     print(f"[LOG] batch log: {log_path}", flush=True)
@@ -143,16 +144,6 @@ def stop_batch_logging(context):
     handle.close()
 
 
-def append_batch_commands(path, jobs):
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write("\nExpanded train/evaluate commands (shell-quoted):\n")
-        for run, spec in jobs.items():
-            out, _, train, evaluate = spec
-            stream.write(f"\n# {out}\n")
-            stream.write("TRAIN: " + shlex.join(train) + "\n")
-            stream.write("EVALUATE: " + shlex.join(evaluate) + "\n")
-
-
 COMPARISON_LAUNCHERS = {
     "MAML": "run_maml_all.sh",
     "ProtoNet": "run_protonet_all.sh",
@@ -165,10 +156,41 @@ COMPARISON_LAUNCHERS = {
 
 def comparison_commands(args, cfg):
     """Render baseline launcher invocations without opening PCAPs or running jobs."""
+    path_specs = {}
+    batchable = True
+    label_maps = set()
     for dataset in args.datasets:
         pcap, labels, label_map, _, _ = path_for(
             args, cfg, Run(dataset, args.k, args.seq_len)
         )
+        expected_pcap = (
+            (args.data_root / "_traces" / "_raw" / DATA_PATHS[dataset])
+            .expanduser()
+            .resolve()
+        )
+        if pcap != expected_pcap or labels != LABELS[dataset]:
+            batchable = False
+        label_maps.add(label_map)
+        path_specs[dataset] = (pcap, labels, label_map)
+
+    if len(label_maps) > 1:
+        batchable = False
+
+    scopes = [None] if batchable else list(args.datasets)
+    common_label_map = next(iter(label_maps)) if len(label_maps) == 1 else ""
+
+    for dataset in scopes:
+        if dataset is None:
+            selected_datasets = list(args.datasets)
+            pcap = ""
+            labels = ""
+            label_map = common_label_map
+            scope = "all"
+        else:
+            selected_datasets = [dataset]
+            pcap, labels, label_map = path_specs[dataset]
+            scope = dataset
+
         for model, launcher in COMPARISON_LAUNCHERS.items():
             model_root = ROOT / "data" / "exps" / model
             env = {
@@ -176,7 +198,7 @@ def comparison_commands(args, cfg):
                 "DATA_ROOT": str(args.data_root),
                 "CACHE_ROOT": str(args.cache_root),
                 "RESULT_ROOT": str(args.result_root / "comparisons" / model),
-                "DATASETS": dataset,
+                "DATASETS": " ".join(selected_datasets),
                 "DATA_PCAP_DIR": str(pcap),
                 "CLASS_LABELS": labels,
                 "LABEL_MAP": label_map,
@@ -269,22 +291,20 @@ def comparison_commands(args, cfg):
                         env["EASYFSL_ROOT"] = str(model_root)
                     elif model == "MetaRockETC":
                         env["METAROCKETC_ROOT"] = str(model_root)
-            command = [
-                "env",
-                *(f"{key}={value}" for key, value in env.items()),
-                "bash",
-                str(model_root / launcher),
-                *flags,
-            ]
-            yield dataset, model, command
+
+            command = ["bash", str(model_root / launcher), *flags]
+            yield scope, model, env, command
+
+
+def render_environment_command(env, command):
+    """Render shell assignments and a command as one executable shell line."""
+    assignments = " ".join(
+        f"{name}={shlex.quote(str(value))}" for name, value in env.items()
+    )
+    return f"{assignments} {shlex.join(command)}"
 
 
 def save_dry_run_commands(path, args, cfg, jobs, argv):
-    """Write an executable text plan; raw child commands remain as comments.
-
-    Invoke the ablation launcher rather than running children directly, so
-    manifests, logging, result collection and incomplete-run guards still work.
-    """
     invocation = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -297,7 +317,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
         "# Edit paths/environments for external dependencies and real Mamba weights if needed.",
         "# Adaptive Q is resolved from eligible original-flow counts at runtime.",
         "# An infeasible K still fails; reduce K explicitly or collect more flows.",
-        "# NetMamba uses clean-only; HyperTransformer has no runnable adapter.",
+        "# Unlabeled ablation runs set --max_prob_remove_unlabeled=0.7.",
         f"cd -- {shlex.quote(str(Path.cwd()))}",
         "",
         "# Ablation experiments (with manifests and collection)",
@@ -305,21 +325,22 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
         "",
         "# Comparison experiments",
     ]
-    for dataset, model, cmd in comparison_commands(args, cfg):
-        lines.append(f"# {dataset} / {model}")
-        if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
-            lines.append("# Requires CUDA; disabled in CPU plan:")
-            lines.append("# " + shlex.join(cmd))
-        else:
-            lines.append(shlex.join(cmd))
-    lines += [
-        "",
-        "# Expanded ablation child commands (reference only; do not run twice)",
-    ]
-    for out, _, tr, ev in jobs.values():
-        lines.extend(
-            [f"# {out}", "# TRAIN: " + shlex.join(tr), "# EVALUATE: " + shlex.join(ev)]
+    comparison_runs = list(comparison_commands(args, cfg))
+    if any(scope != "all" for scope, _, _, _ in comparison_runs):
+        lines.append(
+            "# Per-dataset commands are required because --paths-config overrides "
+            "the shared dataset paths/labels."
         )
+
+    for scope, model, env, cmd in comparison_runs:
+        lines.append(f"# {model}" if scope == "all" else f"# {scope} / {model}")
+        rendered = render_environment_command(env, cmd)
+        if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
+            lines.append("# Requires CUDA; disabled in this CPU plan:")
+            lines.append("# " + rendered)
+        else:
+            lines.append(rendered)
+
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -701,6 +722,9 @@ def base_flags(args, config, run):
         f"--gpus={args.gpu}",
         boolean("require_cuda", args.gpu != "-1"),
     ]
+    if run.u > 0:
+        out.append(f"--max_prob_remove_unlabeled={MAX_PROB_REMOVE_UNLABELED:g}")
+        
     return out
 
 
@@ -986,7 +1010,7 @@ def parser():
     p.add_argument(
         "--log-root",
         type=Path,
-        help="Directory for the timestamped launcher log and expanded command list",
+        help="Directory for the timestamped launcher log and concise command plan",
     )
     p.add_argument("--paths-config", type=Path)
     p.add_argument("--python", default=sys.executable)
@@ -1099,17 +1123,14 @@ def main():
         if not cells:
             p.error("No experiments match --tables/--datasets")
 
-        append_batch_commands(log_context[3], jobs)
         print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
-        print(f"[LOG] expanded commands: {log_context[3]}", flush=True)
+        print(f"[LOG] command plan/log: {log_context[3]}", flush=True)
         if args.dry_run:
             save_dry_run_commands(log_context[3], args, cfg, jobs, sys.argv[1:])
             print(
                 f"[DRY-RUN] Ablation + comparison commands: {log_context[3]}",
                 flush=True,
             )
-            for out, _, tr, ev in jobs.values():
-                print(f"\n# {out}\n{shlex.join(tr)}\n{shlex.join(ev)}")
             return
 
         try:

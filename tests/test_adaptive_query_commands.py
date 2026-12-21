@@ -89,15 +89,21 @@ def test_dry_run_command_file(tmp_path):
     (path,) = (tmp_path / "_logs").glob("*.commands.txt")
     subprocess.run(["bash", "-n", str(path)], check=True)
     lines = path.read_text().splitlines()
-    commands = [shlex.split(line) for line in lines if line.startswith("env ")]
-    assert len(commands) == 12
-    assert len([line for line in lines if line.startswith("# TRAIN:")]) == 10
+    commands = [
+        shlex.split(line)
+        for line in lines
+        if line and not line.startswith("#") and " bash " in f" {line} "
+    ]
+    assert len(commands) == len(launcher.COMPARISON_LAUNCHERS)
+    assert len([line for line in lines if line.startswith("# TRAIN:")]) == 0
+    assert len([line for line in lines if line.startswith("# EVALUATE:")]) == 0
+    command_lines = [line for line in lines if line and not line.startswith("#") and " bash " in f" {line} "]
     assert all(
-        "ADAPTIVE_QUERY=1" in cmd
-        and "SAMPLES_PER_LABEL=0" in cmd
-        and "SHOTS=5 10" in cmd
-        and "CUDA_VISIBLE_DEVICES=1" in cmd
-        for cmd in commands
+        "ADAPTIVE_QUERY=1" in line
+        and "SAMPLES_PER_LABEL=0" in line
+        and "SHOTS='5 10'" in line
+        and "CUDA_VISIBLE_DEVICES=1" in line
+        for line in command_lines
     )
     for model, script in launcher.COMPARISON_LAUNCHERS.items():
         assert (
@@ -105,7 +111,7 @@ def test_dry_run_command_file(tmp_path):
                 any(arg.endswith(f"/{model}/{script}") for arg in cmd)
                 for cmd in commands
             )
-            == 2
+            == 1
         )
     assert not (tmp_path / "runs").exists()
 
@@ -125,14 +131,12 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
             str(tmp_path / "results"),
         ]
     )
-    cmd = next(
-        command
-        for _, name, command in launcher.comparison_commands(args, {})
-        if name == model
+    _, _, env_overrides, cmd = next(
+        item for item in launcher.comparison_commands(args, {}) if item[1] == model
     )
-    bash_index = cmd.index("bash")
     env = os.environ.copy()
-    env.update(item.split("=", 1) for item in cmd[1:bash_index])
+    env.update(env_overrides)
+    bash_index = cmd.index("bash")
     # The standalone adaptive launcher also defaults to all flows and recursive inventory.
     env.pop("SAMPLES_PER_LABEL", None)
     env.pop("RECURSIVE", None)
