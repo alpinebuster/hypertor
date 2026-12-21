@@ -154,6 +154,16 @@ COMPARISON_LAUNCHERS = {
 }
 
 
+def pyenv_python(environment):
+    """Return the interpreter for a named pyenv virtualenv."""
+    pyenv_root = Path(os.environ.get("PYENV_ROOT") or "~/.pyenv").expanduser()
+    interpreter = pyenv_root / "versions" / environment / "bin" / "python"
+    # Keep the pyenv virtualenv path itself. Path.resolve() follows pyenv's
+    # symlinks and can turn this into the base interpreter (e.g. 3.11.15),
+    # which bypasses the virtualenv and its installed packages.
+    return os.path.abspath(interpreter)
+
+
 def comparison_commands(args, cfg):
     """Render baseline launcher invocations without opening PCAPs or running jobs."""
     path_specs = {}
@@ -257,13 +267,15 @@ def comparison_commands(args, cfg):
                     str(args.val_fraction),
                 ]
                 if model == "NetMambaPlus":
+                    netmambaplus_python = pyenv_python("netmambaplus")
                     env.update(
-                        HYPERTOR_PYTHON=args.python,
-                        NETMAMBA_PYTHON=os.environ.get("NETMAMBA_PYTHON", args.python),
+                        PYTHON=netmambaplus_python,
+                        HYPERTOR_PYTHON=netmambaplus_python,
+                        NETMAMBA_PYTHON=netmambaplus_python,
                         PACKET_LIMIT="256",
                     )
                 else:
-                    env["PYTHON"] = os.environ.get("NETMAMBA_BYTE_PYTHON", args.python)
+                    env["PYTHON"] = pyenv_python("netmamba")
             else:
                 flags += [
                     "--val-fraction",
