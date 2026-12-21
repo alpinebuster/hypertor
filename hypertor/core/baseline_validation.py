@@ -71,6 +71,10 @@ def partition_training(data, groups, labels, fraction, seed, required):
 
 def add_validation_flags(parser):
     parser.add_argument(
+        "--adaptive-query", action="store_true",
+        help="Reduce Q to fit disjoint original-flow pools; never reduce K.",
+    )
+    parser.add_argument(
         "--val-fraction",
         type=float,
         default=0.25,
@@ -87,7 +91,8 @@ def add_validation_flags(parser):
 
 
 def validation_config(args):
-    return {
+    from hypertor.core.episode_capacity import query_metadata
+    config = {
         key: getattr(args, key)
         for key in (
             "val_fraction",
@@ -101,6 +106,9 @@ def validation_config(args):
             "n_way",
         )
     }
+    if getattr(args, "adaptive_query", False):
+        config.update(query_metadata(args))
+    return config
 
 
 def diagnostic_evaluate(evaluate, model, episodes, args, device, seed):

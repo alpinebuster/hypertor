@@ -26,11 +26,26 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${SIZE_KEY:=signed_sizes}"
 : "${DEBIAS:=local-zero-ip-port}"
 : "${AUG_VARIANTS:=1}"
-: "${SAMPLES_PER_LABEL:=200}"
 : "${MIN_FLOW_PACKETS:=3}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${Q_QUERY:=15}"
+: "${ADAPTIVE_QUERY:=0}"
+# Accept either ADAPTIVE_QUERY=1 or a launcher --adaptive-query flag.
+for arg in "$@"; do
+  if [[ "$arg" == --adaptive-query ]]; then ADAPTIVE_QUERY=1; fi
+done
+adaptive_args=()
+case "$ADAPTIVE_QUERY" in
+  0) ;;
+  1) adaptive_args+=(--adaptive-query);;
+  *) echo "ADAPTIVE_QUERY must be 0 or 1" >&2; exit 2;;
+esac
+if [[ "$ADAPTIVE_QUERY" == 1 ]]; then
+  : "${SAMPLES_PER_LABEL:=0}"
+  : "${RECURSIVE:=1}"
+fi
+: "${SAMPLES_PER_LABEL:=200}"
 if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
   echo "Q_QUERY must be a positive integer" >&2; exit 2
 fi
@@ -45,7 +60,7 @@ fi
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
 : "${LABEL_MAP_ROOT:=}"
-: "${CHECKPOINT:?Set CHECKPOINT to the official fuse3_mamba pre-training .pth file}"
+: "${CHECKPOINT:=$NETMAMBA_ROOT/fuse3_mamba_pretrain.pth}"
 export CUDA_VISIBLE_DEVICES
 source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
@@ -79,11 +94,19 @@ fi
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
+case "$RECURSIVE" in 0|1) ;; *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;; esac
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
 split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query_val_v5"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
+if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptiveq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
+if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
+  read -r -a selected_datasets <<< "$DATASETS"
+  if (( ${#selected_datasets[@]} != 1 )); then
+    echo "DATA_PCAP_DIR and CLASS_LABELS require a single DATASETS entry" >&2; exit 2
+  fi
+fi
 for dataset in $DATASETS; do
     case "$dataset" in
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
@@ -92,10 +115,13 @@ for dataset in $DATASETS; do
         cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor" ;;
         *) echo "Unsupported dataset: $dataset" >&2; exit 2;;
     esac
-    class_labels="$(experiment_global_labels "$dataset")"
+    class_labels="${CLASS_LABELS:-$(experiment_global_labels "$dataset")}"
+    data_pcap_dir="${DATA_PCAP_DIR:-$data_pcap_dir}"
     [[ -d "$data_pcap_dir" ]] || { echo "PCAP directory missing for $dataset: $data_pcap_dir" >&2; exit 1; }
     prep_extra=()
-    if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
+    if [[ -n "${LABEL_MAP:-}" ]]; then
+      prep_extra+=(--label-map "$LABEL_MAP")
+    elif [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
         prep_extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
     fi
     if [[ "$RECURSIVE" == 1 ]]; then prep_extra+=(--recursive); fi
@@ -144,7 +170,7 @@ for dataset in $DATASETS; do
                     --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
                     --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 --device cuda:0 \
                     --output-dir "$output_dir" \
-                    "${extra[@]}" "$@"
+                    "${extra[@]}" "${adaptive_args[@]}" "$@"
             done
         done
     done

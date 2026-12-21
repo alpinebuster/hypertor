@@ -153,6 +153,176 @@ def append_batch_commands(path, jobs):
             stream.write("EVALUATE: " + shlex.join(evaluate) + "\n")
 
 
+COMPARISON_LAUNCHERS = {
+    "MAML": "run_maml_all.sh",
+    "ProtoNet": "run_protonet_all.sh",
+    "MetaRockETC": "run_metarocketc_all.sh",
+    "LEXNet": "run_lexnet_all.sh",
+    "NetMamba": "run_netmamba_byte_all.sh",
+    "NetMambaPlus": "run_netmambaplus_all.sh",
+}
+
+
+def comparison_commands(args, cfg):
+    """Render baseline launcher invocations without opening PCAPs or running jobs."""
+    for dataset in args.datasets:
+        pcap, labels, label_map, _, _ = path_for(
+            args, cfg, Run(dataset, args.k, args.seq_len)
+        )
+        for model, launcher in COMPARISON_LAUNCHERS.items():
+            model_root = ROOT / "data" / "exps" / model
+            env = {
+                "HYPERTOR_ROOT": str(ROOT),
+                "DATA_ROOT": str(args.data_root),
+                "CACHE_ROOT": str(args.cache_root),
+                "RESULT_ROOT": str(args.result_root / "comparisons" / model),
+                "DATASETS": dataset,
+                "DATA_PCAP_DIR": str(pcap),
+                "CLASS_LABELS": labels,
+                "LABEL_MAP": label_map,
+                "LABEL_MAP_ROOT": "",
+                "SHOTS": " ".join(map(str, args.comparison_shots or [args.k])),
+                "SEEDS": " ".join(map(str, args.seeds)),
+                "AUGS": "no_aug" if model == "NetMamba" else "no_aug aug",
+                "CUDA_VISIBLE_DEVICES": args.gpu if args.gpu != "-1" else "",
+                "PYTHON": args.python,
+                "SAMPLES_PER_LABEL": str(args.samples_per_label),
+                "Q_QUERY": str(args.q),
+                "ADAPTIVE_QUERY": str(int(args.adaptive_query)),
+                "TRAIN_FRACTION": str(args.train_fraction),
+                "SPLIT_SEED": str(args.split_seed),
+                "INCLUDE_UDP": str(int(args.include_udp)),
+                "PCAP_FLOW_MODE": "cicflowmeter",
+                "PCAP_DEDUPLICATE": "0",
+                "IDLE_TIMEOUT": "240",
+                "RECURSIVE": str(int(args.recursive)),
+            }
+            flags = [
+                "--eval-episodes",
+                str(args.eval_episodes),
+                "--eval-seed",
+                str(args.eval_seed),
+            ]
+            if args.n_way is not None:
+                flags += ["--n-way", str(args.n_way)]
+            if args.gpu == "-1":
+                flags += ["--device", "cpu"]
+            if model in ("NetMamba", "NetMambaPlus"):
+                env.update(
+                    NETMAMBA_ROOT=str(model_root),
+                    MIN_FLOW_PACKETS=str(args.drop_seq_len),
+                    PCAP_SAMPLING_SEED=str(args.sampling_seed),
+                )
+                # Each model has a different official checkpoint. Do not reuse
+                # a global CHECKPOINT variable intended for another architecture.
+                env["CHECKPOINT"] = os.environ.get(
+                    "NETMAMBA_PLUS_CHECKPOINT"
+                    if model == "NetMambaPlus"
+                    else "NETMAMBA_CHECKPOINT",
+                    str(
+                        model_root
+                        / (
+                            "fuse3_mamba_pretrain.pth"
+                            if model == "NetMambaPlus"
+                            else "pre-train.pth"
+                        )
+                    ),
+                )
+                flags += [
+                    "--val-episodes",
+                    str(args.val_episodes if args.val_fraction else 0),
+                    "--capacity-val-fraction",
+                    str(args.val_fraction),
+                ]
+                if model == "NetMambaPlus":
+                    env.update(
+                        HYPERTOR_PYTHON=args.python,
+                        NETMAMBA_PYTHON=os.environ.get("NETMAMBA_PYTHON", args.python),
+                        PACKET_LIMIT="256",
+                    )
+                else:
+                    env["PYTHON"] = os.environ.get("NETMAMBA_BYTE_PYTHON", args.python)
+            else:
+                flags += [
+                    "--val-fraction",
+                    str(args.val_fraction),
+                    "--val-every",
+                    str(args.val_every),
+                    "--val-episodes",
+                    str(args.val_episodes),
+                    "--drop-seq-len",
+                    str(args.drop_seq_len),
+                ]
+                if model == "LEXNet":
+                    env["LEXNET_ROOT"] = str(model_root)
+                    flags += ["--data-seed", str(args.sampling_seed)]
+                else:
+                    flags += [
+                        "--height",
+                        str(args.height),
+                        "--seq-len",
+                        str(args.seq_len),
+                        "--pcap-sampling-seed",
+                        str(args.sampling_seed),
+                    ]
+                    if model == "ProtoNet":
+                        env["EASYFSL_ROOT"] = str(model_root)
+                    elif model == "MetaRockETC":
+                        env["METAROCKETC_ROOT"] = str(model_root)
+            command = [
+                "env",
+                *(f"{key}={value}" for key, value in env.items()),
+                "bash",
+                str(model_root / launcher),
+                *flags,
+            ]
+            yield dataset, model, command
+
+
+def save_dry_run_commands(path, args, cfg, jobs, argv):
+    """Write an executable text plan; raw child commands remain as comments.
+
+    Invoke the ablation launcher rather than running children directly, so
+    manifests, logging, result collection and incomplete-run guards still work.
+    """
+    invocation = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *(value for value in argv if value != "--dry-run"),
+    ]
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "# Generated by --dry-run. No PCAPs or models were executed.",
+        "# Edit paths/environments for external dependencies and real Mamba weights if needed.",
+        "# Adaptive Q is resolved from eligible original-flow counts at runtime.",
+        "# An infeasible K still fails; reduce K explicitly or collect more flows.",
+        "# NetMamba uses clean-only; HyperTransformer has no runnable adapter.",
+        f"cd -- {shlex.quote(str(Path.cwd()))}",
+        "",
+        "# Ablation experiments (with manifests and collection)",
+        shlex.join(invocation),
+        "",
+        "# Comparison experiments",
+    ]
+    for dataset, model, cmd in comparison_commands(args, cfg):
+        lines.append(f"# {dataset} / {model}")
+        if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
+            lines.append("# Requires CUDA; disabled in CPU plan:")
+            lines.append("# " + shlex.join(cmd))
+        else:
+            lines.append(shlex.join(cmd))
+    lines += [
+        "",
+        "# Expanded ablation child commands (reference only; do not run twice)",
+    ]
+    for out, _, tr, ev in jobs.values():
+        lines.extend(
+            [f"# {out}", "# TRAIN: " + shlex.join(tr), "# EVALUATE: " + shlex.join(ev)]
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def write_run_commands(out, train, evaluate, env):
     lines = [
         "#!/usr/bin/env bash",
@@ -832,6 +1002,12 @@ def parser():
     )
     p.add_argument("--q", type=int, default=15, help="query flows per class")
     p.add_argument(
+        "--comparison-shots",
+        type=int,
+        nargs="+",
+        help="Shots for comparison commands in --dry-run (default: --k)",
+    )
+    p.add_argument(
         "--adaptive-query",
         action="store_true",
         help="Allow a common smaller Q for Fit/Validation/Test when original flows are insufficient; K and outer split stay fixed.",
@@ -901,6 +1077,7 @@ def main():
         or not 2 <= args.seq_len <= 256
         or not 2 <= args.drop_seq_len <= 256
         or (args.n_way is not None and args.n_way < 2)
+        or (args.comparison_shots and min(args.comparison_shots) < 1)
     ):
         p.error("Invalid experiment sizes or train fraction")
     if min(args.seeds) < 0 or len(set(args.seeds)) != len(args.seeds):
@@ -926,6 +1103,11 @@ def main():
         print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
         print(f"[LOG] expanded commands: {log_context[3]}", flush=True)
         if args.dry_run:
+            save_dry_run_commands(log_context[3], args, cfg, jobs, sys.argv[1:])
+            print(
+                f"[DRY-RUN] Ablation + comparison commands: {log_context[3]}",
+                flush=True,
+            )
             for out, _, tr, ev in jobs.values():
                 print(f"\n# {out}\n{shlex.join(tr)}\n{shlex.join(ev)}")
             return
@@ -941,5 +1123,13 @@ def main():
 
 
 if __name__ == "__main__":
-    """python ./scripts/run_experiments.py --dry-run --gpu 1"""
+    """python scripts/run_experiments.py \
+        --tables tcpaug vp component cost auxiliary \
+        --datasets cicdarknet tcub safesurf2025 sc \
+        --comparison-shots 5 10 20 \
+        --gpu 1 \
+        --q 15 \
+        --adaptive-query \
+        --dry-run
+    """
     main()

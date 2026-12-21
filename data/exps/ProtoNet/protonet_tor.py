@@ -908,7 +908,8 @@ def main():
     )
     if args.samples_per_label < 0:
         raise ValueError("--samples-per-label must be nonnegative (0 means all eligible flows)")
-    if args.samples_per_label > 0 and expected_test_flows < args.k_shot + args.q_query:
+    if (not args.adaptive_query and args.samples_per_label > 0
+            and expected_test_flows < args.k_shot + args.q_query):
         minimum_samples = args.k_shot + args.q_query
         while (
             minimum_samples - math.floor(minimum_samples * args.train_fraction)
@@ -960,6 +961,10 @@ def main():
     shape = (args.height, args.seq_len)
     from hypertor.core import baseline_validation as validation
 
+    from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
+    apply_adaptive_query(args, {c: len(np.unique(groups_train[c])) for c in tr},
+                         {c: len(np.unique(groups_test[c])) for c in te},
+                         val_fraction=args.val_fraction)
     if min(args.val_every, args.val_episodes, args.val_patience) < 1:
         raise ValueError("Validation intervals, episodes and patience must be positive")
     fit, fit_groups, clean_fit, clean_groups, val, val_groups = (
@@ -1088,6 +1093,7 @@ def main():
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
+        **query_metadata(args),
         train_labels=tr,
         test_labels=te,
         train_tcp_aug=args.tcp_aug,

@@ -91,9 +91,7 @@ def load_data(path, pool="test"):
     if not np.array_equal(ids, np.asarray(expected_ids)) or not np.array_equal(
         y, np.asarray([c for c, _ in expected], dtype=np.int64)
     ):
-        raise ValueError(
-            "Paired cache rows do not match the ordered Flow manifest"
-        )
+        raise ValueError("Paired cache rows do not match the ordered Flow manifest")
 
     m = len(y)
     if (
@@ -320,8 +318,16 @@ def run_episode(model, groups, initial, support, query, args, device):
             chosen_t = ta[row, variant]
             # Keep clean Support in every update; the selected simulated view
             # is an additional training view, not a replacement or Query row.
-            aug_b, aug_s, aug_t, aug_y = b[use_aug], chosen_s[use_aug], chosen_t[use_aug], y[use_aug]
-            b = torch.cat((b, aug_b)); s = torch.cat((s, aug_s)); t = torch.cat((t, aug_t)); y = torch.cat((y, aug_y))
+            aug_b, aug_s, aug_t, aug_y = (
+                b[use_aug],
+                chosen_s[use_aug],
+                chosen_t[use_aug],
+                y[use_aug],
+            )
+            b = torch.cat((b, aug_b))
+            s = torch.cat((s, aug_s))
+            t = torch.cat((t, aug_t))
+            y = torch.cat((y, aug_y))
             weights[use_aug] = 0.5
             weights = torch.cat((weights, weights[use_aug]))
     elif sa is not None or ta is not None:
@@ -350,7 +356,9 @@ def run_episode(model, groups, initial, support, query, args, device):
             loss = (
                 F.cross_entropy(
                     z, y[sl], reduction="none", label_smoothing=args.smoothing
-                ).mul(weights[sl]).sum()
+                )
+                .mul(weights[sl])
+                .sum()
                 / original_count
             )
             loss.backward()
@@ -382,8 +390,17 @@ def run_episode(model, groups, initial, support, query, args, device):
         raise RuntimeError("non-finite query logits")
 
     with torch.no_grad():
-        support_out = torch.cat([logits(model, clean_b[i:i+chunk], clean_s[i:i+chunk], clean_t[i:i+chunk])
-                                 for i in range(0, original_count, chunk)])
+        support_out = torch.cat(
+            [
+                logits(
+                    model,
+                    clean_b[i : i + chunk],
+                    clean_s[i : i + chunk],
+                    clean_t[i : i + chunk],
+                )
+                for i in range(0, original_count, chunk)
+            ]
+        )
     support_acc = 100 * (support_out.argmax(1) == clean_y).float().mean().item()
     return {
         "accuracy_pct": 100 * (out.argmax(1) == qy).float().mean().item(),
@@ -500,6 +517,11 @@ def evaluate(data, args, model, groups, device):
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
+        requested_q_query=(getattr(args, "episode_plan", None) or {}).get(
+            "requested_q_query", args.q_query
+        ),
+        effective_q_query=args.q_query,
+        episode_plan=getattr(args, "episode_plan", None),
         tcp_aug=bool(args.tcp_aug),
         train_tcp_aug=None,  # external official checkpoint; pretraining augmentation is unknown here
         test_tcp_aug=False,
@@ -531,7 +553,10 @@ def evaluate(data, args, model, groups, device):
         adaptation_gpu_hours=ft_gpu_h,
         accuracy_pct=acc,
         support_accuracy_pct=summarize(rows, "support_accuracy_pct", np.mean),
-        support_minus_query_accuracy_pct=summarize(rows, "support_accuracy_pct", np.mean) - acc,
+        support_minus_query_accuracy_pct=summarize(
+            rows, "support_accuracy_pct", np.mean
+        )
+        - acc,
         adaptation_validation=getattr(args, "adaptation_validation", None),
         episode_accuracy_std_pct=std,
         accuracy_ci95_halfwidth=1.96 * std / math.sqrt(len(rows))
@@ -601,14 +626,21 @@ def evaluate(data, args, model, groups, device):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        "--netmamba-root", default=str(Path(__file__).resolve().parent)
-    )
+    p.add_argument("--netmamba-root", default=str(Path(__file__).resolve().parent))
     p.add_argument(
         "--dataset", default="sc", choices=["cicdarknet", "tcub", "safesurf2025", "sc"]
     )
     p.add_argument("--cache")
-    p.add_argument("--validation-cache", help="Separately prepared --pool train cache for adaptation-step selection")
+    p.add_argument(
+        "--validation-cache",
+        help="Separately prepared --pool train cache for adaptation-step selection",
+    )
+    p.add_argument(
+        "--capacity-val-fraction",
+        type=float,
+        default=0.25,
+        help="Shared adaptive-Q capacity policy; pretrained adaptation validation still uses outer Train.",
+    )
     p.add_argument("--val-episodes", type=int, default=16)
     p.add_argument(
         "--train-fraction", type=float, help="Expected preparation split, if provided"
@@ -621,6 +653,7 @@ def main():
     p.add_argument("--labels")
     p.add_argument("--n-way", type=int)
     p.add_argument("--k-shot", type=int, default=10)
+    p.add_argument("--adaptive-query", action="store_true")
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument(
         "--disjoint",
@@ -781,15 +814,35 @@ def main():
     ):
         raise ValueError("invalid labels / n-way")
 
+    if a.adaptive_query:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        from hypertor.core.episode_capacity import apply_adaptive_query
+
+        manifest = data["meta"]["split_manifest"]
+        if a.train_fraction is None:
+            a.train_fraction = data["meta"]["train_fraction"]
+        apply_adaptive_query(
+            a,
+            {c: len(manifest["train"].get(str(c), [])) for c in labels},
+            {c: int(np.sum(data["labels"] == c)) for c in labels},
+            val_fraction=a.capacity_val_fraction if a.val_episodes else 0.0,
+        )
+
     model, groups = official_model(a, n, data["meta"]["size_key"], device)
     if a.val_episodes < 0:
         raise ValueError("--val-episodes must be nonnegative")
     if a.val_episodes:
         if not a.validation_cache:
-            p.error("--validation-cache is required (or explicitly use --val-episodes 0)")
+            p.error(
+                "--validation-cache is required (or explicitly use --val-episodes 0)"
+            )
         val = load_data(a.validation_cache, pool="train")
-        if val["meta"]["split_manifest_sha256"] != data["meta"]["split_manifest_sha256"] or set(val["ids"]) & set(data["ids"]):
-            raise ValueError("Validation and Test must be disjoint parts of the same split")
+        if val["meta"]["split_manifest_sha256"] != data["meta"][
+            "split_manifest_sha256"
+        ] or set(val["ids"]) & set(data["ids"]):
+            raise ValueError(
+                "Validation and Test must be disjoint parts of the same split"
+            )
         for key in ("dataset", "size_key", "aug_variants", "byte_debias", "tcp_config"):
             if val["meta"][key] != data["meta"][key]:
                 raise ValueError(f"Validation cache representation mismatch: {key}")
@@ -797,23 +850,42 @@ def main():
             raise ValueError("Insufficient outer Train flows for adaptation validation")
         # Keep this adapter independent of the HyperTor Python environment.
         import copy
-        initial = {k: v.detach().clone() for k,v in model.state_dict().items()}
+
+        initial = {k: v.detach().clone() for k, v in model.state_dict().items()}
         scores = []
-        for steps in sorted({max(1, a.ft_steps//4), max(1, a.ft_steps//2), a.ft_steps}):
-            opts = copy.copy(a); opts.ft_steps = steps
+        for steps in sorted(
+            {max(1, a.ft_steps // 4), max(1, a.ft_steps // 2), a.ft_steps}
+        ):
+            opts = copy.copy(a)
+            opts.ft_steps = steps
             acc = []
             for i in range(a.val_episodes):
-                rng = np.random.default_rng(np.random.SeedSequence([a.eval_seed, 371, i]))
-                si, sy, qi, qy, _ = make_episode(val, labels, n, a.k_shot, a.q_query, rng)
+                rng = np.random.default_rng(
+                    np.random.SeedSequence([a.eval_seed, 371, i])
+                )
+                si, sy, qi, qy, _ = make_episode(
+                    val, labels, n, a.k_shot, a.q_query, rng
+                )
                 seed_all(a.seed + 371 + i)
-                row = run_episode(model, groups, initial, tensors(val, si, sy, device, include_aug=a.tcp_aug),
-                    tensors(val, qi, qy, device), opts, device)
+                row = run_episode(
+                    model,
+                    groups,
+                    initial,
+                    tensors(val, si, sy, device, include_aug=a.tcp_aug),
+                    tensors(val, qi, qy, device),
+                    opts,
+                    device,
+                )
                 acc.append(row["accuracy_pct"])
             scores.append(dict(steps=steps, accuracy_pct=float(np.mean(acc))))
         if not all(np.isfinite(row["accuracy_pct"]) for row in scores):
             raise FloatingPointError("Non-finite validation accuracy")
         best = max(scores, key=lambda row: (row["accuracy_pct"], -row["steps"]))
-        a.adaptation_validation = dict(selected_ft_steps=best["steps"], validation_accuracy_pct=best["accuracy_pct"], candidates=scores)
+        a.adaptation_validation = dict(
+            selected_ft_steps=best["steps"],
+            validation_accuracy_pct=best["accuracy_pct"],
+            candidates=scores,
+        )
         a.ft_steps = best["steps"]
         model.load_state_dict(initial, strict=True)
     evaluate(data, a, model, groups, device)

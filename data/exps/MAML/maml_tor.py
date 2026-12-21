@@ -409,8 +409,10 @@ def load_split_data(args):
             )
             if cached is None:
                 logging.info("[MAML SPLIT CACHE MISS] %s", split_cache)
-                train_arrays, train_provenance, train_aug_counts = validation.build_training_views(
-                    pc, train_selected, train_aug, test_aug, TCPSequenceSimulator
+                train_arrays, train_provenance, train_aug_counts = (
+                    validation.build_training_views(
+                        pc, train_selected, train_aug, test_aug, TCPSequenceSimulator
+                    )
                 )
                 test_arrays, test_provenance, test_aug_counts = pc._build_arrays(
                     test_selected, test_aug, TCPSequenceSimulator
@@ -764,6 +766,7 @@ def parser():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--eval-only-checkpoint")
     from hypertor.core.baseline_validation import add_validation_flags
+
     add_validation_flags(p)
 
     return p
@@ -871,8 +874,15 @@ def main():
         args.samples_per_label * args.train_fraction
     )
     if args.samples_per_label < 0:
-        raise ValueError("--samples-per-label must be nonnegative (0 means all eligible flows)")
-    if args.samples_per_label > 0 and expected_test_flows < args.k_shot + args.q_query:
+        raise ValueError(
+            "--samples-per-label must be nonnegative (0 means all eligible flows)"
+        )
+
+    if (
+        not args.adaptive_query
+        and args.samples_per_label > 0
+        and expected_test_flows < args.k_shot + args.q_query
+    ):
         minimum_samples = args.k_shot + args.q_query
         while (
             minimum_samples - math.floor(minimum_samples * args.train_fraction)
@@ -885,6 +895,7 @@ def main():
             f"requires {args.k_shot + args.q_query}. Use at least "
             f"--samples-per-label {minimum_samples}, or lower --train-fraction."
         )
+
     if args.tcp_aug and not any([args.nagle, args.shift, args.loss, args.duplication]):
         raise ValueError("--tcp-aug requires at least one simulator flag")
     if not args.data_pcap_dir:
@@ -920,11 +931,25 @@ def main():
     shape = (args.height, args.seq_len)
     from hypertor.core import baseline_validation as validation
 
+    from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
+
+    apply_adaptive_query(
+        args,
+        {c: len(np.unique(groups_train[c])) for c in tr},
+        {c: len(np.unique(groups_test[c])) for c in te},
+        val_fraction=args.val_fraction,
+    )
     if min(args.val_every, args.val_episodes, args.val_patience) < 1:
         raise ValueError("Validation intervals, episodes and patience must be positive")
-    fit, fit_groups, clean_fit, clean_groups, val, val_groups = validation.partition_training(
-        data_train, groups_train, tr, args.val_fraction, args.split_seed,
-        args.k_shot + args.q_query,
+    fit, fit_groups, clean_fit, clean_groups, val, val_groups = (
+        validation.partition_training(
+            data_train,
+            groups_train,
+            tr,
+            args.val_fraction,
+            args.split_seed,
+            args.k_shot + args.q_query,
+        )
     )
     train_ep = Episodes(
         cfg_train, fit, tr, n, args.k_shot, args.q_query, shape, fit_groups
@@ -932,14 +957,22 @@ def main():
     clean_train_ep = Episodes(
         cfg_test, clean_fit, tr, n, args.k_shot, args.q_query, shape, clean_groups
     )
-    val_ep = Episodes(
-        cfg_test, val, tr, n, args.k_shot, args.q_query, shape, val_groups
-    ) if args.val_fraction else None
-    selector = validation.ValidationSelector(args, evaluate, val_ep, device) if val_ep is not None else None
+    val_ep = (
+        Episodes(cfg_test, val, tr, n, args.k_shot, args.q_query, shape, val_groups)
+        if args.val_fraction
+        else None
+    )
+    selector = (
+        validation.ValidationSelector(args, evaluate, val_ep, device)
+        if val_ep is not None
+        else None
+    )
     selection_config = validation.validation_config(args)
-    print("fit/validation original Flows:", {
-        c: (len(clean_groups[c]), len(val_groups[c])) for c in tr
-    }, flush=True)
+    print(
+        "fit/validation original Flows:",
+        {c: (len(clean_groups[c]), len(val_groups[c])) for c in tr},
+        flush=True,
+    )
     test_ep = Episodes(
         cfg_test, data_test, te, n, args.k_shot, args.q_query, shape, groups_test
     )
@@ -978,8 +1011,14 @@ def main():
         if ckpt.get("split_cache_key") != split_cache_key:
             raise ValueError("Checkpoint was trained on a different Flow cache")
         if ckpt.get("selection_config") != selection_config:
-            raise ValueError("Checkpoint training/validation configuration mismatch; retrain")
-        if ckpt.get("train_labels") != tr or ckpt.get("test_labels") != te or ckpt.get("shuffle_labels_seed") != args.shuffle_labels_seed:
+            raise ValueError(
+                "Checkpoint training/validation configuration mismatch; retrain"
+            )
+        if (
+            ckpt.get("train_labels") != tr
+            or ckpt.get("test_labels") != te
+            or ckpt.get("shuffle_labels_seed") != args.shuffle_labels_seed
+        ):
             raise ValueError("Checkpoint class mapping mismatch; retrain")
         net.load_state_dict(ckpt["state_dict"])
         selection = ckpt.get("selection", {})
@@ -1019,7 +1058,9 @@ def main():
         validation_config=selection_config,
         validation=selection,
         fit_flow_counts={str(c): len(clean_groups[c]) for c in tr},
-        fit_augmented_row_counts={str(c): len(fit_groups[c]) - len(clean_groups[c]) for c in tr},
+        fit_augmented_row_counts={
+            str(c): len(fit_groups[c]) - len(clean_groups[c]) for c in tr
+        },
         validation_flow_counts={str(c): len(val_groups[c]) for c in tr},
     )
     result.update(
@@ -1029,6 +1070,7 @@ def main():
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
+        **query_metadata(args),
         train_labels=tr,
         test_labels=te,
         train_tcp_aug=args.tcp_aug,

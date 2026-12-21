@@ -11,9 +11,9 @@ set -euo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/metarocketc_tor.py"
-: "${DATA_ROOT:=/data}"
-: "${HYPERTOR_ROOT:=/workspace/hypertor}"
-: "${METAROCKETC_ROOT:=/workspace/MeTaRockETC}"
+: "${HYPERTOR_ROOT:=$(cd -- "$HERE/../../.." && pwd)}"
+: "${DATA_ROOT:=$HYPERTOR_ROOT/data}"
+: "${METAROCKETC_ROOT:=$HERE}"
 : "${CACHE_ROOT:=$DATA_ROOT}"
 : "${RESULT_ROOT:=./results/metarocketc}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
@@ -25,6 +25,21 @@ SCRIPT="$HERE/metarocketc_tor.py"
 : "${NUMBA_THREADS:=4}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${Q_QUERY:=15}"
+: "${ADAPTIVE_QUERY:=0}"
+# Accept either ADAPTIVE_QUERY=1 or a launcher --adaptive-query flag.
+for arg in "$@"; do
+  if [[ "$arg" == --adaptive-query ]]; then ADAPTIVE_QUERY=1; fi
+done
+adaptive_args=()
+case "$ADAPTIVE_QUERY" in
+  0) ;;
+  1) adaptive_args+=(--adaptive-query);;
+  *) echo "ADAPTIVE_QUERY must be 0 or 1" >&2; exit 2;;
+esac
+if [[ "$ADAPTIVE_QUERY" == 1 ]]; then
+  : "${SAMPLES_PER_LABEL:=0}"
+  : "${RECURSIVE:=1}"
+fi
 if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
   echo "Q_QUERY must be a positive integer" >&2; exit 2
 fi
@@ -34,6 +49,7 @@ fi
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
 : "${PCAP_DEDUPLICATE:=0}"
 : "${IDLE_TIMEOUT:=240}"
+: "${RECURSIVE:=0}"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export NUMBA_NUM_THREADS="$NUMBA_THREADS"
@@ -60,9 +76,21 @@ include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
+case "$RECURSIVE" in
+  0) ;;
+  1) include_udp_args+=(--recursive);;
+  *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
+esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
 split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v4"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
+if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptiveq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
+if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
+  read -r -a selected_datasets <<< "$DATASETS"
+  if (( ${#selected_datasets[@]} != 1 )); then
+    echo "DATA_PCAP_DIR and CLASS_LABELS require a single DATASETS entry" >&2; exit 2
+  fi
+fi
 for dataset in $DATASETS; do
   # Same dataset-to-PCAP mapping as run_lexnet_all.sh and run_maml_all.sh
   case "$dataset" in
@@ -84,7 +112,8 @@ for dataset in $DATASETS; do
       ;;
   esac
 
-  class_labels="$(experiment_global_labels "$dataset")"
+  class_labels="${CLASS_LABELS:-$(experiment_global_labels "$dataset")}"
+  data_pcap_dir="${DATA_PCAP_DIR:-$data_pcap_dir}"
 
   if [[ ! -d "$data_pcap_dir" ]]; then
     echo "PCAP directory does not exist for dataset '$dataset': $data_pcap_dir" >&2
@@ -101,7 +130,9 @@ for dataset in $DATASETS; do
         *) echo "Invalid AUGS entry: $aug" >&2; exit 2 ;;
       esac
 
-      if [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
+      if [[ -n "${LABEL_MAP:-}" ]]; then
+        extra+=(--label-map "$LABEL_MAP")
+      elif [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
         extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
       fi
 
@@ -135,7 +166,7 @@ for dataset in $DATASETS; do
           --numba-threads "$NUMBA_THREADS" \
           --device cuda:0 \
           --output-dir "$output_dir" \
-          "${include_udp_args[@]}" "${extra[@]}" "$@"
+          "${include_udp_args[@]}" "${extra[@]}" "${adaptive_args[@]}" "$@"
       done
     done
   done

@@ -929,6 +929,7 @@ def signature(args, data, labels):
 
 
 def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, device):
+    from hypertor.core.episode_capacity import query_metadata
     avg = lambda k: float(np.mean([r[k] for r in rows]))
     maxval = lambda k: max(r[k] for r in rows) if rows[0][k] is not None else None
     acc = np.asarray([r["accuracy_pct"] for r in rows])
@@ -941,6 +942,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
+        **query_metadata(args),
         tcp_aug=args.tcp_aug,
         include_udp=bool(args.include_udp),
         pcap_flow_mode=args.pcap_flow_mode,
@@ -1125,6 +1127,7 @@ def parser():
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=float, default=v)
 
+    p.add_argument("--adaptive-query", action="store_true")
     p.add_argument("--val-fraction", type=float, default=0.25)
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-episodes", type=int, default=16)
@@ -1304,7 +1307,8 @@ def main():
     )
     if args.samples_per_label < 0:
         raise ValueError("--samples-per-label must be nonnegative (0 means all eligible flows)")
-    if args.samples_per_label > 0 and expected_test_flows < args.k_shot + args.q_query:
+    if (not args.adaptive_query and args.samples_per_label > 0
+            and expected_test_flows < args.k_shot + args.q_query):
         minimum_samples = args.k_shot + args.q_query
         while (
             minimum_samples - math.floor(minimum_samples * args.train_fraction)
@@ -1364,6 +1368,12 @@ def main():
     n = args.n_way or len(test_labels)
     if not 2 <= n <= len(test_labels):
         raise ValueError("Invalid N-way")
+
+    from hypertor.core.episode_capacity import apply_adaptive_query
+    apply_adaptive_query(args, {k: len(raw_train[k][0]) for k in split_labels},
+                         {k: len(raw_test[k][0]) for k in test_labels},
+                         val_fraction=args.val_fraction)
+
     for k in test_labels:
         if len(raw_test[k][0]) < args.k_shot + args.q_query:
             raise ValueError(

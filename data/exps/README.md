@@ -37,22 +37,3 @@ Set `LOG_ROOT=/path/to/logs` to move batch-level logs elsewhere. Per-run
 `run.log` and `command.sh` remain in each run's output directory. The
 NetMamba+ preparation stage is separately recorded under
 `${RESULT_ROOT}/_logs/prepare/<dataset>/`.
-
-## HyperTor ablation runner
-
-`scripts/run_experiments.py` uses the same convention and additionally writes
-`train.log`, `evaluate.log`, `run.log`, `commands.sh`, and `run_metadata.json`
-inside every unique run directory. Its timestamped batch log and expanded
-train/evaluate command list are placed in `${RESULT_ROOT}/_logs/` (or the path
-provided with `--log-root`).
-
-Example dry run:
-
-```bash
-python scripts/run_experiments.py \
-  --tables tcpaug --datasets sc --dry-run \
-  --result-root ./results/paper_ablation
-```
-
-The dry run does not train models; it still records the planned commands and
-launcher log so the experiment plan can be audited before execution.

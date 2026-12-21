@@ -650,6 +650,14 @@ def choose_classes(train_data, test_data, args):
     if not 2 <= n_way <= min(8, len(labels)):
         raise ValueError(f"N-way={n_way} incompatible with available labels={labels}")
 
+    if getattr(args, "adaptive_query", False):
+        if args.legacy_train_support:
+            raise ValueError("Adaptive Q requires held-out Support/Query; remove --legacy-train-support")
+        from hypertor.core.episode_capacity import apply_adaptive_query
+        apply_adaptive_query(args, {c: len(train_data[c]) for c in labels},
+                             {c: len(test_data[c]) for c in labels},
+                             val_fraction=args.capacity_val_fraction if args.val_episodes else 0.0)
+
     small_train = {
         k: len(train_data[k]) for k in labels if len(train_data[k]) < args.k_shot
     }
@@ -910,6 +918,9 @@ def summary(
         n_way=n_way,
         k_shot=args.k_shot,
         q_query=args.q_query,
+        requested_q_query=(getattr(args, "episode_plan", None) or {}).get("requested_q_query", args.q_query),
+        effective_q_query=args.q_query,
+        episode_plan=getattr(args, "episode_plan", None),
         available_global_labels=labels,
         input_byte_length=BYTE_LEN,
         tcp_aug=None,
@@ -1248,6 +1259,7 @@ def parser():
     p.add_argument("--labels", default="")
     p.add_argument("--n-way", type=int)
     p.add_argument("--k-shot", type=int, default=10)
+    p.add_argument("--adaptive-query", action="store_true")
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument(
         "--disjoint",
@@ -1264,6 +1276,8 @@ def parser():
     )
     p.add_argument("--checkpoint-sha256", default=OFFICIAL_SHA)
     p.add_argument("--ft-steps", type=int, default=20)
+    p.add_argument("--capacity-val-fraction", type=float, default=0.25,
+                   help="Shared adaptive-Q capacity policy; pretrained adaptation validation still uses outer Train.")
     p.add_argument("--val-episodes", type=int, default=16, help="Outer Train episodes for adaptation-step selection; 0 disables")
     p.add_argument("--legacy-train-support", action="store_true", help="Use historical Train Support/Test Query protocol without selection")
     p.add_argument("--ft-lr", type=float, default=5e-4)
@@ -1422,7 +1436,7 @@ def main():
 
     print(
         f"{n_way}-way {args.k_shot}-shot; classes={labels}; "
-        "Support=Train, Query=Test (flow-disjoint)",
+        + ("Support=Train, Query=Test" if args.legacy_train_support else "Support=Test, Query=Test") + " (flow-disjoint)",
         flush=True,
     )
     evaluate(
