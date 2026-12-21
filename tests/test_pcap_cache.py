@@ -614,3 +614,24 @@ def test_nagle_accepts_single_packet_minimum_flow(setup_data):
     output = load(config)
     assert output[1].shape[1:] == (1, 15, 30)
     assert np.isfinite(output[1]).all()
+
+
+def test_population_counts_from_same_cache_for_train_and_test(setup_data):
+    config, calls = setup_data
+    config.pcap_train_fraction = 0.8
+    config.pcap_split_seed = 2026
+    config.ds_split = "train"
+    train, train_ids, counts = pc.load_pcap_dataset(
+        config, (15, 30), return_flow_ids=True, return_population_counts=True
+    )
+    assert counts == {1: 4, 6: 4}
+    assert {c: len(a) for c, a in train.items()} == {1: 3, 6: 3}
+    config.ds_split = "test"
+    test, test_ids, test_counts = pc.load_pcap_dataset(
+        config, (15, 30), return_flow_ids=True, return_population_counts=True
+    )
+    assert test_counts == counts
+    assert {c: len(a) for c, a in test.items()} == {1: 1, 6: 1}
+    for c in counts:
+        assert not set(train_ids[c]) & set(test_ids[c])
+    assert len(calls) == 2  # Raw PCAP cache is shared between the two views.

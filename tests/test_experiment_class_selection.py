@@ -13,6 +13,16 @@ from hypertor.core.common_ht import DatasetConfig
 from hypertor.core.datasets import TaskGenerator
 
 
+def test_adaptive_query_flag_forwarded_to_training_and_evaluation():
+    args = run_experiments.parser().parse_args(["--adaptive-query", "--dry-run"])
+    flags = run_experiments.base_flags(
+        args, {}, run_experiments.Run("cicdarknet", 5, 30)
+    )
+    assert "--pcap_adaptive_query=true" in flags
+    assert "--samples_cnn=120" in flags
+    assert "--eval_batch_size=120" in flags
+
+
 class ExperimentClassSelectionTests(unittest.TestCase):
     def test_global_class_sets(self):
         expected = [0, 1, 2, 3, 5, 6, 7]

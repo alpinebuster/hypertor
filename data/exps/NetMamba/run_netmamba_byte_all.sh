@@ -24,6 +24,10 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${PYTHON:=python}"
 : "${TRAIN_FRACTION:=0.8}"
+: "${Q_QUERY:=15}"
+if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Q_QUERY must be a positive integer" >&2; exit 2
+fi
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
@@ -59,7 +63,7 @@ fi
 # globally. Change their environment variables above instead
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--k-shot|--seed|--output-dir|--data-pcap-dir|--pcap-dir|\
+    --dataset|--k-shot|--q-query|--seed|--output-dir|--data-pcap-dir|--pcap-dir|\
     --cache-dir|--train-fraction|--split-seed|--samples-per-label|\
     --min-flow-packets|--min-packets|--pcap-sampling-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout|\
     --hypertor-root|--netmamba-root|--checkpoint|--checkpoint-sha256|\
@@ -78,6 +82,7 @@ case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MOD
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
 split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v5"
+if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 
 for dataset in $DATASETS; do
   # Same mapping as LEXNet, MAML, MeTaRockETC and ProtoNet
@@ -132,7 +137,7 @@ for dataset in $DATASETS; do
         --packet-limit 256 \
         --checkpoint "$CHECKPOINT" \
         --k-shot "$shot" \
-        --q-query 15 \
+        --q-query "$Q_QUERY" \
         --ft-steps 20 \
         --ft-lr 0.0005 \
         --ft-batch-size 16 \

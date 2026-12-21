@@ -1492,7 +1492,8 @@ def split_flow_references(selected, fraction, seed):
 
 
 def load_pcap_dataset(
-    data_config, flows_shape: tuple[int, int], *, return_flow_ids=False
+    data_config, flows_shape: tuple[int, int], *, return_flow_ids=False,
+    return_population_counts=False,
 ):
     """Cache-first entry point. Source files must still exist for identity checks.
 
@@ -1731,10 +1732,18 @@ def load_pcap_dataset(
             for label in sorted(output)
         },
     )
-    flow_ids = None
-    if return_flow_ids:
+    flow_ids = population_counts = None
+    if return_flow_ids or return_population_counts:
         with np.load(view_path, allow_pickle=False) as stored:
-            flow_ids = {label: stored[f"base_id_{label}"] for label in output}
+            if return_flow_ids:
+                flow_ids = {label: stored[f"base_id_{label}"] for label in output}
+            if return_population_counts:
+                stats = json.loads(str(stored["metadata"].item()))["statistics"]
+                if options.unlabeled:
+                    population_counts = {UNLABELED_ID: int(stats["unlabeled_statistics"]["retained"])}
+                else:
+                    population_counts = {label: int(stats["class_distribution"][str(label)]) for label in output}
+    if return_flow_ids:
         for label, ids in flow_ids.items():
             if len(ids) != len(output[label]) or len(set(ids.tolist())) != len(ids):
                 raise RuntimeError(f"Invalid original Flow IDs for class {label}")
@@ -1754,6 +1763,11 @@ def load_pcap_dataset(
         if flow_ids is not None:
             flow_ids = {key: flow_ids[original] for key, original in zip(keys, order)}
 
+        if population_counts is not None:
+            population_counts = {key: population_counts[original] for key, original in zip(keys, order)}
+
+    if return_population_counts:
+        return (output, flow_ids, population_counts) if return_flow_ids else (output, population_counts)
     return (output, flow_ids) if return_flow_ids else output
 
 

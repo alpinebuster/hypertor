@@ -23,6 +23,8 @@ from hypertor.core import layerwise
 from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import util
 from hypertor.core import train_lib, multi_flow_context
+from hypertor.core.episode_capacity import verify_pool_counts
+from hypertor.core.pcap_cache import load_pcap_dataset
 
 FLAGS = flags.FLAGS
 DS_PRESETS = {
@@ -90,6 +92,7 @@ def run_evaluation(
     ],
     model_config: common_ht.LayerwiseModelConfig,
     eval_config: eval_lib.EvaluationConfig,
+    episode_plan=None,
 ):
     """Runs model evaluation loop over a set of datasets.
 
@@ -140,6 +143,10 @@ def run_evaluation(
             )
         last_checkpoint = checkpoint
         logging.info(f"Evaluating checkpoint: {checkpoint}...")
+
+        ckpt = torch.load(checkpoint, map_location="cpu")
+        if ckpt.get("episode_plan") != episode_plan:
+            raise RuntimeError("Checkpoint episode plan differs from evaluation; use the original flags/data or retrain")
 
         # NOTE: Initialize the layerwise model!!!
         model: Optional[layerwise.LayerwiseModel] = None
@@ -206,7 +213,6 @@ def run_evaluation(
         # Here, the parameters of the Transformer are loaded, not those of a certain CNN.
         #  Transformer => Weight Generator
         #  CNN         => Temporarily generated model (without persistent parameters)
-        ckpt = torch.load(checkpoint, map_location="cpu")
         global_step = int(ckpt.get("global_step", 0)) + int(ckpt.get("step_updated", 0))
         if FLAGS.eval_once and (
             (global_step < FLAGS.train_steps and "validation_accuracy" not in ckpt) or ckpt.get("vp_pending_expansion")
@@ -230,6 +236,8 @@ def run_evaluation(
             "eval_seed": FLAGS.eval_seed,
             "num_tasks": FLAGS.num_task_evals,
             "num_eval_batches": FLAGS.num_eval_batches,
+            "episode_plan": episode_plan,
+            "num_query": model_config.num_cnn_samples,
             "datasets": {},
             "prototypes_per_class": (
                 [
@@ -333,15 +341,23 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
         num_task_evals=FLAGS.num_task_evals,
         num_eval_batches=FLAGS.num_eval_batches if not is_metadataset else 1,
     )
+    episode_plan = None
     if FLAGS.eval_once and FLAGS.data_pcap_dir:
         if FLAGS.pcap_train_fraction and FLAGS.num_eval_batches != 1:
             raise ValueError(
                 "Flow-disjoint evaluation requires one query batch per task"
             )
         config = dataset_configs["test"]
-        arr = train_lib.make_numpy_array(
-            config, model_config.num_transformer_samples, model_config.flows_shape
-        )
+        if FLAGS.pcap_adaptive_query:
+            arr, population = load_pcap_dataset(config, model_config.flows_shape, return_population_counts=True)
+            episode_plan = train.make_pcap_episode_plan(population, model_config, dataset_configs["train"], config)
+            verify_pool_counts(arr, episode_plan["outer_test_counts"], "Test")
+            model_config.num_cnn_samples = model_config.num_labels * episode_plan["effective_q_query"]
+            logging.info("[EPISODE PLAN] %s", json.dumps(episode_plan, sort_keys=True))
+        else:
+            arr = train_lib.make_numpy_array(
+                config, model_config.num_transformer_samples, model_config.flows_shape
+            )
         if FLAGS.use_unlabeled:
             provider = multi_flow_context.evaluation_provider(
                 arr,
@@ -367,6 +383,7 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
         model_config=model_config,
         eval_config=eval_config,
         dataset_info=dataset_info,
+        episode_plan=episode_plan,
     )
 
 
@@ -391,6 +408,8 @@ def main(argv):
         )
     util.print_gpu_detailed_info()
 
+    if FLAGS.pcap_adaptive_query and FLAGS.samples_cnn != FLAGS.eval_batch_size:
+        raise ValueError("Adaptive Q requires equal requested Train and Test query sizes")
     FLAGS.samples_cnn = FLAGS.eval_batch_size
     evaluate_pretrained(train.make_layerwise_model_config())
 

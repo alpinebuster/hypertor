@@ -462,6 +462,7 @@ def base_flags(args, config, run):
         f"--pcap_sampling_seed={args.sampling_seed}",
         f"--pcap_train_fraction={args.train_fraction}",
         f"--pcap_val_fraction={args.val_fraction}",
+        boolean("pcap_adaptive_query", args.adaptive_query),
         f"--pcap_val_every={args.val_every}",
         f"--pcap_val_episodes={args.val_episodes}",
         boolean("support_conditioned_bn", args.support_conditioned_bn),
@@ -569,6 +570,7 @@ def read_result(out, manifest):
     try:
         if json.loads((out / "manifest.json").read_text()) != manifest:
             return None
+
         result = json.loads((out / "eval/results.json").read_text())
         cost = json.loads((out / "training_cost.json").read_text())
         test = result["datasets"]["test"]
@@ -576,8 +578,20 @@ def read_result(out, manifest):
             return None
         if manifest["run"]["profile"] and not test.get("cost"):
             return None
+
+        plan = result.get("episode_plan")
+        query_fields = (
+            {
+                "requested_q_query": plan["requested_q_query"],
+                "effective_q_query": plan["effective_q_query"],
+            }
+            if plan
+            else {}
+        )
+
         return {
             "accuracy": test["accuracy"],
+            **query_fields,
             **cost,
             **{k: v for k, v in test.get("cost", {}).items() if k != "accuracy"},
         }
@@ -817,6 +831,11 @@ def parser():
         "--k", type=int, default=5, help="K for TCP-Aug, VP, cost and auxiliary tables"
     )
     p.add_argument("--q", type=int, default=15, help="query flows per class")
+    p.add_argument(
+        "--adaptive-query",
+        action="store_true",
+        help="Allow a common smaller Q for Fit/Validation/Test when original flows are insufficient; K and outer split stay fixed.",
+    )
     p.add_argument("--height", type=int, default=3)
     p.add_argument("--seq-len", type=int, default=30)
     p.add_argument("--full-aug", choices=AUGS[1:], default="SimAll")
@@ -844,7 +863,9 @@ def parser():
     p.add_argument("--val-fraction", type=float, default=0.25)
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-episodes", type=int, default=64)
-    p.add_argument("--support-conditioned-bn", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--support-conditioned-bn", action=argparse.BooleanOptionalAction, default=True
+    )
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--sampling-seed", type=int, default=2026)
     p.add_argument("--seeds", nargs="+", type=int, default=[2026])
@@ -920,4 +941,5 @@ def main():
 
 
 if __name__ == "__main__":
+    """python ./scripts/run_experiments.py --dry-run --gpu 1"""
     main()

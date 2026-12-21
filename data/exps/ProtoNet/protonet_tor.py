@@ -906,7 +906,9 @@ def main():
     expected_test_flows = args.samples_per_label - math.floor(
         args.samples_per_label * args.train_fraction
     )
-    if expected_test_flows < args.k_shot + args.q_query:
+    if args.samples_per_label < 0:
+        raise ValueError("--samples-per-label must be nonnegative (0 means all eligible flows)")
+    if args.samples_per_label > 0 and expected_test_flows < args.k_shot + args.q_query:
         minimum_samples = args.k_shot + args.q_query
         while (
             minimum_samples - math.floor(minimum_samples * args.train_fraction)

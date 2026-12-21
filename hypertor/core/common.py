@@ -66,6 +66,7 @@ class TrainState:
     checkpoint_suffix: str = "model"
     vp_pending_expansion: bool = False
     run_signature: Optional[str] = None
+    episode_plan: Optional[dict] = None
 
     summary_writer: Optional[util.MultiFileWriter] = None
     small_summaries: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -141,6 +142,7 @@ class TrainState:
                 else None,
                 "global_step": self.global_step,
                 "run_signature": self.run_signature,
+                "episode_plan": self.episode_plan,
                 **vp_data,
             },
             path,
@@ -626,6 +628,7 @@ def _validate_and_save(state, model, provider, config, device, total_step):
             validation_total_step=total_step,
             validation_seed=config.validation_seed,
             run_signature=state.run_signature,
+            episode_plan=state.episode_plan,
         )
         if vp is not None:
             payload.update(

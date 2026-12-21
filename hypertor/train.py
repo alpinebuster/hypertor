@@ -31,6 +31,7 @@ from hypertor.variable_proto import common_vp
 from hypertor.variable_proto.receptive_field import compute_proto_layer_rf_info
 from hypertor.aug.tcp import tor
 from hypertor.core.baseline_validation import validation_indices
+from hypertor.core.episode_capacity import plan_queries, verify_pool_counts
 from hypertor.core.pcap_cache import load_pcap_dataset
 
 FLAGS = flags.FLAGS
@@ -365,6 +366,43 @@ def restore_variable_proto(
     )
 
 
+def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
+    """Plan using the cache's full-population counts (not held-out tensors)."""
+    n = model_config.num_labels
+    labeled_support = (
+        model_config.num_transformer_samples - n * train_cfg.num_unlabeled_per_class
+    )
+    if (
+        n < 1
+        or not train_cfg.pcap_train_fraction
+        or not train_cfg.balanced_batches
+        or not test_cfg.balanced_batches
+        or train_cfg.dataset_name != test_cfg.dataset_name
+        or train_cfg.num_unlabeled_per_class != test_cfg.num_unlabeled_per_class
+        or labeled_support % n
+        or model_config.num_cnn_samples % n
+        or FLAGS.samples_cnn != FLAGS.eval_batch_size
+    ):
+        raise ValueError(
+            "Adaptive Q requires a shared PCAP split, balanced episodes, and equal integral per-class Train/Test Q"
+        )
+
+    tr = train_cfg.use_label_subset or list(population)
+    te = test_cfg.use_label_subset or list(population)
+    if min(len(set(tr)), len(set(te))) < n:
+        raise ValueError("N-way exceeds the selected class count")
+
+    return plan_queries(
+        population,
+        tr,
+        te,
+        labeled_support // n,
+        model_config.num_cnn_samples // n,
+        train_cfg.pcap_train_fraction,
+        FLAGS.pcap_val_fraction,
+    )
+
+
 def train(
     train_config: common.TrainConfig,
     optimizer_config: common.OptimizerConfig,
@@ -375,6 +413,9 @@ def train(
 ):
     """Main function training the model."""
     logging.info(f"{util.get_ddp_msg()}Creating the dataset...")
+
+    if FLAGS.pcap_adaptive_query and not dataset_config.pcap_train_fraction:
+        raise ValueError("Adaptive Q requires a positive --pcap_train_fraction")
 
     # ALL data
     numpy_arr = (
@@ -389,6 +430,7 @@ def train(
 
     test_numpy_arr = numpy_arr
     run_signature = None
+    episode_plan = None
     if dataset_config.pcap_train_fraction:
         # Hash the actual aligned training data, flags, and identity partition.
         # Never resume a checkpoint trained with the historical data protocol.
@@ -415,9 +457,25 @@ def train(
             per_label_augmentation=False,
             augment_individually=False,
         )
-        clean, clean_ids = load_pcap_dataset(
-            clean_cfg, model_config.flows_shape, return_flow_ids=True
-        )
+        if FLAGS.pcap_adaptive_query:
+            clean, clean_ids, population = load_pcap_dataset(
+                clean_cfg,
+                model_config.flows_shape,
+                return_flow_ids=True,
+                return_population_counts=True,
+            )
+            episode_plan = make_pcap_episode_plan(
+                population, model_config, dataset_config, test_dataset_config
+            )
+            verify_pool_counts(clean, episode_plan["outer_train_counts"], "Train")
+            model_config.num_cnn_samples = (
+                model_config.num_labels * episode_plan["effective_q_query"]
+            )
+            logging.info("[EPISODE PLAN] %s", json.dumps(episode_plan, sort_keys=True))
+        else:
+            clean, clean_ids = load_pcap_dataset(
+                clean_cfg, model_config.flows_shape, return_flow_ids=True
+            )
         fit, clean_fit, val = {}, {}, {}
         n = model_config.num_labels
         support = (
@@ -428,6 +486,8 @@ def train(
         signature = hashlib.sha256(
             json.dumps(FLAGS.flag_values_dict(), sort_keys=True, default=str).encode()
         )
+        if episode_plan is not None:
+            signature.update(json.dumps(episode_plan, sort_keys=True).encode())
         for label in dataset_config.use_label_subset or list(numpy_arr):
             if clean[label].shape != numpy_arr[label].shape or not np.array_equal(
                 clean_ids[label], aug_ids[label]
@@ -608,6 +668,7 @@ def train(
             )
         state = create_model(**_args)
         state.run_signature = run_signature
+        state.episode_plan = episode_plan
 
         if model_config.use_variable_proto:
             state.vp_state = common_vp.VariableProtoState(

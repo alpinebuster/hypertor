@@ -197,7 +197,8 @@ def validation_indices(count, label, fraction, seed, required, fit_required=None
         return np.arange(count), np.empty(0, dtype=int)
     if count < required + fit_required:
         raise ValueError(
-            f"class {label}: {count} Train flows; fit and validation need {fit_required} and {required} flows respectively"
+            f"class {label}: {count} Train flows; fit and validation need {fit_required} and {required} flows respectively. "
+            "Lower the requested query size, collect more eligible original flows, or use an explicitly feasible split; never duplicate flows across partitions."
         )
     nval = min(count - fit_required, max(required, round(count * fraction)))
     rng = np.random.default_rng(np.random.SeedSequence([seed, int(label), 7919]))

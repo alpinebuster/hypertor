@@ -30,6 +30,10 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${MIN_FLOW_PACKETS:=3}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
 : "${TRAIN_FRACTION:=0.8}"
+: "${Q_QUERY:=15}"
+if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Q_QUERY must be a positive integer" >&2; exit 2
+fi
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
@@ -55,7 +59,7 @@ init_experiment_logging "$0" "$@"
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
     case "${arg%%=*}" in
-        --dataset|--cache|--checkpoint|--labels|--k-shot|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+        --dataset|--cache|--checkpoint|--labels|--k-shot|--q-query|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
             echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
@@ -79,6 +83,7 @@ case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MOD
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
 split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query_val_v5"
+if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 for dataset in $DATASETS; do
     case "$dataset" in
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
@@ -135,7 +140,7 @@ for dataset in $DATASETS; do
                     --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" --validation-cache "$validation_cache" \
                     --labels "$class_labels" \
                     --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
-                    --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query 15 \
+                    --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query "$Q_QUERY" \
                     --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
                     --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 --device cuda:0 \
                     --output-dir "$output_dir" \
