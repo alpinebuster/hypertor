@@ -26,7 +26,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${SIZE_KEY:=signed_sizes}"
 : "${DEBIAS:=local-zero-ip-port}"
 : "${AUG_VARIANTS:=1}"
-: "${MIN_FLOW_PACKETS:=3}"
+: "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${Q_QUERY:=15}"
@@ -42,20 +42,20 @@ case "$ADAPTIVE_QUERY" in
   *) echo "ADAPTIVE_QUERY must be 0 or 1" >&2; exit 2;;
 esac
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then
-  : "${SAMPLES_PER_LABEL:=0}"
+  : "${SAMPLES_PER_LABEL:=100}"
   : "${RECURSIVE:=1}"
 fi
-: "${SAMPLES_PER_LABEL:=200}"
+: "${SAMPLES_PER_LABEL:=100}"
 if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
   echo "Q_QUERY must be a positive integer" >&2; exit 2
 fi
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=1}"
+: "${INCLUDE_UDP:=0}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
-: "${PCAP_DEDUPLICATE:=0}"
+: "${PCAP_DEDUPLICATE:=1}"
 : "${AUG_SEED:=2000}"
 : "${PACKET_LIMIT:=256}"
-: "${IDLE_TIMEOUT:=240}"
+: "${IDLE_TIMEOUT:=30}"
 : "${RECURSIVE:=0}"
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
@@ -98,7 +98,7 @@ case "$RECURSIVE" in 0|1) ;; *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;; es
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query_val_v5"
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query_val_v6"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptiveq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -111,8 +111,8 @@ for dataset in $DATASETS; do
     case "$dataset" in
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
         safesurf2025) data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor" ;;
-        tcub) data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor" ;;
-        cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor" ;;
+        tcub) data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor" ;;
+        cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor" ;;
         *) echo "Unsupported dataset: $dataset" >&2; exit 2;;
     esac
     class_labels="${CLASS_LABELS:-$(experiment_global_labels "$dataset")}"
@@ -126,35 +126,35 @@ for dataset in $DATASETS; do
     fi
     if [[ "$RECURSIVE" == 1 ]]; then prep_extra+=(--recursive); fi
     if [[ "$REBUILD_CACHE" == 1 ]]; then prep_extra+=(--rebuild-cache); fi
-    # Preparation is part of this launcher: run it once per dataset before
-    # any Shot/Aug/Seed jobs. The resulting paired cache is then shared by all
-    # jobs for this dataset. If AUGS contains aug, prepare Support-only views;
-    # otherwise prepare a clean cache. A validated cache hit avoids PCAP replay.
-    prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset"
-    echo "[PREPARE] dataset=$dataset train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED aug_variants=$prep_aug_variants python=$HYPERTOR_PYTHON"
-    cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
-        --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
-        --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
-        --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
-        --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
-        --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
-        --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
-        "${include_udp_args[@]}" \
-        --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
-        --print-cache-path "${prep_extra[@]}")"
-    validation_cache="$(run_logged_capture "${prep_log_dir}/validation" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
-        --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
-        --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
-        --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
-        --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
-        --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
-        --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
-        "${include_udp_args[@]}" \
-        --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
-        --pool train --print-cache-path "${prep_extra[@]}")"
-    [[ -f "$cache" && "$cache" == *.npz ]] || { echo "Preparation did not return a valid .npz cache: $cache" >&2; exit 1; }
-    echo "[PREPARE READY] dataset=$dataset cache=$cache"
+    # A split is shot-dependent: reserve the smallest Test capacity for this K/Q
+    # before preparing the paired cache. Reuse it across augmentation/seeds only.
     for shot in $SHOTS; do
+        prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset/${shot}shot"
+        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED aug_variants=$prep_aug_variants python=$HYPERTOR_PYTHON"
+        cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
+            --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
+            --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
+            --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
+            --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
+            --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
+            --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+            --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
+            "${include_udp_args[@]}" \
+            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
+            --print-cache-path "${prep_extra[@]}")"
+        validation_cache="$(run_logged_capture "${prep_log_dir}/validation" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
+            --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
+            --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
+            --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
+            --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
+            --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
+            --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+            --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
+            "${include_udp_args[@]}" \
+            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
+            --pool train --print-cache-path "${prep_extra[@]}")"
+        [[ -f "$cache" && "$cache" == *.npz ]] || { echo "Preparation did not return a valid .npz cache: $cache" >&2; exit 1; }
+        echo "[PREPARE READY] dataset=$dataset shot=$shot cache=$cache"
         for aug in $AUGS; do
             extra=()
             if [[ "$aug" == "aug" ]]; then
@@ -174,4 +174,5 @@ for dataset in $DATASETS; do
             done
         done
     done
+
 done

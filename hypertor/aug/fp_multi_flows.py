@@ -483,7 +483,7 @@ def run_sc_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
     sc_aug_config = tcp_aug.TCPAugmentationConfig(
         **sim_flags,
         target_seq_len=seq_len,
-        drop_seq_len=3,
+        drop_seq_len=5,
         num_newold_flows=num_flows,
         seed=seed,
         max_rate=maxrate,

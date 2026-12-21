@@ -62,17 +62,18 @@ def signed_sizes(raw):
     return z
 
 
-def _flow_split_indices(count, label, train_fraction, seed):
-    """Deterministic class-stratified indices shared by cache build and split."""
-    if not 0.0 < train_fraction < 1.0:
-        raise ValueError("train_fraction must be strictly between 0 and 1")
+def _flow_split_indices(count, label, train_fraction, seed, min_test_flows=0):
+    """Deterministic split with the minimum required Test capacity."""
+    from hypertor.core.episode_capacity import rebalance_split_counts
+
     if count < 2:
         raise ValueError(f"class {label} needs at least two flows for train/test split")
+    n_train, n_test, _ = rebalance_split_counts(
+        count, train_fraction, min_test_flows, label=label
+    )
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(label)]))
     order = rng.permutation(count)
-    n_train = int(np.floor(count * train_fraction))
-    n_train = min(max(n_train, 1), count - 1)
-    return np.sort(order[:n_train]), np.sort(order[n_train:])
+    return np.sort(order[:n_train]), np.sort(order[n_train : n_train + n_test])
 
 
 def load_pool(args, augment):
@@ -122,6 +123,11 @@ def load_pool(args, augment):
         drop_seq_len=args.drop_seq_len,
         seed=None,
     )
+    from hypertor.core.episode_capacity import required_test_flows
+
+    min_test_flows = required_test_flows(
+        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+    )
     key = pc._digest(
         [
             str(root),
@@ -134,6 +140,7 @@ def load_pool(args, augment):
             args.samples_per_label,
             args.train_fraction,
             args.split_seed,
+            min_test_flows,
             args.aug_variants,
             args.aug_seed,
         ]
@@ -152,7 +159,7 @@ def load_pool(args, augment):
     for label, refs in selected.items():
         base, views = [], []
         train_idx, _ = _flow_split_indices(
-            len(refs), label, args.train_fraction, args.split_seed
+            len(refs), label, args.train_fraction, args.split_seed, min_test_flows
         )
         train_flow_indices = set(train_idx.tolist())
         for flow_index, (db, identity, _) in enumerate(refs):
@@ -215,7 +222,7 @@ def load_pool(args, augment):
     return data
 
 
-def split_pool(data, train_fraction, seed):
+def split_pool(data, train_fraction, seed, min_test_flows=0):
     """Split original flows; retain views for Train and make Test view-free."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
@@ -230,7 +237,7 @@ def split_pool(data, train_fraction, seed):
             )
 
         train_idx, test_idx = _flow_split_indices(
-            len(base), label, train_fraction, seed
+            len(base), label, train_fraction, seed, min_test_flows
         )
 
         # Explicitly guard against accidental overlap if this logic is changed
@@ -243,10 +250,16 @@ def split_pool(data, train_fraction, seed):
             base[test_idx],
             np.empty((len(test_idx), 0, T), dtype=np.float32),
         )
+        requested_train = min(max(int(len(base) * train_fraction), 1), len(base) - 1)
+        requested_test = len(base) - requested_train
         summary[str(label)] = {
             "total_flows": int(len(base)),
+            "requested_train_flows": int(requested_train),
+            "requested_test_flows": int(requested_test),
             "train_flows": int(len(train_idx)),
             "test_flows": int(len(test_idx)),
+            "moved_train_to_test": int(len(test_idx) - requested_test),
+            "minimum_test_flows": int(min_test_flows),
         }
         print(
             f"split: class={label} total={len(base)} "
@@ -503,9 +516,14 @@ def tensor(x, device="cpu"):
 
 def source_snapshot(model, labels):
     return {
-        "features": {k: v.detach().cpu().clone() for k, v in model.features.state_dict().items()},
+        "features": {
+            k: v.detach().cpu().clone() for k, v in model.features.state_dict().items()
+        },
         "prototype_vectors": model.prototype_vectors.detach().cpu().clone(),
-        "last_layer": {k: v.detach().cpu().clone() for k, v in model.last_layer.state_dict().items()},
+        "last_layer": {
+            k: v.detach().cpu().clone()
+            for k, v in model.last_layer.state_dict().items()
+        },
         "prototype_owners": [int(x) for x in proto_owners(model)],
         "source_labels": [int(x) for x in labels],
     }
@@ -567,26 +585,60 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
                 flush=True,
             )
 
-        if val is not None and (step == 1 or step % args.val_every == 0 or step == args.train_steps):
+        if val is not None and (
+            step == 1 or step % args.val_every == 0 or step == args.train_steps
+        ):
             import copy
+
             opts = copy.copy(args)
-            opts.warmup, opts.eval_episodes, opts.eval_seed = 0, args.val_episodes, args.eval_seed + 1
-            devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
+            opts.warmup, opts.eval_episodes, opts.eval_seed = (
+                0,
+                args.val_episodes,
+                args.eval_seed + 1,
+            )
+            devices = (
+                [
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                ]
+                if device.type == "cuda"
+                else []
+            )
             if device.type == "cuda":
                 source_peak = max(source_peak, peak(device))
             candidate = source_snapshot(model, labels)
-            candidate = dict(candidate, features={k: v.to(device) for k,v in candidate["features"].items()},
+            candidate = dict(
+                candidate,
+                features={k: v.to(device) for k, v in candidate["features"].items()},
                 prototype_vectors=candidate["prototype_vectors"].to(device),
-                last_layer={k:v.to(device) for k,v in candidate["last_layer"].items()})
+                last_layer={
+                    k: v.to(device) for k, v in candidate["last_layer"].items()
+                },
+            )
             with torch.random.fork_rng(devices=devices):
-                score = float(np.mean([row["accuracy_pct"] for row in evaluate(opts, candidate, val, val_labels, n_way, device)]))
+                score = float(
+                    np.mean(
+                        [
+                            row["accuracy_pct"]
+                            for row in evaluate(
+                                opts, candidate, val, val_labels, n_way, device
+                            )
+                        ]
+                    )
+                )
             if not np.isfinite(score):
                 raise FloatingPointError("Non-finite LEXNet validation accuracy")
             if device.type == "cuda":
                 reset_peak(device)
             history.append({"step": step, "accuracy_pct": score})
             if score > best_score:
-                best_state, best_score, best_step, bad = source_snapshot(model, labels), score, step, 0
+                best_state, best_score, best_step, bad = (
+                    source_snapshot(model, labels),
+                    score,
+                    step,
+                    0,
+                )
             else:
                 bad += 1
             print(f"validation step={step} accuracy={score:.2f}%", flush=True)
@@ -602,10 +654,16 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
             model.prototype_vectors.copy_(best_state["prototype_vectors"])
         model.last_layer.load_state_dict(best_state["last_layer"])
     stats = dict(
-        validation=dict(best_step=best_step, best_validation_accuracy_pct=best_score if best_state is not None else None, validation_history=history),
+        validation=dict(
+            best_step=best_step,
+            best_validation_accuracy_pct=best_score if best_state is not None else None,
+            validation_history=history,
+        ),
         gpu_hours=elapsed / 3600 if device.type == "cuda" else None,
         source_wall_seconds=elapsed,
-        train_peak_memory_gb=max(source_peak, peak(device)) if device.type == "cuda" else None,
+        train_peak_memory_gb=max(source_peak, peak(device))
+        if device.type == "cuda"
+        else None,
         source_model_params_m=count(model) / 1e6,
         source_prototypes=len(proto_owners(model)),
         source_prototype_owners=[int(x) for x in proto_owners(model)],
@@ -881,9 +939,23 @@ def signature(args, data, labels):
         "aug_probability",
         "aug_variants",
         "aug_seed",
-        "train_steps", "val_fraction", "val_every", "val_episodes", "val_patience",
-        "k_shot", "q_query", "n_way", "test_labels", "eval_seed", "ft_steps",
-        "ft_lr", "ft_proto_lr", "ft_head_lr", "ft_head_steps", "ft_push_every", "grow_target",
+        "train_steps",
+        "val_fraction",
+        "val_every",
+        "val_episodes",
+        "val_patience",
+        "k_shot",
+        "q_query",
+        "n_way",
+        "test_labels",
+        "eval_seed",
+        "ft_steps",
+        "ft_lr",
+        "ft_proto_lr",
+        "ft_head_lr",
+        "ft_head_steps",
+        "ft_push_every",
+        "grow_target",
         "source_lr",
         "source_proto_lr",
         "source_head_lr",
@@ -930,6 +1002,7 @@ def signature(args, data, labels):
 
 def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, device):
     from hypertor.core.episode_capacity import query_metadata
+
     avg = lambda k: float(np.mean([r[k] for r in rows]))
     maxval = lambda k: max(r[k] for r in rows) if rows[0][k] is not None else None
     acc = np.asarray([r["accuracy_pct"] for r in rows])
@@ -1052,14 +1125,12 @@ def parser():
     p.add_argument("--hypertor-root", default="")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action="store_true")
-    p.add_argument(
-        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
-    )
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument(
         "--pcap-flow-mode",
@@ -1087,9 +1158,9 @@ def parser():
         n_way=0,
         k_shot=10,
         q_query=15,
-        samples_per_label=200,
+        samples_per_label=100,
         packet_limit=256,
-        drop_seq_len=3,
+        drop_seq_len=5,
         data_seed=2026,
         split_seed=2026,
         seed=2026,
@@ -1115,7 +1186,7 @@ def parser():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
 
     for k, v in dict(
-        idle_timeout=240.0,
+        idle_timeout=30.0,
         train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,
@@ -1302,24 +1373,9 @@ def main():
         raise ValueError("Specify --data-pcap-dir --cache-dir --output-dir")
     if not 0.0 < args.train_fraction < 1.0:
         raise ValueError("--train-fraction must be strictly between 0 and 1")
-    expected_test_flows = args.samples_per_label - math.floor(
-        args.samples_per_label * args.train_fraction
-    )
     if args.samples_per_label < 0:
-        raise ValueError("--samples-per-label must be nonnegative (0 means all eligible flows)")
-    if (not args.adaptive_query and args.samples_per_label > 0
-            and expected_test_flows < args.k_shot + args.q_query):
-        minimum_samples = args.k_shot + args.q_query
-        while (
-            minimum_samples - math.floor(minimum_samples * args.train_fraction)
-            < args.k_shot + args.q_query
-        ):
-            minimum_samples += 1
         raise ValueError(
-            f"The requested split yields {expected_test_flows} Test Flows/class, "
-            f"but disjoint {args.k_shot}-shot/{args.q_query}-query evaluation "
-            f"requires {args.k_shot + args.q_query}. Use at least "
-            f"--samples-per-label {minimum_samples}, or lower --train-fraction."
+            "--samples-per-label must be nonnegative (0 means all eligible flows)"
         )
     if not (
         0 <= args.aug_probability <= 1
@@ -1356,6 +1412,11 @@ def main():
     ):
         raise ValueError("Invalid training/evaluation counts")
 
+    from hypertor.core.episode_capacity import required_test_flows
+
+    min_test_flows = required_test_flows(
+        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+    )
     raw_pool = load_pool(args, args.tcp_aug)
     train_labels = parse_labels(args.train_labels, raw_pool)
     test_labels = parse_labels(args.test_labels, raw_pool)
@@ -1364,15 +1425,20 @@ def main():
         {k: raw_pool[k] for k in split_labels},
         args.train_fraction,
         args.split_seed,
+        min_test_flows,
     )
     n = args.n_way or len(test_labels)
     if not 2 <= n <= len(test_labels):
         raise ValueError("Invalid N-way")
 
     from hypertor.core.episode_capacity import apply_adaptive_query
-    apply_adaptive_query(args, {k: len(raw_train[k][0]) for k in split_labels},
-                         {k: len(raw_test[k][0]) for k in test_labels},
-                         val_fraction=args.val_fraction)
+
+    apply_adaptive_query(
+        args,
+        {k: len(raw_train[k][0]) for k in split_labels},
+        {k: len(raw_test[k][0]) for k in test_labels},
+        val_fraction=args.val_fraction,
+    )
 
     for k in test_labels:
         if len(raw_test[k][0]) < args.k_shot + args.q_query:
@@ -1384,19 +1450,30 @@ def main():
             )
 
     from hypertor.core.baseline_validation import validation_indices
+
     fit_raw, val_raw = {}, {}
     if min(args.val_every, args.val_episodes, args.val_patience) < 1:
         raise ValueError("Invalid validation configuration")
     for k in split_labels:
         b, a = raw_train[k]
-        fi, vi = validation_indices(len(b), k, args.val_fraction, args.split_seed,
-            args.k_shot + args.q_query, fit_required=1)
+        fi, vi = validation_indices(
+            len(b),
+            k,
+            args.val_fraction,
+            args.split_seed,
+            args.k_shot + args.q_query,
+            fit_required=1,
+        )
         fit_raw[k] = (b[fi], a[fi])
         val_raw[k] = (b[vi], np.empty((len(vi), 0, T), dtype=np.float32))
         split_stats[str(k)].update(fit_flows=len(fi), validation_flows=len(vi))
     scalers = fit_scalers(fit_raw, train_labels)
     train = normalized_pool({k: fit_raw[k] for k in train_labels}, scalers)
-    val = normalized_pool({k: val_raw[k] for k in train_labels}, scalers) if args.val_fraction else None
+    val = (
+        normalized_pool({k: val_raw[k] for k in train_labels}, scalers)
+        if args.val_fraction
+        else None
+    )
     test = normalized_pool({k: raw_test[k] for k in test_labels}, scalers)
     if any(test[k][1].shape[1] != 0 for k in test_labels):
         raise RuntimeError(
@@ -1415,7 +1492,8 @@ def main():
     if val is not None:
         h = hashlib.sha256(key.encode())
         for k in train_labels:
-            h.update(str(k).encode()); h.update(val[k][0].tobytes())
+            h.update(str(k).encode())
+            h.update(val[k][0].tobytes())
         key = h.hexdigest()
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1461,7 +1539,15 @@ def main():
             )
 
     if not reuse_checkpoint:
-        state, stats = source_train(args, train, train_labels, device, val, train_labels, min(n, len(train_labels)))
+        state, stats = source_train(
+            args,
+            train,
+            train_labels,
+            device,
+            val,
+            train_labels,
+            min(n, len(train_labels)),
+        )
         ckpt.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             dict(

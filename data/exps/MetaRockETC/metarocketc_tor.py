@@ -103,10 +103,11 @@ def build_tcp_augmentation(args, enabled):
     return TCPAugmentationConfig(**opts)
 
 
-def split_flow_references(selected, train_fraction, split_seed):
-    """Deterministically split extracted original flow references per class."""
+def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0):
+    """Deterministically split per class, moving only a Test-capacity shortfall."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
+    from hypertor.core.episode_capacity import rebalance_split_counts
 
     train_refs, test_refs, stats = {}, {}, {}
     for label, refs in sorted(selected.items()):
@@ -116,14 +117,15 @@ def split_flow_references(selected, train_fraction, split_seed):
                 "at least two are required for a train/test split"
             )
 
+        n_train, n_test, moved = rebalance_split_counts(
+            len(refs), train_fraction, min_test_flows, label=label
+        )
         rng = np.random.default_rng(
             np.random.SeedSequence([int(split_seed), int(label)])
         )
         order = rng.permutation(len(refs))
-        n_train = int(np.floor(len(refs) * train_fraction))
-        n_train = min(max(n_train, 1), len(refs) - 1)
         train_idx = np.sort(order[:n_train])
-        test_idx = np.sort(order[n_train:])
+        test_idx = np.sort(order[n_train : n_train + n_test])
 
         train_part = [refs[int(i)] for i in train_idx]
         test_part = [refs[int(i)] for i in test_idx]
@@ -134,10 +136,16 @@ def split_flow_references(selected, train_fraction, split_seed):
 
         train_refs[label] = train_part
         test_refs[label] = test_part
+        requested_train = min(max(int(len(refs) * train_fraction), 1), len(refs) - 1)
+        requested_test = len(refs) - requested_train
         stats[str(label)] = {
             "total_flows": int(len(refs)),
+            "requested_train_flows": int(requested_train),
+            "requested_test_flows": int(requested_test),
             "train_flows": int(len(train_part)),
             "test_flows": int(len(test_part)),
+            "moved_train_to_test": int(moved),
+            "minimum_test_flows": int(min_test_flows),
         }
 
     return train_refs, test_refs, stats
@@ -310,8 +318,13 @@ def load_split_data(args):
     if pc._inventory(root, options) != records:
         raise RuntimeError("PCAP inventory changed during raw-cache extraction")
 
+    from hypertor.core.episode_capacity import required_test_flows
+
+    min_test_flows = required_test_flows(
+        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+    )
     train_selected, test_selected, split_stats = split_flow_references(
-        selected, args.train_fraction, args.split_seed
+        selected, args.train_fraction, args.split_seed, min_test_flows
     )
     train_aug = build_tcp_augmentation(args, args.tcp_aug)
     # Strict protocol: Test Support and Query are always original, unaugmented flows.
@@ -326,7 +339,7 @@ def load_split_data(args):
 
     signature = {
         "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
-        "schema": "metarocketc-flow-group-disjoint-episodes-paired-train-views-clean-test-v4",
+        "schema": "metarocketc-flow-group-disjoint-episodes-paired-train-views-clean-test-v5",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -345,6 +358,7 @@ def load_split_data(args):
         "split": {
             "train_fraction": args.train_fraction,
             "split_seed": args.split_seed,
+            "minimum_test_flows": min_test_flows,
         },
         "train_augmentation": dataclasses.asdict(train_aug),
         "test_augmentation": dataclasses.asdict(test_aug),
@@ -369,8 +383,10 @@ def load_split_data(args):
             )
             if cached is None:
                 logging.info("[METAROCKETC SPLIT CACHE MISS] %s", split_cache)
-                train_arrays, train_provenance, train_aug_counts = validation.build_training_views(
-                    pc, train_selected, train_aug, test_aug, TCPSequenceSimulator
+                train_arrays, train_provenance, train_aug_counts = (
+                    validation.build_training_views(
+                        pc, train_selected, train_aug, test_aug, TCPSequenceSimulator
+                    )
                 )
                 test_arrays, test_provenance, test_aug_counts = pc._build_arrays(
                     test_selected, test_aug, TCPSequenceSimulator
@@ -904,18 +920,16 @@ def parser():
     p.add_argument("--output-dir", default="./metarocketc_results")
     p.add_argument("--recursive", action="store_true")
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument(
-        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
-    )
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--packet-limit", type=int, default=256)
-    p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument(
         "--pcap-flow-mode",
@@ -928,8 +942,8 @@ def parser():
     p.add_argument("--shuffle-labels-seed", type=int, default=0)
     p.add_argument("--height", type=int, default=3)
     p.add_argument("--seq-len", type=int, default=30)
-    p.add_argument("--drop-seq-len", type=int, default=3)
-    p.add_argument("--samples-per-label", type=int, default=200)
+    p.add_argument("--drop-seq-len", type=int, default=5)
+    p.add_argument("--samples-per-label", type=int, default=100)
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--clean-test", action="store_true")
 
@@ -1004,6 +1018,7 @@ def parser():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--eval-only-checkpoint")
     from hypertor.core.baseline_validation import add_validation_flags
+
     add_validation_flags(p)
 
     return p
@@ -1188,24 +1203,9 @@ def main():
         raise ValueError("--tcp-aug requires at least one simulator flag")
     if not 0.0 < args.train_fraction < 1.0:
         raise ValueError("--train-fraction must be strictly between 0 and 1")
-    expected_test_flows = args.samples_per_label - math.floor(
-        args.samples_per_label * args.train_fraction
-    )
     if args.samples_per_label < 0:
-        raise ValueError("--samples-per-label must be nonnegative (0 means all eligible flows)")
-    if (not args.adaptive_query and args.samples_per_label > 0
-            and expected_test_flows < args.k_shot + args.q_query):
-        minimum_samples = args.k_shot + args.q_query
-        while (
-            minimum_samples - math.floor(minimum_samples * args.train_fraction)
-            < args.k_shot + args.q_query
-        ):
-            minimum_samples += 1
         raise ValueError(
-            f"The requested split yields {expected_test_flows} Test Flows/class, "
-            f"but disjoint {args.k_shot}-shot/{args.q_query}-query evaluation "
-            f"requires {args.k_shot + args.q_query}. Use at least "
-            f"--samples-per-label {minimum_samples}, or lower --train-fraction."
+            "--samples-per-label must be nonnegative (0 means all eligible flows)"
         )
     if not args.data_pcap_dir:
         raise ValueError("--data-pcap-dir is required")
@@ -1268,14 +1268,24 @@ def main():
     from hypertor.core import baseline_validation as validation
 
     from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
-    apply_adaptive_query(args, {c: len(np.unique(groups_train[c])) for c in tr},
-                         {c: len(np.unique(groups_test[c])) for c in te},
-                         val_fraction=args.val_fraction)
+
+    apply_adaptive_query(
+        args,
+        {c: len(np.unique(groups_train[c])) for c in tr},
+        {c: len(np.unique(groups_test[c])) for c in te},
+        val_fraction=args.val_fraction,
+    )
     if min(args.val_every, args.val_episodes, args.val_patience) < 1:
         raise ValueError("Validation intervals, episodes and patience must be positive")
-    fit, fit_groups, clean_fit, clean_groups, val, val_groups = validation.partition_training(
-        data_train, groups_train, tr, args.val_fraction, args.split_seed,
-        args.k_shot + args.q_query,
+    fit, fit_groups, clean_fit, clean_groups, val, val_groups = (
+        validation.partition_training(
+            data_train,
+            groups_train,
+            tr,
+            args.val_fraction,
+            args.split_seed,
+            args.k_shot + args.q_query,
+        )
     )
     train_ep = Episodes(
         cfg_train, fit, tr, n, args.k_shot, args.q_query, shape, fit_groups
@@ -1283,14 +1293,22 @@ def main():
     clean_train_ep = Episodes(
         cfg_test, clean_fit, tr, n, args.k_shot, args.q_query, shape, clean_groups
     )
-    val_ep = Episodes(
-        cfg_test, val, tr, n, args.k_shot, args.q_query, shape, val_groups
-    ) if args.val_fraction else None
-    selector = validation.ValidationSelector(args, evaluate, val_ep, device) if val_ep is not None else None
+    val_ep = (
+        Episodes(cfg_test, val, tr, n, args.k_shot, args.q_query, shape, val_groups)
+        if args.val_fraction
+        else None
+    )
+    selector = (
+        validation.ValidationSelector(args, evaluate, val_ep, device)
+        if val_ep is not None
+        else None
+    )
     selection_config = validation.validation_config(args)
-    print("fit/validation original Flows:", {
-        c: (len(clean_groups[c]), len(val_groups[c])) for c in tr
-    }, flush=True)
+    print(
+        "fit/validation original Flows:",
+        {c: (len(clean_groups[c]), len(val_groups[c])) for c in tr},
+        flush=True,
+    )
     test_ep = Episodes(
         cfg_test, data_test, te, n, args.k_shot, args.q_query, shape, groups_test
     )
@@ -1344,8 +1362,14 @@ def main():
         if ckpt.get("split_cache_key") != split_cache_key:
             raise ValueError("Checkpoint was trained on a different Flow cache")
         if ckpt.get("selection_config") != selection_config:
-            raise ValueError("Checkpoint training/validation configuration mismatch; retrain")
-        if ckpt.get("train_labels") != tr or ckpt.get("test_labels") != te or ckpt.get("shuffle_labels_seed") != args.shuffle_labels_seed:
+            raise ValueError(
+                "Checkpoint training/validation configuration mismatch; retrain"
+            )
+        if (
+            ckpt.get("train_labels") != tr
+            or ckpt.get("test_labels") != te
+            or ckpt.get("shuffle_labels_seed") != args.shuffle_labels_seed
+        ):
             raise ValueError("Checkpoint class mapping mismatch; retrain")
         net.load_state_dict(ckpt["state_dict"])
         selection = ckpt.get("selection", {})
@@ -1379,7 +1403,9 @@ def main():
         validation_config=selection_config,
         validation=selection,
         fit_flow_counts={str(c): len(clean_groups[c]) for c in tr},
-        fit_augmented_row_counts={str(c): len(fit_groups[c]) - len(clean_groups[c]) for c in tr},
+        fit_augmented_row_counts={
+            str(c): len(fit_groups[c]) - len(clean_groups[c]) for c in tr
+        },
         validation_flow_counts={str(c): len(val_groups[c]) for c in tr},
     )
     result.update(counts)

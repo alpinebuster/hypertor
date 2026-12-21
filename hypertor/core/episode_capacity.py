@@ -1,21 +1,70 @@
-"""Plan a common balanced query size from original-flow counts, not test scores."""
+"""Plan disjoint few-shot episodes and minimally rebalance outer splits."""
 
 
-def split_counts(total, fraction):
-    """Match pcap_cache.split_flow_references exactly."""
+def required_test_flows(k_shot, q_query, adaptive_query=False):
+    """Return the minimum outer-Test population required by an experiment.
+
+    Adaptive-Q runs need only one Query flow in addition to K Support flows;
+    the common effective Q is resolved later from the actual Train/Validation/
+    Test capacities. Fixed-Q runs must reserve the complete requested episode.
+    """
+    k, q = int(k_shot), int(q_query)
+    if k < 1 or q < 1:
+        raise ValueError("k_shot and q_query must be positive")
+    return k + (1 if adaptive_query else q)
+
+
+def rebalance_split_counts(total, fraction, min_test_flows=0, *, label=None):
+    """Return ``(train, test, moved)`` after the smallest Train-to-Test move.
+
+    The initial split is exactly ``floor(total * fraction)`` Train rows,
+    clamped to leave at least one row on each side. If Test is below the
+    requested minimum, only the shortfall is transferred from Train. The
+    helper never samples with replacement and never permits an empty pool.
+    """
+    total = int(total)
+    minimum = int(min_test_flows or 0)
     if total < 2 or not 0 < fraction < 1:
         raise ValueError("Need at least two original flows and a valid Train fraction")
-    train = min(max(int(total * fraction), 1), total - 1)
-    return train, total - train
+    if minimum < 0:
+        raise ValueError("min_test_flows must be nonnegative")
+
+    requested_train = min(max(int(total * fraction), 1), total - 1)
+    requested_test = total - requested_train
+    actual_test = max(requested_test, minimum)
+    actual_train = total - actual_test
+    moved = actual_test - requested_test
+
+    if actual_train < 1:
+        prefix = f"class {label}: " if label is not None else ""
+        raise ValueError(
+            f"{prefix}{total} eligible original flows cannot provide at least "
+            f"{minimum} Test flows while retaining a nonempty Train pool; "
+            f"the requested split was Train={requested_train}/Test={requested_test}."
+        )
+    return actual_train, actual_test, moved
+
+
+def split_counts(total, fraction, min_test_flows=0):
+    """Return deterministic outer Train/Test counts, optionally reserving Test."""
+    train, test, _ = rebalance_split_counts(total, fraction, min_test_flows)
+    return train, test
 
 
 def plan_queries(
-    population, train_labels, test_labels, k, q, train_fraction, val_fraction
+    population,
+    train_labels,
+    test_labels,
+    k,
+    q,
+    train_fraction,
+    val_fraction,
+    min_test_flows=None,
 ):
-    """Keep K fixed, and use the same feasible Q in Fit, Validation and Test.
+    """Plan a common Q after applying the same minimal Test-capacity rebalance.
 
-    The only held-out information used here is its stratified class count;
-    neither Test feature arrays nor Test performance are required.
+    The only held-out information used here is the per-class eligible-flow
+    count; neither Test feature arrays nor Test performance are required.
     """
     if k < 1 or q < 1 or not 0 <= val_fraction < 1:
         raise ValueError("Require positive K/Q and validation fraction in [0, 1)")
@@ -24,13 +73,18 @@ def plan_queries(
 
     train_labels, test_labels = sorted(set(train_labels)), sorted(set(test_labels))
     train_counts, test_counts = {}, {}
+    minimum = k + 1 if min_test_flows is None else int(min_test_flows)
     for label in sorted(set(train_labels + test_labels)):
         total = int(population.get(label, 0))
         if total < 2:
             raise ValueError(
                 f"class {label}: only {total} eligible original flows; cannot split"
             )
-        nt, ne = split_counts(total, train_fraction)
+        nt, ne = split_counts(
+            total,
+            train_fraction,
+            minimum if label in test_labels else 0,
+        )
         if label in train_labels:
             train_counts[label] = nt
         if label in test_labels:

@@ -85,7 +85,9 @@ if __name__ == "__main__":
         --data_pcap_dir=./data/_traces/_raw/SafeSurf-Darknet-2025/Tor \
         --data_numpy_dir=./data/safesurf2025/cache \
         --pcap_flow_mode=cicflowmeter \
-        --pcap_idle_timeout=240 \
+        --pcap_idle_timeout=30 \
+        --pcap_deduplicate=true \
+        --include_udp=false \
         --pcap_label_map=./label_map.json \
         --samples_per_label=100 \
         --newold_flows=1 \
@@ -98,6 +100,6 @@ if __name__ == "__main__":
         --nosimulate_packet_duplication \
         --simulation_seeds=2026,2026 \
         --simulation_samples_perclass=20 \
-        --include_udp=true
+        --include_udp=false
     """
     app.run(main)

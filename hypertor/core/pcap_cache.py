@@ -35,10 +35,10 @@ SCHEMA = "hypertor-pcap"
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
 RAW_CACHE_VERSION = 1
-VIEW_CACHE_VERSION = 3
+VIEW_CACHE_VERSION = 4
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
-CIC_IDLE_TIMEOUT = 240.0
+CIC_IDLE_TIMEOUT = 30.0
 CIC_PACKETS_PER_GC = 1000
 CIC_GC_DURATION_NS = 90 * 1_000_000_000
 CIC_TRIGGER_DURATION_NS = 120 * 1_000_000_000
@@ -113,11 +113,11 @@ class PcapOptions:
     idle_timeout: float = CIC_IDLE_TIMEOUT
     label_map: str = ""
     strict_labels: bool = True
-    deduplicate: bool = False
+    deduplicate: bool = True
     fingerprint: str = "stat"  # "sha256" re-reads source bytes on every invocation
     sampling_seed: int = 2026
     unlabeled: bool = False
-    include_udp: bool = True
+    include_udp: bool = False
     flow_mode: str = "cicflowmeter"
 
 
@@ -456,7 +456,7 @@ def _iter_packet_records(
     path: Path,
     capture: dict[str, Any] | None = None,
     *,
-    include_udp: bool = True,
+    include_udp: bool = False,
     flow_mode: str = "cicflowmeter",
     with_native: bool = False,
     progress_callback=None,
@@ -1093,7 +1093,7 @@ def _dataset_statistics(
     duplicates,
     cache_key,
     *,
-    include_udp: bool = True,
+    include_udp: bool = False,
     flow_mode: str = "cicflowmeter",
 ):
     """Aggregate exact full-flow statistics for selected real flows, before augmentation."""
@@ -1467,28 +1467,40 @@ def _load_view(path: Path, identity: str, target: int, *, unlabeled: bool = Fals
         return None
 
 
-def split_flow_references(selected, fraction, seed):
-    """Same class-stratified original-flow split as the baseline adapters."""
+def split_flow_references(selected, fraction, seed, min_test_flows=0):
+    """Class-stratified split with a minimal Train-to-Test capacity transfer."""
     if not 0 < fraction < 1 or seed < 0:
         raise ValueError("Require 0 < pcap_train_fraction < 1 and nonnegative seed")
+    from hypertor.core.episode_capacity import rebalance_split_counts
 
-    train, test = {}, {}
+    train, test, details = {}, {}, {}
     for label, refs in sorted(selected.items()):
         if len(refs) < 2:
             raise ValueError(
                 f"Class {label}: need at least two original flows to split"
             )
+        n_train, n_test, moved = rebalance_split_counts(
+            len(refs), fraction, min_test_flows, label=label
+        )
         rng = np.random.default_rng(
             np.random.SeedSequence(
                 [seed, len(CLASS_NAMES) if label == UNLABELED_ID else label]
             )
         )
         order = rng.permutation(len(refs))
-        n = min(max(int(len(refs) * fraction), 1), len(refs) - 1)
-        train[label] = [refs[int(i)] for i in np.sort(order[:n])]
-        test[label] = [refs[int(i)] for i in np.sort(order[n:])]
+        train[label] = [refs[int(i)] for i in np.sort(order[:n_train])]
+        test[label] = [refs[int(i)] for i in np.sort(order[n_train:])]
+        details[str(label)] = {
+            "total_flows": int(len(refs)),
+            "requested_train_flows": int(n_train + moved),
+            "requested_test_flows": int(n_test - moved),
+            "train_flows": int(n_train),
+            "test_flows": int(n_test),
+            "moved_train_to_test": int(moved),
+            "minimum_test_flows": int(min_test_flows),
+        }
 
-    return train, test
+    return train, test, details
 
 
 def load_pcap_dataset(
@@ -1625,6 +1637,7 @@ def load_pcap_dataset(
         "split": split,
         "train_fraction": fraction,
         "split_seed": split_seed,
+        "minimum_test_flows": int(getattr(data_config, "pcap_min_test_flows", 0)),
     }
     identity = _digest(signature)
     view_path = cache / "views" / (identity + ".npz")
@@ -1668,14 +1681,19 @@ def load_pcap_dataset(
                 )
                 split_selected = selected
                 if fraction:
-                    train_refs, test_refs = split_flow_references(
-                        selected, fraction, split_seed
+                    min_test_flows = int(
+                        getattr(data_config, "pcap_min_test_flows", 0)
+                    )
+                    train_refs, test_refs, split_details = split_flow_references(
+                        selected, fraction, split_seed, min_test_flows
                     )
                     split_selected = train_refs if split == "train" else test_refs
                     statistics["split_statistics"] = {
                         "split": split,
                         "train_fraction": fraction,
                         "split_seed": split_seed,
+                        "minimum_test_flows": min_test_flows,
+                        "per_class": split_details,
                         "class_counts": {
                             str(label): len(refs)
                             for label, refs in split_selected.items()

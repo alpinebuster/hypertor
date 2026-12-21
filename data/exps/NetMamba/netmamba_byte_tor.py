@@ -178,7 +178,7 @@ def _native_packet_part(packet):
 
 
 def capture_arrays(
-    path, idle_timeout=240.0, min_packets=3, include_udp=True, flow_mode="cicflowmeter"
+    path, idle_timeout=30.0, min_packets=5, include_udp=False, flow_mode="cicflowmeter"
 ):
     """Standalone capture encoding; use the same partition engine as raw cache."""
     from hypertor.core import pcap_cache as pc
@@ -225,10 +225,11 @@ def file_arrays(path, args):
             yield np.asarray(image.convert("L"), dtype=np.uint8).reshape(-1).copy()
 
 
-def split_flow_references(selected, train_fraction, split_seed):
-    """Use the exact per-class split protocol shared by the HyperTor baselines."""
+def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0):
+    """Deterministically split per class, moving only a Test-capacity shortfall."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
+    from hypertor.core.episode_capacity import rebalance_split_counts
 
     train_refs, test_refs, stats = {}, {}, {}
     for label, refs in sorted(selected.items()):
@@ -237,14 +238,16 @@ def split_flow_references(selected, train_fraction, split_seed):
                 f"class {label} has only {len(refs)} eligible flows; "
                 "at least two are required for a train/test split"
             )
+
+        n_train, n_test, moved = rebalance_split_counts(
+            len(refs), train_fraction, min_test_flows, label=label
+        )
         rng = np.random.default_rng(
             np.random.SeedSequence([int(split_seed), int(label)])
         )
         order = rng.permutation(len(refs))
-        n_train = int(np.floor(len(refs) * train_fraction))
-        n_train = min(max(n_train, 1), len(refs) - 1)
         train_idx = np.sort(order[:n_train])
-        test_idx = np.sort(order[n_train:])
+        test_idx = np.sort(order[n_train : n_train + n_test])
 
         train_part = [refs[int(i)] for i in train_idx]
         test_part = [refs[int(i)] for i in test_idx]
@@ -255,10 +258,16 @@ def split_flow_references(selected, train_fraction, split_seed):
 
         train_refs[label] = train_part
         test_refs[label] = test_part
+        requested_train = min(max(int(len(refs) * train_fraction), 1), len(refs) - 1)
+        requested_test = len(refs) - requested_train
         stats[str(label)] = {
             "total_flows": int(len(refs)),
+            "requested_train_flows": int(requested_train),
+            "requested_test_flows": int(requested_test),
             "train_flows": int(len(train_part)),
             "test_flows": int(len(test_part)),
+            "moved_train_to_test": int(moved),
+            "minimum_test_flows": int(min_test_flows),
         }
 
     return train_refs, test_refs, stats
@@ -266,7 +275,9 @@ def split_flow_references(selected, train_fraction, split_seed):
 
 def _flow_reference_manifest(refs):
     return {
-        str(label): [f"{Path(db).resolve()}:{int(identity)}" for db, identity, _ in rows]
+        str(label): [
+            f"{Path(db).resolve()}:{int(identity)}" for db, identity, _ in rows
+        ]
         for label, rows in sorted(refs.items())
     }
 
@@ -323,7 +334,7 @@ def _read_byte_split_cache(path, cache_key):
                         f"Class {label} {split_name} byte count {len(array)} "
                         f"!= split count {expected}"
                     )
-                    
+
         if set(train_data) != set(test_data):
             raise ValueError("Train/test byte cache class sets differ")
         return train_data, test_data, metadata
@@ -342,9 +353,7 @@ def _save_byte_split_cache(path, train_data, test_data, metadata):
     payload.update(
         {f"train_class_{label}": array for label, array in train_data.items()}
     )
-    payload.update(
-        {f"test_class_{label}": array for label, array in test_data.items()}
-    )
+    payload.update({f"test_class_{label}": array for label, array in test_data.items()})
     fd, name = tempfile.mkstemp(
         prefix=path.name + ".", suffix=".tmp.npz", dir=path.parent
     )
@@ -427,8 +436,13 @@ def prepare_data(args, netmamba_root):
             "PCAP inventory changed during HyperTor raw-cache extraction"
         )
 
+    from hypertor.core.episode_capacity import required_test_flows
+
+    min_test_flows = required_test_flows(
+        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+    )
     train_selected, test_selected, split_stats = split_flow_references(
-        selected, args.train_fraction, args.split_seed
+        selected, args.train_fraction, args.split_seed, min_test_flows
     )
     train_ids = {
         (str(database), int(identity))
@@ -450,7 +464,7 @@ def prepare_data(args, netmamba_root):
     manifest_sha256 = pc._digest(manifest)
     encoder_path = netmamba_root / "dataset" / "dataset_common.py"
     signature = {
-        "schema": "netmamba-hypertor-byte-flow-split-v2",
+        "schema": "netmamba-hypertor-byte-flow-split-v3-min-test-rebalance",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -465,6 +479,7 @@ def prepare_data(args, netmamba_root):
         "split": {
             "train_fraction": args.train_fraction,
             "split_seed": args.split_seed,
+            "minimum_test_flows": min_test_flows,
             "manifest_sha256": manifest_sha256,
         },
         "byte_encoding": {
@@ -581,9 +596,7 @@ def prepare_data(args, netmamba_root):
                     "byte_encoder": "NetMamba.dataset_common.raw_packet_to_string",
                     "packets_per_flow": 5,
                 }
-                _save_byte_split_cache(
-                    split_cache, train_data, test_data, metadata
-                )
+                _save_byte_split_cache(split_cache, train_data, test_data, metadata)
                 cached = (train_data, test_data, metadata)
                 logging.info("[NETMAMBA BYTE SPLIT CACHE SAVE] %s", split_cache)
 
@@ -652,11 +665,17 @@ def choose_classes(train_data, test_data, args):
 
     if getattr(args, "adaptive_query", False):
         if args.legacy_train_support:
-            raise ValueError("Adaptive Q requires held-out Support/Query; remove --legacy-train-support")
+            raise ValueError(
+                "Adaptive Q requires held-out Support/Query; remove --legacy-train-support"
+            )
         from hypertor.core.episode_capacity import apply_adaptive_query
-        apply_adaptive_query(args, {c: len(train_data[c]) for c in labels},
-                             {c: len(test_data[c]) for c in labels},
-                             val_fraction=args.capacity_val_fraction if args.val_episodes else 0.0)
+
+        apply_adaptive_query(
+            args,
+            {c: len(train_data[c]) for c in labels},
+            {c: len(test_data[c]) for c in labels},
+            val_fraction=args.capacity_val_fraction if args.val_episodes else 0.0,
+        )
 
     small_train = {
         k: len(train_data[k]) for k in labels if len(train_data[k]) < args.k_shot
@@ -688,8 +707,8 @@ def sample_episode(train_data, test_data, labels, n_way, k, q, rng):
             )
         if train_data is test_data:
             if len(test_pool) < k + q:
-                raise ValueError(f"Class {global_id}: need {k+q} disjoint flows")
-            indices = rng.choice(len(test_pool), size=k+q, replace=False)
+                raise ValueError(f"Class {global_id}: need {k + q} disjoint flows")
+            indices = rng.choice(len(test_pool), size=k + q, replace=False)
             si, qi = indices[:k], indices[k:]
         else:
             si = rng.choice(len(train_pool), size=k, replace=False)
@@ -858,9 +877,20 @@ def run_episode(model, source, episode, args, device, group_fn):
     np.add.at(confusion, (truth_np, prediction_np), 1)
 
     with torch.no_grad():
-        support_pred = torch.cat([model(x) for x in xs.split(args.query_batch_size or len(xs))]).argmax(1)
+        support_pred = torch.cat(
+            [model(x) for x in xs.split(args.query_batch_size or len(xs))]
+        ).argmax(1)
     support_acc = 100 * (support_pred == ys).float().mean().item()
-    return accuracy, adapt_ms, query_ms, adapt_peak, query_peak, selected, confusion, support_acc
+    return (
+        accuracy,
+        adapt_ms,
+        query_ms,
+        adapt_peak,
+        query_peak,
+        selected,
+        confusion,
+        support_acc,
+    )
 
 
 def summary(
@@ -918,7 +948,9 @@ def summary(
         n_way=n_way,
         k_shot=args.k_shot,
         q_query=args.q_query,
-        requested_q_query=(getattr(args, "episode_plan", None) or {}).get("requested_q_query", args.q_query),
+        requested_q_query=(getattr(args, "episode_plan", None) or {}).get(
+            "requested_q_query", args.q_query
+        ),
         effective_q_query=args.q_query,
         episode_plan=getattr(args, "episode_plan", None),
         available_global_labels=labels,
@@ -943,8 +975,14 @@ def summary(
         gpu_hours_scope=args.gpu_hours_scope,
         adaptation_gpu_hours=ft_gpu_h,
         accuracy_pct=float(arr[:, 0].mean()),
-        support_accuracy_pct=float(np.mean([r[7] for r in records])) if len(records[0]) > 7 else None,
-        support_minus_query_accuracy_pct=float(np.mean([r[7] for r in records]) - arr[:, 0].mean()) if len(records[0]) > 7 else None,
+        support_accuracy_pct=float(np.mean([r[7] for r in records]))
+        if len(records[0]) > 7
+        else None,
+        support_minus_query_accuracy_pct=float(
+            np.mean([r[7] for r in records]) - arr[:, 0].mean()
+        )
+        if len(records[0]) > 7
+        else None,
         episode_accuracy_std_pct=float(arr[:, 0].std(ddof=1)) if len(arr) > 1 else None,
         per_class_query_accuracy_pct=per_class_accuracy,
         per_class_query_count={
@@ -1060,23 +1098,43 @@ def evaluate(
     split_info,
 ):
     from hypertor.core.baseline_validation import select_adaptation_steps
+
     if not getattr(args, "legacy_train_support", False):
         if any(len(test_data[c]) < args.k_shot + args.q_query for c in labels):
             raise ValueError("Held-out Support/Query need K+Q Test flows per class")
-        split_info = dict(split_info, episode_protocol="heldout_support_query_flow_disjoint")
+        split_info = dict(
+            split_info, episode_protocol="heldout_support_query_flow_disjoint"
+        )
         if args.val_episodes:
             if any(len(train_data[c]) < args.k_shot + args.q_query for c in labels):
-                raise ValueError("Insufficient outer Train flows for adaptation validation")
+                raise ValueError(
+                    "Insufficient outer Train flows for adaptation validation"
+                )
             import copy
+
             def score(steps):
-                opts = copy.copy(args); opts.ft_steps = steps
+                opts = copy.copy(args)
+                opts.ft_steps = steps
                 acc = []
                 for i in range(args.val_episodes):
-                    rng = np.random.default_rng(np.random.SeedSequence([args.eval_seed, 371, i]))
+                    rng = np.random.default_rng(
+                        np.random.SeedSequence([args.eval_seed, 371, i])
+                    )
                     torch.manual_seed(args.seed + 371 + i)
-                    ep = sample_episode(train_data, train_data, labels, n_way, args.k_shot, args.q_query, rng)
-                    acc.append(run_episode(model, source, ep, opts, device, group_fn)[0])
+                    ep = sample_episode(
+                        train_data,
+                        train_data,
+                        labels,
+                        n_way,
+                        args.k_shot,
+                        args.q_query,
+                        rng,
+                    )
+                    acc.append(
+                        run_episode(model, source, ep, opts, device, group_fn)[0]
+                    )
                 return np.mean(acc)
+
             selection = select_adaptation_steps(args, score)
             args.ft_steps = selection["selected_ft_steps"]
             split_info["adaptation_validation"] = selection
@@ -1218,16 +1276,14 @@ def parser():
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--label-map", default="")
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument(
-        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
-    )
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--recursive", action="store_true")
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument(
         "--pcap-flow-mode",
@@ -1236,7 +1292,7 @@ def parser():
         help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--packet-limit", type=int, default=256)
-    p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument(
         "--pcap-sampling-seed",
         "--data-seed",
@@ -1249,7 +1305,7 @@ def parser():
         "--min-packets",
         dest="min_flow_packets",
         type=int,
-        default=3,
+        default=5,
     )
     p.add_argument("--samples-per-label", type=int, default=100)
     p.add_argument("--train-fraction", type=float, default=0.8)
@@ -1276,10 +1332,23 @@ def parser():
     )
     p.add_argument("--checkpoint-sha256", default=OFFICIAL_SHA)
     p.add_argument("--ft-steps", type=int, default=20)
-    p.add_argument("--capacity-val-fraction", type=float, default=0.25,
-                   help="Shared adaptive-Q capacity policy; pretrained adaptation validation still uses outer Train.")
-    p.add_argument("--val-episodes", type=int, default=16, help="Outer Train episodes for adaptation-step selection; 0 disables")
-    p.add_argument("--legacy-train-support", action="store_true", help="Use historical Train Support/Test Query protocol without selection")
+    p.add_argument(
+        "--capacity-val-fraction",
+        type=float,
+        default=0.25,
+        help="Shared adaptive-Q capacity policy; pretrained adaptation validation still uses outer Train.",
+    )
+    p.add_argument(
+        "--val-episodes",
+        type=int,
+        default=16,
+        help="Outer Train episodes for adaptation-step selection; 0 disables",
+    )
+    p.add_argument(
+        "--legacy-train-support",
+        action="store_true",
+        help="Use historical Train Support/Test Query protocol without selection",
+    )
     p.add_argument("--ft-lr", type=float, default=5e-4)
     p.add_argument(
         "--ft-batch-size",
@@ -1436,7 +1505,12 @@ def main():
 
     print(
         f"{n_way}-way {args.k_shot}-shot; classes={labels}; "
-        + ("Support=Train, Query=Test" if args.legacy_train_support else "Support=Test, Query=Test") + " (flow-disjoint)",
+        + (
+            "Support=Train, Query=Test"
+            if args.legacy_train_support
+            else "Support=Test, Query=Test"
+        )
+        + " (flow-disjoint)",
         flush=True,
     )
     evaluate(
@@ -1464,7 +1538,7 @@ if __name__ == "__main__":
         --data-pcap-dir /workspace/hypertor/data/_traces/_raw/SC/TOR \
         --cache-dir /data/cache/sc/cache \
         --train-fraction 0.8 --split-seed 2026 \
-        --samples-per-label 100 --min-flow-packets 3 \
+        --samples-per-label 100 --min-flow-packets 5 \
         --prepare-only
     """
     main()

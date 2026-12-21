@@ -53,6 +53,9 @@ class DatasetConfig:
     # flow references before augmentation (same split for all TCP strategies).
     pcap_train_fraction: float = 0.0
     pcap_split_seed: int = 2026
+    # Minimum outer-Test original flows reserved by the split. Zero keeps the
+    # legacy ratio-only split; positive values move only the shortfall from Train.
+    pcap_min_test_flows: int = 0
     # Optional aligned clean views; each row still denotes exactly one Flow.
     clean_views: Optional[dict] = None
 

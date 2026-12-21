@@ -56,7 +56,7 @@ class TCPAugmentationConfig:
     loc: float = 6e-06  # 6 μs
     scale: float = 0.012  # 12 ms
     target_seq_len: int = 100
-    drop_seq_len: int = 3
+    drop_seq_len: int = 5
     num_newold_flows: int = 1
     # Inclusive pool of deterministic simulator seeds. The cache builder picks
     # one seed per selected source Flow; a range never multiplies sample count.

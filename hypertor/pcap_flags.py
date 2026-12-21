@@ -26,12 +26,12 @@ flags.DEFINE_enum(
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
-    240.0,
+    30.0,
     "Idle expiry in seconds. Zero disables idle expiry, not CIC duration-based GC.",
 )
 flags.DEFINE_bool(
     "include_udp",
-    True,
+    False,
     "Include UDP flows alongside TCP flows when parsing raw PCAP files.",
 )
 flags.DEFINE_string(
@@ -46,7 +46,7 @@ flags.DEFINE_bool(
 )
 flags.DEFINE_bool(
     "pcap_deduplicate",
-    False,
+    True,
     "Drop byte-identical PCAP copies after SHA-256 verification.",
 )
 flags.DEFINE_enum(

@@ -97,10 +97,14 @@ def test_dry_run_command_file(tmp_path):
     assert len(commands) == len(launcher.COMPARISON_LAUNCHERS)
     assert len([line for line in lines if line.startswith("# TRAIN:")]) == 0
     assert len([line for line in lines if line.startswith("# EVALUATE:")]) == 0
-    command_lines = [line for line in lines if line and not line.startswith("#") and " bash " in f" {line} "]
+    command_lines = [
+        line
+        for line in lines
+        if line and not line.startswith("#") and " bash " in f" {line} "
+    ]
     assert all(
         "ADAPTIVE_QUERY=1" in line
-        and "SAMPLES_PER_LABEL=0" in line
+        and "SAMPLES_PER_LABEL=100" in line
         and "SHOTS='5 10'" in line
         and "CUDA_VISIBLE_DEVICES=1" in line
         for line in command_lines
@@ -165,18 +169,38 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
         json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()
     ]
     jobs = [call for call in calls if "--k-shot" in call]
-    assert len(jobs) == (1 if model == "NetMamba" else 2)
+    expected_jobs = 1 if model == "NetMamba" else (4 if model == "NetMambaPlus" else 2)
+    assert len(jobs) == expected_jobs
     for job in jobs:
         assert "--adaptive-query" in job
         assert job[job.index("--q-query") + 1] == "15"
         assert job[job.index("--k-shot") + 1] == "5"
         if model != "NetMambaPlus":
-            assert job[job.index("--samples-per-label") + 1] == "0"
+            assert job[job.index("--samples-per-label") + 1] == "100"
             assert "--recursive" in job
     if model == "NetMambaPlus":
         preparations = [call for call in calls if "--print-cache-path" in call]
         assert len(preparations) == 2
         assert all(
-            "--recursive" in call and call[call.index("--samples-per-label") + 1] == "0"
+            "--k-shot" in call
+            and "--adaptive-query" in call
+            and "--recursive" in call
+            and call[call.index("--samples-per-label") + 1] == "100"
             for call in preparations
         )
+
+
+def test_adaptive_query_plan_minimally_rebalances_outer_test():
+    from hypertor.core.episode_capacity import plan_queries
+
+    plan = plan_queries({1: 45}, [1], [1], 10, 15, 0.8, 0.25)
+    assert plan["outer_train_counts"] == {"1": 34}
+    assert plan["outer_test_counts"] == {"1": 11}
+    assert plan["effective_q_query"] == 1
+
+
+def test_required_test_flows_respects_adaptive_and_fixed_query_modes():
+    from hypertor.core.episode_capacity import required_test_flows
+
+    assert required_test_flows(10, 15, adaptive_query=True) == 11
+    assert required_test_flows(10, 15, adaptive_query=False) == 25

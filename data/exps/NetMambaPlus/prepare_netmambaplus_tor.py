@@ -71,10 +71,11 @@ def upstream_paths(root):
     return path
 
 
-def split_flow_references(selected, train_fraction, split_seed):
-    """Use the exact per-class split protocol shared by the HyperTor baselines."""
+def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0):
+    """Deterministically split per class, moving only a Test-capacity shortfall."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
+    from hypertor.core.episode_capacity import rebalance_split_counts
 
     train_refs, test_refs, stats = {}, {}, {}
     for label, refs in sorted(selected.items()):
@@ -83,14 +84,16 @@ def split_flow_references(selected, train_fraction, split_seed):
                 f"class {label} has only {len(refs)} eligible flows; "
                 "at least two are required for a train/test split"
             )
+
+        n_train, n_test, moved = rebalance_split_counts(
+            len(refs), train_fraction, min_test_flows, label=label
+        )
         rng = np.random.default_rng(
             np.random.SeedSequence([int(split_seed), int(label)])
         )
         order = rng.permutation(len(refs))
-        n_train = int(np.floor(len(refs) * train_fraction))
-        n_train = min(max(n_train, 1), len(refs) - 1)
         train_idx = np.sort(order[:n_train])
-        test_idx = np.sort(order[n_train:])
+        test_idx = np.sort(order[n_train : n_train + n_test])
 
         train_part = [refs[int(i)] for i in train_idx]
         test_part = [refs[int(i)] for i in test_idx]
@@ -101,11 +104,18 @@ def split_flow_references(selected, train_fraction, split_seed):
 
         train_refs[label] = train_part
         test_refs[label] = test_part
+        requested_train = min(max(int(len(refs) * train_fraction), 1), len(refs) - 1)
+        requested_test = len(refs) - requested_train
         stats[str(label)] = {
             "total_flows": int(len(refs)),
+            "requested_train_flows": int(requested_train),
+            "requested_test_flows": int(requested_test),
             "train_flows": int(len(train_part)),
             "test_flows": int(len(test_part)),
+            "moved_train_to_test": int(moved),
+            "minimum_test_flows": int(min_test_flows),
         }
+
     return train_refs, test_refs, stats
 
 
@@ -238,7 +248,7 @@ def read_valid_cache(path, key, manifest, args):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 5
+                meta.get("schema") != 6
                 or meta.get("aug_variants") != args.aug_variants
                 or meta.get("test_augmented_samples") != 0
                 or meta.get("support_augmented_samples", -1) < 0
@@ -330,8 +340,13 @@ def prepare(args):
         raise ValueError(f"Fewer than two eligible classes: {candidates}")
     if pc._inventory(root, options) != records:
         raise RuntimeError("PCAP inventory changed during raw extraction")
+    from hypertor.core.episode_capacity import required_test_flows
+
+    min_test_flows = required_test_flows(
+        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+    )
     tr, te, split_stats = split_flow_references(
-        selected, args.train_fraction, args.split_seed
+        selected, args.train_fraction, args.split_seed, min_test_flows
     )
     manifest = {
         "train": _flow_reference_manifest(tr),
@@ -366,7 +381,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-support-views-v2",
+        "schema": "netmambaplus-hypertor-support-views-v3-min-test-rebalance",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
@@ -383,6 +398,10 @@ def prepare(args):
         "split": {
             "train_fraction": args.train_fraction,
             "split_seed": args.split_seed,
+            "minimum_test_flows": min_test_flows,
+            "k_shot": int(args.k_shot),
+            "q_query": int(args.q_query),
+            "adaptive_query": bool(args.adaptive_query),
             "manifest_sha256": digest,
         },
         "native_representation": {
@@ -465,12 +484,16 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 5,
+            "schema": 6,
             "dataset": args.dataset,
             "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
             "train_fraction": args.train_fraction,
             "split_seed": args.split_seed,
+            "minimum_test_flows": int(min_test_flows),
+            "k_shot": int(args.k_shot),
+            "q_query": int(args.q_query),
+            "adaptive_query": bool(args.adaptive_query),
             "split_manifest": manifest,
             "split_manifest_sha256": digest,
             "cache_key": key,
@@ -546,9 +569,7 @@ def prepare(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        "--netmamba-root", default=str(Path(__file__).resolve().parent)
-    )
+    p.add_argument("--netmamba-root", default=str(Path(__file__).resolve().parent))
     p.add_argument("--hypertor-root", required=True)
     p.add_argument("--data-pcap-dir", "--pcap-dir", dest="data_pcap_dir", required=True)
     p.add_argument(
@@ -570,8 +591,8 @@ def main():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument(
         "--pcap-flow-mode",
@@ -580,9 +601,7 @@ def main():
         help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument(
-        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
-    )
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument(
         "--flow-mode",
@@ -598,14 +617,14 @@ def main():
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
         default="local-zero-ip-port",
     )
-    p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument(
         "--min-flow-packets",
         "--min-packets",
         dest="min_flow_packets",
         type=int,
-        default=3,
+        default=5,
     )
     p.add_argument(
         "--samples-per-label",
@@ -621,7 +640,19 @@ def main():
         default=2026,
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
-    p.add_argument("--pool", choices=["train", "test"], default="test", help="Train pool is reserved for adaptation validation")
+    p.add_argument("--k-shot", type=int, default=10)
+    p.add_argument("--q-query", type=int, default=15)
+    p.add_argument(
+        "--adaptive-query",
+        action="store_true",
+        help="Reserve only K+1 Test flows and resolve the common Q from actual capacity.",
+    )
+    p.add_argument(
+        "--pool",
+        choices=["train", "test"],
+        default="test",
+        help="Train pool is reserved for adaptation validation",
+    )
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument(
         "--aug-variants",
@@ -655,6 +686,7 @@ def main():
             a.samples_per_label,
         )
         < 0
+        or min(a.k_shot, a.q_query) < 1
         or a.packet_limit < L
         or not 2 <= a.min_flow_packets <= a.packet_limit
         or not np.isfinite(a.idle_timeout)

@@ -31,7 +31,11 @@ from hypertor.variable_proto import common_vp
 from hypertor.variable_proto.receptive_field import compute_proto_layer_rf_info
 from hypertor.aug.tcp import tor
 from hypertor.core.baseline_validation import validation_indices
-from hypertor.core.episode_capacity import plan_queries, verify_pool_counts
+from hypertor.core.episode_capacity import (
+    plan_queries,
+    required_test_flows,
+    verify_pool_counts,
+)
 from hypertor.core.pcap_cache import load_pcap_dataset
 
 FLAGS = flags.FLAGS
@@ -170,6 +174,27 @@ def make_layerwise_model_config():
     )
 
 
+def _pcap_min_test_flows():
+    """Derive the per-class Test minimum from the current episode flags."""
+    if not FLAGS.pcap_train_fraction:
+        return 0
+    n = int(FLAGS.num_labels)
+    unlabeled = int(FLAGS.unlabeled_samples_per_class) if FLAGS.use_unlabeled else 0
+    labeled_support = int(FLAGS.samples_transformer) - n * unlabeled
+    if n < 1 or labeled_support < n or labeled_support % n:
+        raise ValueError(
+            "PCAP flow-disjoint episodes require an integral positive labeled "
+            "Support count per class"
+        )
+    if int(FLAGS.samples_cnn) < n or int(FLAGS.samples_cnn) % n:
+        raise ValueError(
+            "PCAP flow-disjoint episodes require an integral positive Query count per class"
+        )
+    k = labeled_support // n
+    q = int(FLAGS.samples_cnn) // n
+    return required_test_flows(k, q, FLAGS.pcap_adaptive_query)
+
+
 def make_dataset_config(dataset_spec=""):
     if not dataset_spec:
         dataset_spec = FLAGS.train_dataset
@@ -196,6 +221,7 @@ def make_dataset_config(dataset_spec=""):
         pcap_options=pcap_flags.options(),
         pcap_train_fraction=FLAGS.pcap_train_fraction,
         pcap_split_seed=FLAGS.pcap_split_seed,
+        pcap_min_test_flows=_pcap_min_test_flows(),
     )
 
 
@@ -234,6 +260,7 @@ def make_test_dataset_config(dataset_spec=""):
         pcap_options=pcap_flags.options(),
         pcap_train_fraction=FLAGS.pcap_train_fraction,
         pcap_split_seed=FLAGS.pcap_split_seed,
+        pcap_min_test_flows=_pcap_min_test_flows(),
     )
 
 
@@ -400,6 +427,11 @@ def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
         model_config.num_cnn_samples // n,
         train_cfg.pcap_train_fraction,
         FLAGS.pcap_val_fraction,
+        min_test_flows=required_test_flows(
+            labeled_support // n,
+            model_config.num_cnn_samples // n,
+            adaptive_query=True,
+        ),
     )
 
 

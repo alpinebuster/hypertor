@@ -123,6 +123,29 @@ class ExperimentClassSelectionTests(unittest.TestCase):
             ],
         )
 
+    def test_cicdarknet_and_tcub_use_their_documented_pcap_roots(self):
+        self.assertEqual(
+            run_experiments.DATA_PATHS["cicdarknet"],
+            "ISCX-Tor-NonTor-2017/Tor",
+        )
+        self.assertEqual(
+            run_experiments.DATA_PATHS["tcub"],
+            "darknet-dataset-2020/tor",
+        )
+        for relative in (
+            "data/exps/LEXNet/run_lexnet_all.sh",
+            "data/exps/MAML/run_maml_all.sh",
+            "data/exps/MetaRockETC/run_metarocketc_all.sh",
+            "data/exps/ProtoNet/run_protonet_all.sh",
+            "data/exps/NetMamba/run_netmamba_byte_all.sh",
+            "data/exps/NetMambaPlus/run_netmambaplus_all.sh",
+        ):
+            source = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("tcub)", source)
+            self.assertIn("darknet-dataset-2020/tor", source)
+            self.assertIn("cicdarknet)", source)
+            self.assertIn("ISCX-Tor-NonTor-2017/Tor", source)
+
 
 if __name__ == "__main__":
     unittest.main()

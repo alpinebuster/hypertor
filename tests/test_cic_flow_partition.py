@@ -56,7 +56,11 @@ def extract(tmp_path, monkeypatch, packets, **kwargs):
             yield packet
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
-    options = pc.PcapOptions(**kwargs)
+    # These regression tests exercise CICFlowMeter's 240 s default and both
+    # protocols; paper-table preprocessing defaults are asserted separately.
+    option_values = {"idle_timeout": 240.0, "include_udp": True}
+    option_values.update(kwargs)
+    options = pc.PcapOptions(**option_values)
     pc._extract_to_sqlite(source, output, options, {"stat": pc._stat(source)})
     with pc._read_db(output) as db:
         rows = db.execute(

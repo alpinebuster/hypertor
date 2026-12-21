@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DATASETS = ("cicdarknet", "tcub", "safesurf2025", "sc")
 TABLES = ("tcpaug", "vp", "component", "cost", "auxiliary")
 DATA_PATHS = {
-    "cicdarknet": "darknet-dataset-2020/tor",
-    "tcub": "ISCX-Tor-NonTor-2017/Tor",
+    "cicdarknet": "ISCX-Tor-NonTor-2017/Tor",
+    "tcub": "darknet-dataset-2020/tor",
     "safesurf2025": "SafeSurf-Darknet-2025/Tor",
     "sc": "SC/TOR",
 }
@@ -225,8 +225,8 @@ def comparison_commands(args, cfg):
                 "SPLIT_SEED": str(args.split_seed),
                 "INCLUDE_UDP": str(int(args.include_udp)),
                 "PCAP_FLOW_MODE": "cicflowmeter",
-                "PCAP_DEDUPLICATE": "0",
-                "IDLE_TIMEOUT": "240",
+                "PCAP_DEDUPLICATE": "1",
+                "IDLE_TIMEOUT": "30",
                 "RECURSIVE": str(int(args.recursive)),
             }
             flags = [
@@ -656,9 +656,9 @@ def base_flags(args, config, run):
         "--newold_flows=1",
         "--num_flows=1",
         "--pcap_flow_mode=cicflowmeter",
-        "--pcap_idle_timeout=240",
+        "--pcap_idle_timeout=30",
         "--pcap_packet_limit=256",
-        "--pcap_deduplicate=false",
+        "--pcap_deduplicate=true",
         "--pcap_strict_labels=true",
         boolean("pcap_recursive", args.recursive),
         boolean("include_udp", args.include_udp),
@@ -1065,10 +1065,10 @@ def parser():
     p.add_argument(
         "--samples-per-label",
         type=int,
-        default=0,
-        help="0 means all eligible original flows",
+        default=100,
+        help="Maximum retained original flows per class (100 reproduces the distribution table).",
     )
-    p.add_argument("--drop-seq-len", type=int, default=3)
+    p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--simulation-seeds", default="2026,2026")
     p.add_argument("--simulation-samples", type=int, default=6)
     p.add_argument("--train-fraction", type=float, default=0.8)
@@ -1083,7 +1083,7 @@ def parser():
     p.add_argument("--seeds", nargs="+", type=int, default=[2026])
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=False)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--collect-only", action="store_true")

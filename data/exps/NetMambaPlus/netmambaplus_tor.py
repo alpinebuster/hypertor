@@ -54,7 +54,7 @@ def load_data(path, pool="test"):
         )
 
     if (
-        meta.get("schema") != 5
+        meta.get("schema") != 6
         or not isinstance(meta.get("aug_variants"), int)
         or meta.get("aug_variants", -1) < 0
         or meta.get("test_augmented_samples") != 0
@@ -95,7 +95,7 @@ def load_data(path, pool="test"):
 
     m = len(y)
     if (
-        meta.get("schema") != 5
+        meta.get("schema") != 6
         or sa.shape[1] != meta.get("aug_variants")
         or meta.get("test_augmented_samples") != 0
         or meta["seq_len"] != 20
@@ -806,6 +806,15 @@ def main():
         raise ValueError("cache train_fraction mismatch")
     if a.split_seed is not None and a.split_seed != data["meta"]["split_seed"]:
         raise ValueError("cache split_seed mismatch")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from hypertor.core.episode_capacity import required_test_flows
+
+    expected_min_test = required_test_flows(a.k_shot, a.q_query, a.adaptive_query)
+    if data["meta"].get("minimum_test_flows") != expected_min_test:
+        raise ValueError(
+            "cache minimum Test capacity does not match K/Q/adaptive-query; "
+            "rerun prepare_netmambaplus_tor.py for this shot setting"
+        )
 
     labels = parse_labels(a.labels) or sorted(set(data["labels"].tolist()))
     n = a.n_way or len(labels)

@@ -97,7 +97,7 @@ def test_shared_native_replay(
 
 
 def test_replay_fails_on_wrong_stats(tmp_path, monkeypatch):
-    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions())
+    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions(include_udp=True))
     import sqlite3
 
     with sqlite3.connect(db) as conn:
@@ -187,8 +187,8 @@ def test_adapter_default_and_legacy_flags(relative):
             )
     defaults = parser.parse_args(required)
     assert defaults.pcap_flow_mode == "cicflowmeter"
-    assert defaults.idle_timeout == 240.0
-    assert defaults.include_udp is True and defaults.deduplicate is False
+    assert defaults.idle_timeout == 30.0
+    assert defaults.include_udp is False and defaults.deduplicate is True
     old = parser.parse_args(
         required
         + [
@@ -209,7 +209,9 @@ def test_adapter_default_and_legacy_flags(relative):
 
 
 def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
-    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions(packet_limit=3))
+    source, db, _ = build(
+        tmp_path, monkeypatch, pc.PcapOptions(packet_limit=3, include_udp=True)
+    )
     args = SimpleNamespace(min_flow_packets=1)
     byte = load_functions(
         ADAPTERS[4],
@@ -231,3 +233,50 @@ def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
     np.testing.assert_array_equal(raw[0], [1, -1, -1])
     np.testing.assert_array_equal(iat, [0, 1, 1])
     assert proto == 0
+
+
+@pytest.mark.parametrize("relative", ADAPTERS[1:])
+def test_adapter_split_moves_only_minimum_train_shortfall_to_test(relative):
+    scope = load_functions(relative, {"split_flow_references"})
+    selected = {
+        1: [("chat.sqlite3", i, object()) for i in range(45)],
+        3: [("ftp.sqlite3", i, object()) for i in range(100)],
+    }
+    train, test, stats = scope["split_flow_references"](
+        selected, 0.8, 2026, min_test_flows=11
+    )
+    assert {k: len(v) for k, v in train.items()} == {1: 34, 3: 80}
+    assert {k: len(v) for k, v in test.items()} == {1: 11, 3: 20}
+    assert stats["1"]["moved_train_to_test"] == 2
+    assert stats["3"]["moved_train_to_test"] == 0
+    for label in selected:
+        train_ids = {row[1] for row in train[label]}
+        test_ids = {row[1] for row in test[label]}
+        assert train_ids.isdisjoint(test_ids)
+        assert train_ids | test_ids == {row[1] for row in selected[label]}
+
+
+def test_lexnet_split_indices_rebalances_without_touching_other_classes():
+    scope = load_functions("LEXNet/lexnet_tor.py", {"_flow_split_indices"})
+    train, test = scope["_flow_split_indices"](45, 1, 0.8, 2026, 11)
+    assert (len(train), len(test)) == (34, 11)
+    assert set(train).isdisjoint(set(test))
+
+
+def test_hypertor_pcap_split_rebalances_only_the_test_shortfall():
+    selected = {
+        1: [("chat.sqlite3", i, object()) for i in range(45)],
+        3: [("ftp.sqlite3", i, object()) for i in range(100)],
+    }
+    train, test, details = pc.split_flow_references(
+        selected, 0.8, 2026, min_test_flows=11
+    )
+    assert {label: len(refs) for label, refs in train.items()} == {1: 34, 3: 80}
+    assert {label: len(refs) for label, refs in test.items()} == {1: 11, 3: 20}
+    assert details["1"]["moved_train_to_test"] == 2
+    assert details["3"]["moved_train_to_test"] == 0
+    for label in selected:
+        train_ids = {ref[1] for ref in train[label]}
+        test_ids = {ref[1] for ref in test[label]}
+        assert train_ids.isdisjoint(test_ids)
+        assert train_ids | test_ids == {ref[1] for ref in selected[label]}

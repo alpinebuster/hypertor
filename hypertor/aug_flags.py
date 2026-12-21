@@ -38,7 +38,7 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_integer(
     "drop_seq_len",
-    3,
+    5,
     "The minimal length for seq.",
 )
 flags.DEFINE_list(

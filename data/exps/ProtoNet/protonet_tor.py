@@ -134,10 +134,11 @@ def build_tcp_augmentation(args, enabled):
     return TCPAugmentationConfig(**opts)
 
 
-def split_flow_references(selected, train_fraction, split_seed):
-    """Deterministically split extracted original flow references per class."""
+def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0):
+    """Deterministically split per class, moving only a Test-capacity shortfall."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
+    from hypertor.core.episode_capacity import rebalance_split_counts
 
     train_refs, test_refs, stats = {}, {}, {}
     for label, refs in sorted(selected.items()):
@@ -147,14 +148,15 @@ def split_flow_references(selected, train_fraction, split_seed):
                 "at least two are required for a train/test split"
             )
 
+        n_train, n_test, moved = rebalance_split_counts(
+            len(refs), train_fraction, min_test_flows, label=label
+        )
         rng = np.random.default_rng(
             np.random.SeedSequence([int(split_seed), int(label)])
         )
         order = rng.permutation(len(refs))
-        n_train = int(np.floor(len(refs) * train_fraction))
-        n_train = min(max(n_train, 1), len(refs) - 1)
         train_idx = np.sort(order[:n_train])
-        test_idx = np.sort(order[n_train:])
+        test_idx = np.sort(order[n_train : n_train + n_test])
 
         train_part = [refs[int(i)] for i in train_idx]
         test_part = [refs[int(i)] for i in test_idx]
@@ -165,10 +167,16 @@ def split_flow_references(selected, train_fraction, split_seed):
 
         train_refs[label] = train_part
         test_refs[label] = test_part
+        requested_train = min(max(int(len(refs) * train_fraction), 1), len(refs) - 1)
+        requested_test = len(refs) - requested_train
         stats[str(label)] = {
             "total_flows": int(len(refs)),
+            "requested_train_flows": int(requested_train),
+            "requested_test_flows": int(requested_test),
             "train_flows": int(len(train_part)),
             "test_flows": int(len(test_part)),
+            "moved_train_to_test": int(moved),
+            "minimum_test_flows": int(min_test_flows),
         }
 
     return train_refs, test_refs, stats
@@ -220,7 +228,7 @@ def _read_protonet_split_cache(path, cache_key, height, seq_len):
                     raise ValueError(
                         f"Invalid {split_name} source Flow IDs for class {label}"
                     )
-                
+
         for label in labels:
             if np.intersect1d(train_groups[label], test_groups[label]).size:
                 raise ValueError(f"class {label}: Train/Test source Flow overlap")
@@ -337,8 +345,13 @@ def load_split_data(args):
     if pc._inventory(root, options) != records:
         raise RuntimeError("PCAP inventory changed during raw-cache extraction")
 
+    from hypertor.core.episode_capacity import required_test_flows
+
+    min_test_flows = required_test_flows(
+        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+    )
     train_selected, test_selected, split_stats = split_flow_references(
-        selected, args.train_fraction, args.split_seed
+        selected, args.train_fraction, args.split_seed, min_test_flows
     )
     train_aug = build_tcp_augmentation(args, args.tcp_aug)
     # Strict protocol: Test Support and Query are always original, unaugmented flows.
@@ -353,7 +366,7 @@ def load_split_data(args):
 
     signature = {
         "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
-        "schema": "protonet-flow-group-disjoint-episodes-paired-train-views-clean-test-v4",
+        "schema": "protonet-flow-group-disjoint-episodes-paired-train-views-clean-test-v5",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -372,6 +385,7 @@ def load_split_data(args):
         "split": {
             "train_fraction": args.train_fraction,
             "split_seed": args.split_seed,
+            "minimum_test_flows": min_test_flows,
         },
         "train_augmentation": dataclasses.asdict(train_aug),
         "test_augmentation": dataclasses.asdict(test_aug),
@@ -702,18 +716,16 @@ def parser():
     p.add_argument("--output-dir", default="./protonet_results")
     p.add_argument("--recursive", action="store_true")
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument(
-        "--deduplicate", action=argparse.BooleanOptionalAction, default=False
-    )
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--packet-limit", type=int, default=256)
-    p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument(
         "--pcap-flow-mode",
@@ -726,8 +738,8 @@ def parser():
     p.add_argument("--shuffle-labels-seed", type=int, default=0)
     p.add_argument("--height", type=int, default=3)
     p.add_argument("--seq-len", type=int, default=30)
-    p.add_argument("--drop-seq-len", type=int, default=3)
-    p.add_argument("--samples-per-label", type=int, default=200)
+    p.add_argument("--drop-seq-len", type=int, default=5)
+    p.add_argument("--samples-per-label", type=int, default=100)
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--clean-test", action="store_true")
 
@@ -903,24 +915,9 @@ def main():
         )
     if not 0.0 < args.train_fraction < 1.0:
         raise ValueError("--train-fraction must be strictly between 0 and 1")
-    expected_test_flows = args.samples_per_label - math.floor(
-        args.samples_per_label * args.train_fraction
-    )
     if args.samples_per_label < 0:
-        raise ValueError("--samples-per-label must be nonnegative (0 means all eligible flows)")
-    if (not args.adaptive_query and args.samples_per_label > 0
-            and expected_test_flows < args.k_shot + args.q_query):
-        minimum_samples = args.k_shot + args.q_query
-        while (
-            minimum_samples - math.floor(minimum_samples * args.train_fraction)
-            < args.k_shot + args.q_query
-        ):
-            minimum_samples += 1
         raise ValueError(
-            f"The requested split yields {expected_test_flows} Test Flows/class, "
-            f"but disjoint {args.k_shot}-shot/{args.q_query}-query evaluation "
-            f"requires {args.k_shot + args.q_query}. Use at least "
-            f"--samples-per-label {minimum_samples}, or lower --train-fraction."
+            "--samples-per-label must be nonnegative (0 means all eligible flows)"
         )
     if args.tcp_aug and not any([args.nagle, args.shift, args.loss, args.duplication]):
         raise ValueError("--tcp-aug requires at least one simulator flag")
@@ -962,9 +959,13 @@ def main():
     from hypertor.core import baseline_validation as validation
 
     from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
-    apply_adaptive_query(args, {c: len(np.unique(groups_train[c])) for c in tr},
-                         {c: len(np.unique(groups_test[c])) for c in te},
-                         val_fraction=args.val_fraction)
+
+    apply_adaptive_query(
+        args,
+        {c: len(np.unique(groups_train[c])) for c in tr},
+        {c: len(np.unique(groups_test[c])) for c in te},
+        val_fraction=args.val_fraction,
+    )
     if min(args.val_every, args.val_episodes, args.val_patience) < 1:
         raise ValueError("Validation intervals, episodes and patience must be positive")
     fit, fit_groups, clean_fit, clean_groups, val, val_groups = (

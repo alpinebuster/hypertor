@@ -35,18 +35,18 @@ case "$ADAPTIVE_QUERY" in
   *) echo "ADAPTIVE_QUERY must be 0 or 1" >&2; exit 2;;
 esac
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then
-  : "${SAMPLES_PER_LABEL:=0}"
+  : "${SAMPLES_PER_LABEL:=100}"
   : "${RECURSIVE:=1}"
 fi
 if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
   echo "Q_QUERY must be a positive integer" >&2; exit 2
 fi
-: "${SAMPLES_PER_LABEL:=200}"
+: "${SAMPLES_PER_LABEL:=100}"
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=1}"
+: "${INCLUDE_UDP:=0}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
-: "${PCAP_DEDUPLICATE:=0}"
-: "${IDLE_TIMEOUT:=240}"
+: "${PCAP_DEDUPLICATE:=1}"
+: "${IDLE_TIMEOUT:=30}"
 : "${RECURSIVE:=0}"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
@@ -79,7 +79,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v4"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v6"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptiveq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -98,10 +98,10 @@ for dataset in $DATASETS; do
       data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor"
       ;;
     tcub)
-      data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor"
       ;;
     cicdarknet)
-      data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor"
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
       ;;
     *)
       echo "Unsupported dataset: $dataset" >&2
