@@ -99,7 +99,9 @@ def start_batch_logging(args):
     sys.stdout = Tee(old_stdout, handle)
     sys.stderr = Tee(old_stderr, handle)
 
-    invocation = shlex.join([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    invocation = shlex.join(
+        [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+    )
     environment_lines = []
     for name in (
         "PATH",
@@ -127,7 +129,9 @@ def start_batch_logging(args):
     print(f"[LOG] batch log: {log_path}", flush=True)
     print(f"[LOG] launcher command: {invocation}", flush=True)
     print(f"[LOG] cwd={Path.cwd()} host={socket.gethostname()}", flush=True)
-    print(f"[LOG] python={sys.executable} version={platform.python_version()}", flush=True)
+    print(
+        f"[LOG] python={sys.executable} version={platform.python_version()}", flush=True
+    )
     return handle, old_stdout, old_stderr, command_path
 
 
@@ -150,7 +154,11 @@ def append_batch_commands(path, jobs):
 
 
 def write_run_commands(out, train, evaluate, env):
-    lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"cd -- {shlex.quote(str(ROOT))}"]
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"cd -- {shlex.quote(str(ROOT))}",
+    ]
     for name in (
         "PATH",
         "LD_LIBRARY_PATH",
@@ -190,11 +198,14 @@ def run_phase(phase, command, out, env):
     command_line = shlex.join(command)
     start = datetime.now().astimezone().isoformat(timespec="seconds")
     started = time.monotonic()
-    header = f"\n[{start}] {phase.upper()} START\nCOMMAND: {command_line}\nCWD: {ROOT}\n"
+    header = (
+        f"\n[{start}] {phase.upper()} START\nCOMMAND: {command_line}\nCWD: {ROOT}\n"
+    )
 
-    with phase_path.open("w", encoding="utf-8") as phase_log, combined_path.open(
-        "a", encoding="utf-8"
-    ) as combined_log:
+    with (
+        phase_path.open("w", encoding="utf-8") as phase_log,
+        combined_path.open("a", encoding="utf-8") as combined_log,
+    ):
         phase_log.write(header)
         phase_log.flush()
         combined_log.write(header)
@@ -357,9 +368,13 @@ def parse_label_spec(spec):
         else:
             labels.append(int(token))
 
-    if not labels or len(labels) != len(set(labels)) or any(x not in range(8) for x in labels):
+    if (
+        not labels
+        or len(labels) != len(set(labels))
+        or any(x not in range(8) for x in labels)
+    ):
         raise ValueError(f"Expected unique global class IDs in 0..7, got {labels}")
-        
+
     return sorted(labels)
 
 
@@ -622,7 +637,9 @@ def execute(args, cfg, run, spec):
     if read_result(out, manifest) is None:
         raise RuntimeError(f"Missing/invalid result: {out}")
     with (out / "run.log").open("a", encoding="utf-8") as log:
-        log.write(f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] RUN COMPLETE\n")
+        log.write(
+            f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] RUN COMPLETE\n"
+        )
 
 
 def collect(args, cells, jobs):
@@ -777,7 +794,7 @@ def parser():
     p.add_argument("--datasets", nargs="+", choices=DATASETS, default=list(DATASETS))
     p.add_argument("--data-root", type=Path, default=ROOT / "data")
     p.add_argument("--cache-root", type=Path, default=ROOT / "data")
-    p.add_argument("--result-root", type=Path, default=ROOT / "results/paper_ablation")
+    p.add_argument("--result-root", type=Path, default=ROOT / "results/ablation")
     p.add_argument(
         "--log-root",
         type=Path,
@@ -859,6 +876,7 @@ def main():
         p.error("Seeds must be unique and nonnegative")
     for name in ("data_root", "cache_root", "result_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
+
     args.log_root = (
         args.log_root.expanduser().resolve()
         if args.log_root
@@ -872,6 +890,7 @@ def main():
         jobs = {r: job(args, cfg, r, version) for rs in cells.values() for r in rs}
         if not cells:
             p.error("No experiments match --tables/--datasets")
+
         append_batch_commands(log_context[3], jobs)
         print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
         print(f"[LOG] expanded commands: {log_context[3]}", flush=True)
@@ -879,6 +898,7 @@ def main():
             for out, _, tr, ev in jobs.values():
                 print(f"\n# {out}\n{shlex.join(tr)}\n{shlex.join(ev)}")
             return
+
         try:
             if not args.collect_only:
                 for run, spec in jobs.items():
