@@ -1504,7 +1504,10 @@ def split_flow_references(selected, fraction, seed, min_test_flows=0):
 
 
 def load_pcap_dataset(
-    data_config, flows_shape: tuple[int, int], *, return_flow_ids=False,
+    data_config,
+    flows_shape: tuple[int, int],
+    *,
+    return_flow_ids=False,
     return_population_counts=False,
 ):
     """Cache-first entry point. Source files must still exist for identity checks.
@@ -1609,7 +1612,18 @@ def load_pcap_dataset(
         raise ValueError(f"Unsupported direct-PCAP dataset: {data_config.dataset_name}")
 
     cache = Path(data_config.cache_path).expanduser().resolve() / "pcap" / dataset
+    inventory_started = time.perf_counter()
+    LOG.info(
+        "[PCAP INVENTORY] Scanning %s (recursive=%s)",
+        root,
+        options.recursive,
+    )
     records = _inventory(root, options)
+    LOG.info(
+        "[PCAP INVENTORY] Found %d labeled PCAP files in %.1fs",
+        len(records),
+        time.perf_counter() - inventory_started,
+    )
 
     signature = {
         "schema": SCHEMA,
@@ -1642,6 +1656,10 @@ def load_pcap_dataset(
     identity = _digest(signature)
     view_path = cache / "views" / (identity + ".npz")
     output = _load_view(view_path, identity, target, unlabeled=options.unlabeled)
+    if output is None:
+        LOG.info("[PCAP VIEW] Cache miss: %s", view_path)
+    else:
+        LOG.info("[PCAP VIEW] Cache hit: %s", view_path)
     if output is None:
         with _build_lock(cache / ".build.lock"):
             output = _load_view(
@@ -1681,9 +1699,7 @@ def load_pcap_dataset(
                 )
                 split_selected = selected
                 if fraction:
-                    min_test_flows = int(
-                        getattr(data_config, "pcap_min_test_flows", 0)
-                    )
+                    min_test_flows = int(getattr(data_config, "pcap_min_test_flows", 0))
                     train_refs, test_refs, split_details = split_flow_references(
                         selected, fraction, split_seed, min_test_flows
                     )
@@ -1758,9 +1774,14 @@ def load_pcap_dataset(
             if return_population_counts:
                 stats = json.loads(str(stored["metadata"].item()))["statistics"]
                 if options.unlabeled:
-                    population_counts = {UNLABELED_ID: int(stats["unlabeled_statistics"]["retained"])}
+                    population_counts = {
+                        UNLABELED_ID: int(stats["unlabeled_statistics"]["retained"])
+                    }
                 else:
-                    population_counts = {label: int(stats["class_distribution"][str(label)]) for label in output}
+                    population_counts = {
+                        label: int(stats["class_distribution"][str(label)])
+                        for label in output
+                    }
     if return_flow_ids:
         for label, ids in flow_ids.items():
             if len(ids) != len(output[label]) or len(set(ids.tolist())) != len(ids):
@@ -1782,10 +1803,16 @@ def load_pcap_dataset(
             flow_ids = {key: flow_ids[original] for key, original in zip(keys, order)}
 
         if population_counts is not None:
-            population_counts = {key: population_counts[original] for key, original in zip(keys, order)}
+            population_counts = {
+                key: population_counts[original] for key, original in zip(keys, order)
+            }
 
     if return_population_counts:
-        return (output, flow_ids, population_counts) if return_flow_ids else (output, population_counts)
+        return (
+            (output, flow_ids, population_counts)
+            if return_flow_ids
+            else (output, population_counts)
+        )
     return (output, flow_ids) if return_flow_ids else output
 
 

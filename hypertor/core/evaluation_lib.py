@@ -109,9 +109,16 @@ def profile_cnn_macs(
 
     model.eval()
     mac_ops = {
-        "convolution", "_convolution", "cudnn_convolution",
-        "_slow_conv2d_forward", "convolution_overrideable",
-        "mm", "addmm", "bmm", "baddbmm", "_scaled_mm",
+        "convolution",
+        "_convolution",
+        "cudnn_convolution",
+        "_slow_conv2d_forward",
+        "convolution_overrideable",
+        "mm",
+        "addmm",
+        "bmm",
+        "baddbmm",
+        "_scaled_mm",
     }
     macs_per_flow = []
     for _ in range(num_episodes):
@@ -142,7 +149,8 @@ def profile_cnn_macs(
         # PyTorch counts 2 FLOPs per MAC for these operators
         op_counts = counter.get_flop_counts().get("Global", {})
         mac_flops = sum(
-            flops for op, flops in op_counts.items()
+            flops
+            for op, flops in op_counts.items()
             if str(op).rsplit(".", 1)[-1] in mac_ops
         )
         if mac_flops <= 0:
@@ -255,13 +263,15 @@ def profile_dataset(
         }
     )
     # Separate untimed pass: counting must not affect reported latency/memory
-    results.update(profile_cnn_macs(
-        batch_provider=batch_provider,
-        model=model,
-        device=device,
-        custom_labels=custom_labels,
-        num_episodes=num_mac_episodes,
-    ))
+    results.update(
+        profile_cnn_macs(
+            batch_provider=batch_provider,
+            model=model,
+            device=device,
+            custom_labels=custom_labels,
+            num_episodes=num_mac_episodes,
+        )
+    )
 
     return results
 
@@ -345,6 +355,7 @@ def evaluate_dataset(
 
     test_accs = {}
     all_accs: list[float] = []
+    evaluation_started = time.perf_counter()
 
     for task_num in range(eval_config.num_task_evals):
         if custom_labels:
@@ -369,12 +380,22 @@ def evaluate_dataset(
                 cnn_labels=eval_batch.cnn_labels,
             )  # type:ignore
             accs.append(outputs.accuracy.item())
-            logging.info(
-                f"[task_num {task_num}] > num_eval_batches: {ib} -> acc: {outputs.accuracy.item()}"
-            )
 
         test_accs[task_num] = accs
         all_accs.append(float(np.mean(accs)))
+        completed = task_num + 1
+        if (
+            completed == 1
+            or completed % 32 == 0
+            or completed == eval_config.num_task_evals
+        ):
+            logging.info(
+                "[EVAL PROGRESS] tasks=%d/%d running_accuracy=%.4f elapsed=%.1fs",
+                completed,
+                eval_config.num_task_evals,
+                float(np.mean(all_accs)),
+                time.perf_counter() - evaluation_started,
+            )
 
     """
     {

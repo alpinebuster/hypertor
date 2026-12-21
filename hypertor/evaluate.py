@@ -4,6 +4,7 @@ import functools
 import os
 import json
 import random
+import time
 
 from typing import Optional, Callable
 
@@ -123,36 +124,72 @@ def run_evaluation(
             checkpoint = util.latest_checkpoint(FLAGS.train_log_dir)
             if not checkpoint:
                 raise FileNotFoundError(f"No checkpoint in {FLAGS.train_log_dir}")
+
+            final_ckpt = torch.load(checkpoint, map_location="cpu")
+            ckpt = final_ckpt
             if FLAGS.pcap_train_fraction and FLAGS.pcap_val_fraction:
-                final = torch.load(checkpoint, map_location="cpu")
-                completed = int(final.get("global_step", 0)) + int(final.get("step_updated", 0))
-                if completed < FLAGS.train_steps or final.get("vp_pending_expansion"):
-                    raise RuntimeError("Training is not complete; refusing to inspect Test")
-                checkpoint = os.path.join(FLAGS.train_log_dir, "best_validation.pt")
-                if not os.path.isfile(checkpoint):
-                    raise FileNotFoundError("Missing validation checkpoint; retrain with a fresh log directory")
-                best = torch.load(checkpoint, map_location="cpu")
-                if not final.get("run_signature") or best.get("run_signature") != final["run_signature"]:
-                    raise RuntimeError("Final and best checkpoints do not belong to the same run")
-                del final, best
+                completed = int(final_ckpt.get("global_step", 0)) + int(
+                    final_ckpt.get("step_updated", 0)
+                )
+                if completed < FLAGS.train_steps or final_ckpt.get(
+                    "vp_pending_expansion"
+                ):
+                    raise RuntimeError(
+                        "Training is not complete; refusing to inspect Test"
+                    )
+
+                best_checkpoint = os.path.join(
+                    FLAGS.train_log_dir, "best_validation.pt"
+                )
+                if not os.path.isfile(best_checkpoint):
+                    raise FileNotFoundError(
+                        "Missing validation checkpoint; retrain with a fresh log directory"
+                    )
+
+                best_ckpt = torch.load(best_checkpoint, map_location="cpu")
+                if (
+                    not final_ckpt.get("run_signature")
+                    or best_ckpt.get("run_signature") != final_ckpt["run_signature"]
+                ):
+                    raise RuntimeError(
+                        "Final and best checkpoints do not belong to the same run"
+                    )
+
+                checkpoint = best_checkpoint
+                ckpt = best_ckpt
         else:
             checkpoint = eval_lib.wait_for_new_checkpoint(
                 FLAGS.train_log_dir,
                 last_checkpoint,
                 sleep_seconds=SECONDS_SLEEP,
             )
+            ckpt = torch.load(checkpoint, map_location="cpu")
+
         last_checkpoint = checkpoint
         logging.info(f"Evaluating checkpoint: {checkpoint}...")
-
-        ckpt = torch.load(checkpoint, map_location="cpu")
+        logging.info(
+            "[EVAL] Loaded checkpoint at global_step=%s step_updated=%s "
+            "validation_accuracy=%s",
+            ckpt.get("global_step", 0),
+            ckpt.get("step_updated", 0),
+            ckpt.get("validation_accuracy"),
+        )
         if ckpt.get("episode_plan") != episode_plan:
-            raise RuntimeError("Checkpoint episode plan differs from evaluation; use the original flags/data or retrain")
+            raise RuntimeError(
+                "Checkpoint episode plan differs from evaluation; use the original flags/data or retrain"
+            )
 
         # NOTE: Initialize the layerwise model!!!
         model: Optional[layerwise.LayerwiseModel] = None
         _, info = next(iter(dataset_info.items()))
         batch_provider, _ = info
+        logging.info("[EVAL] Sampling an episode to initialize the model...")
         dataset = batch_provider()
+        logging.info(
+            "[EVAL] Initialization episode ready: support=%s query=%s",
+            tuple(dataset.transformer_samples.shape),
+            tuple(dataset.cnn_samples.shape),
+        )
         # Variable prototype
         vp_state = train.restore_variable_proto(model_config, checkpoint=checkpoint)
         if vp_state:
@@ -191,7 +228,7 @@ def run_evaluation(
             model_config.prototype_class_identity = prototype_class_identity
             model_config.prototype_ids_per_class = prototype_ids_per_class
 
-        logging.info("Building the model...")
+        logging.info("[EVAL] Building the model...")
         model = layerwise.build_model(
             model_config.cnn_model_name,
             model_config=model_config,
@@ -215,13 +252,16 @@ def run_evaluation(
         #  CNN         => Temporarily generated model (without persistent parameters)
         global_step = int(ckpt.get("global_step", 0)) + int(ckpt.get("step_updated", 0))
         if FLAGS.eval_once and (
-            (global_step < FLAGS.train_steps and "validation_accuracy" not in ckpt) or ckpt.get("vp_pending_expansion")
+            (global_step < FLAGS.train_steps and "validation_accuracy" not in ckpt)
+            or ckpt.get("vp_pending_expansion")
         ):
             raise RuntimeError(
                 f"Checkpoint is not final: {checkpoint}, step={global_step}"
             )
+        logging.info("[EVAL] Restoring model weights (strict=%s)...", FLAGS.eval_once)
         model.load_state_dict(ckpt["model"], strict=FLAGS.eval_once)
         model.eval()
+        logging.info("[EVAL] Model ready; starting episodic evaluation.")
 
         add_scalar = functools.partial(
             summary_writer.add_scalar,
@@ -232,7 +272,9 @@ def run_evaluation(
             "checkpoint": checkpoint,
             "global_step": global_step,
             "validation_accuracy": ckpt.get("validation_accuracy"),
-            "checkpoint_selection": "validation" if "validation_accuracy" in ckpt else "final",
+            "checkpoint_selection": "validation"
+            if "validation_accuracy" in ckpt
+            else "final",
             "eval_seed": FLAGS.eval_seed,
             "num_tasks": FLAGS.num_task_evals,
             "num_eval_batches": FLAGS.num_eval_batches,
@@ -257,6 +299,7 @@ def run_evaluation(
                 f"\nEvaluating dataset {name}, {info} at step {global_step}/{FLAGS.train_steps}"
             )
             batch_provider, custom_labels = info
+            eval_started = time.perf_counter()
             _, accs = eval_lib.evaluate_dataset(
                 custom_labels=custom_labels,
                 batch_provider=batch_provider,
@@ -269,6 +312,15 @@ def run_evaluation(
                 "episode_accuracy_std": float(np.std(accs)),
                 "task_accuracies": accs,
             }
+            logging.info(
+                "[EVAL] Dataset %s complete: accuracy=%.4f episode_std=%.4f "
+                "tasks=%d elapsed=%.1fs",
+                name,
+                float(np.mean(accs)),
+                float(np.std(accs)),
+                len(accs),
+                time.perf_counter() - eval_started,
+            )
 
             # Only profile the final checkpoint on the test dataset.
             if FLAGS.profile_cost and name == "test":
@@ -333,6 +385,7 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
          ↓
     6) Write to TensorBoard summary
     """
+    logging.info("[EVAL DATA] Building dataset configurations...")
     dataset_configs = make_data_configs()
     is_metadataset = False
     # Meta-dataset batches are provided by the library and we can only get one
@@ -349,14 +402,45 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
             )
         config = dataset_configs["test"]
         if FLAGS.pcap_adaptive_query:
-            arr, population = load_pcap_dataset(config, model_config.flows_shape, return_population_counts=True)
-            episode_plan = train.make_pcap_episode_plan(population, model_config, dataset_configs["train"], config)
+            logging.info(
+                "[EVAL DATA] Loading held-out PCAP split: root=%s split=%s "
+                "recursive=%s cache=%s",
+                config.pcap_path,
+                config.ds_split,
+                config.pcap_options.get("recursive", False),
+                config.cache_path,
+            )
+            load_started = time.perf_counter()
+            arr, population = load_pcap_dataset(
+                config,
+                model_config.flows_shape,
+                return_population_counts=True,
+            )
+            logging.info(
+                "[EVAL DATA] Held-out PCAP split loaded in %.1fs; "
+                "test_counts=%s population_counts=%s",
+                time.perf_counter() - load_started,
+                {label: len(rows) for label, rows in arr.items()},
+                population,
+            )
+            episode_plan = train.make_pcap_episode_plan(
+                population, model_config, dataset_configs["train"], config
+            )
             verify_pool_counts(arr, episode_plan["outer_test_counts"], "Test")
-            model_config.num_cnn_samples = model_config.num_labels * episode_plan["effective_q_query"]
+            model_config.num_cnn_samples = (
+                model_config.num_labels * episode_plan["effective_q_query"]
+            )
             logging.info("[EPISODE PLAN] %s", json.dumps(episode_plan, sort_keys=True))
         else:
+            logging.info("[EVAL DATA] Loading held-out PCAP split...")
+            load_started = time.perf_counter()
             arr = train_lib.make_numpy_array(
                 config, model_config.num_transformer_samples, model_config.flows_shape
+            )
+            logging.info(
+                "[EVAL DATA] Held-out PCAP split loaded in %.1fs; counts=%s",
+                time.perf_counter() - load_started,
+                {label: len(rows) for label, rows in arr.items()},
             )
         if FLAGS.use_unlabeled:
             provider = multi_flow_context.evaluation_provider(
@@ -379,6 +463,11 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
             name: eval_lib.dataset_with_custom_labels(model_config, config)
             for name, config in dataset_configs.items()
         }
+    logging.info(
+        "[EVAL DATA] Ready; evaluating %d tasks with %d query batches/task.",
+        FLAGS.num_task_evals,
+        eval_config.num_eval_batches,
+    )
     run_evaluation(
         model_config=model_config,
         eval_config=eval_config,
@@ -409,7 +498,9 @@ def main(argv):
     util.print_gpu_detailed_info()
 
     if FLAGS.pcap_adaptive_query and FLAGS.samples_cnn != FLAGS.eval_batch_size:
-        raise ValueError("Adaptive Q requires equal requested Train and Test query sizes")
+        raise ValueError(
+            "Adaptive Q requires equal requested Train and Test query sizes"
+        )
     FLAGS.samples_cnn = FLAGS.eval_batch_size
     evaluate_pretrained(train.make_layerwise_model_config())
 
