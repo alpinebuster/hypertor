@@ -113,6 +113,7 @@ def build_batch_providers(
     train_label_map="",
     test_label_map="",
     pretrain_shared_feature=False,
+    validation_fraction=0.0,
 ):
     """Construct providers once; the disabled branch performs no auxiliary I/O."""
     if test_numpy_arr is None:
@@ -148,11 +149,26 @@ def build_batch_providers(
         raise ValueError(
             "Unlabeled auxiliary-context test requires `balanced_batches=True`"
         )
+
     train_pool = load_context(
         train_cfg, train_path, model_config.flows_shape, label_map=train_label_map
     )
     test_pool: Optional[np.ndarray] = None
-    if test_path:
+    if test_path and validation_fraction:
+        if len(train_pool) < 2 * count:
+            raise ValueError(
+                f"Need at least {2 * count} independent Train auxiliary rows for Fit/Validation"
+            )
+        rng = np.random.default_rng(
+            np.random.SeedSequence([dataset_config.pcap_split_seed, 991])
+        )
+        order = rng.permutation(len(train_pool))
+        nv = min(
+            len(train_pool) - count,
+            max(count, round(len(train_pool) * validation_fraction)),
+        )
+        test_pool, train_pool = train_pool[order[:nv]], train_pool[order[nv:]]
+    elif test_path:
         if (
             Path(test_path).expanduser().resolve()
             == Path(train_path).expanduser().resolve()

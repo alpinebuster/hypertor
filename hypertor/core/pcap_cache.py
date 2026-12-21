@@ -239,9 +239,7 @@ def _effective_augmentation_config(augmentation) -> dict[str, Any]:
 
     if flags["simulate_nagle"] or flags["simulate_packet_duplication"]:
         effective["anomaly_delay"] = float(augmentation.anomaly_delay)
-        effective["anomaly_probability"] = float(
-            augmentation.anomaly_probability
-        )
+        effective["anomaly_probability"] = float(augmentation.anomaly_probability)
         effective["loc"] = float(augmentation.loc)
         effective["scale"] = float(augmentation.scale)
 
@@ -905,9 +903,7 @@ def _replay_selected_flows(
             else 100.0
         )
         flow_pct = (
-            min(100.0, 100.0 * count / expected_count)
-            if expected_count
-            else 100.0
+            min(100.0, 100.0 * count / expected_count) if expected_count else 100.0
         )
         selected_pct = 100.0 * len(result) / len(wanted)
         LOG.info(
@@ -985,8 +981,7 @@ def _replay_selected_flows(
     ):
         raise RuntimeError(f"Native replay inventory mismatch: {path}")
     LOG.info(
-        "[RAW REPLAY DONE] %s | selected_flows=%d/%d | "
-        "packets=%d/%d | elapsed=%s",
+        "[RAW REPLAY DONE] %s | selected_flows=%d/%d | packets=%d/%d | elapsed=%s",
         path.name,
         len(result),
         len(wanted),
@@ -1360,9 +1355,7 @@ def _build_arrays(selected, augmentation, simulator_class):
                 seed_count = last - first + 1
                 for index in selected_tcp.tolist():
                     seed_token = int(
-                        _digest([base_ids[index], int(label), "tcp-view-seed-v3"])[
-                            :8
-                        ],
+                        _digest([base_ids[index], int(label), "tcp-view-seed-v3"])[:8],
                         16,
                     )
                     seed = first + (seed_token % seed_count)
@@ -1499,8 +1492,8 @@ def split_flow_references(selected, fraction, seed):
 
 
 def load_pcap_dataset(
-    data_config, flows_shape: tuple[int, int]
-) -> dict[int, np.ndarray]:
+    data_config, flows_shape: tuple[int, int], *, return_flow_ids=False
+):
     """Cache-first entry point. Source files must still exist for identity checks.
 
     Changing augmentation/seed/sample count reuses raw caches. Raw caches are
@@ -1738,6 +1731,14 @@ def load_pcap_dataset(
             for label in sorted(output)
         },
     )
+    flow_ids = None
+    if return_flow_ids:
+        with np.load(view_path, allow_pickle=False) as stored:
+            flow_ids = {label: stored[f"base_id_{label}"] for label in output}
+        for label, ids in flow_ids.items():
+            if len(ids) != len(output[label]) or len(set(ids.tolist())) != len(ids):
+                raise RuntimeError(f"Invalid original Flow IDs for class {label}")
+
     # Feature selection is a cheap returned view
     output = {label: array[:, :, :height, :] for label, array in sorted(output.items())}
     seed = getattr(data_config, "shuffle_labels_seed", 0)
@@ -1750,7 +1751,10 @@ def load_pcap_dataset(
             {k: CLASS_NAMES[v] for k, v in zip(keys, order)},
         )
         output = {key: output[original] for key, original in zip(keys, order)}
-    return output
+        if flow_ids is not None:
+            flow_ids = {key: flow_ids[original] for key, original in zip(keys, order)}
+
+    return (output, flow_ids) if return_flow_ids else output
 
 
 def load_unlabeled_pcap_dataset(

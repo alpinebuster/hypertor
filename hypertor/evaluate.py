@@ -120,6 +120,18 @@ def run_evaluation(
             checkpoint = util.latest_checkpoint(FLAGS.train_log_dir)
             if not checkpoint:
                 raise FileNotFoundError(f"No checkpoint in {FLAGS.train_log_dir}")
+            if FLAGS.pcap_train_fraction and FLAGS.pcap_val_fraction:
+                final = torch.load(checkpoint, map_location="cpu")
+                completed = int(final.get("global_step", 0)) + int(final.get("step_updated", 0))
+                if completed < FLAGS.train_steps or final.get("vp_pending_expansion"):
+                    raise RuntimeError("Training is not complete; refusing to inspect Test")
+                checkpoint = os.path.join(FLAGS.train_log_dir, "best_validation.pt")
+                if not os.path.isfile(checkpoint):
+                    raise FileNotFoundError("Missing validation checkpoint; retrain with a fresh log directory")
+                best = torch.load(checkpoint, map_location="cpu")
+                if not final.get("run_signature") or best.get("run_signature") != final["run_signature"]:
+                    raise RuntimeError("Final and best checkpoints do not belong to the same run")
+                del final, best
         else:
             checkpoint = eval_lib.wait_for_new_checkpoint(
                 FLAGS.train_log_dir,
@@ -197,7 +209,7 @@ def run_evaluation(
         ckpt = torch.load(checkpoint, map_location="cpu")
         global_step = int(ckpt.get("global_step", 0)) + int(ckpt.get("step_updated", 0))
         if FLAGS.eval_once and (
-            global_step < FLAGS.train_steps or ckpt.get("vp_pending_expansion")
+            (global_step < FLAGS.train_steps and "validation_accuracy" not in ckpt) or ckpt.get("vp_pending_expansion")
         ):
             raise RuntimeError(
                 f"Checkpoint is not final: {checkpoint}, step={global_step}"
@@ -213,6 +225,8 @@ def run_evaluation(
         results = {
             "checkpoint": checkpoint,
             "global_step": global_step,
+            "validation_accuracy": ckpt.get("validation_accuracy"),
+            "checkpoint_selection": "validation" if "validation_accuracy" in ckpt else "final",
             "eval_seed": FLAGS.eval_seed,
             "num_tasks": FLAGS.num_task_evals,
             "num_eval_batches": FLAGS.num_eval_batches,

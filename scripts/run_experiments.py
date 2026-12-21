@@ -461,6 +461,10 @@ def base_flags(args, config, run):
         boolean("include_udp", args.include_udp),
         f"--pcap_sampling_seed={args.sampling_seed}",
         f"--pcap_train_fraction={args.train_fraction}",
+        f"--pcap_val_fraction={args.val_fraction}",
+        f"--pcap_val_every={args.val_every}",
+        f"--pcap_val_episodes={args.val_episodes}",
+        boolean("support_conditioned_bn", args.support_conditioned_bn),
         f"--pcap_split_seed={args.split_seed}",
         "--shuffle_labels_seed=0",
         f"--experiment_seed={run.seed}",
@@ -837,6 +841,10 @@ def parser():
     p.add_argument("--simulation-seeds", default="2026,2026")
     p.add_argument("--simulation-samples", type=int, default=6)
     p.add_argument("--train-fraction", type=float, default=0.8)
+    p.add_argument("--val-fraction", type=float, default=0.25)
+    p.add_argument("--val-every", type=int, default=250)
+    p.add_argument("--val-episodes", type=int, default=64)
+    p.add_argument("--support-conditioned-bn", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--sampling-seed", type=int, default=2026)
     p.add_argument("--seeds", nargs="+", type=int, default=[2026])
@@ -865,6 +873,8 @@ def main():
             args.save_every,
         )
         <= 0
+        or not 0 <= args.val_fraction < 1
+        or min(args.val_every, args.val_episodes) < 1
         or not 0 < args.train_fraction < 1
         or not 2 <= args.height <= 15
         or not 2 <= args.seq_len <= 256

@@ -218,10 +218,10 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
     return pc._replay_selected_flows(path, database, wanted_ids, paired)
 
 
-def expected_rows(manifest):
+def expected_rows(manifest, pool="test"):
     pairs = [
         (int(c), fid)
-        for c, ids in sorted(manifest["test"].items(), key=lambda x: int(x[0]))
+        for c, ids in sorted(manifest[pool].items(), key=lambda x: int(x[0]))
         for fid in ids
     ]
     return np.asarray([c for c, _ in pairs], dtype=np.int64), np.asarray(
@@ -244,10 +244,10 @@ def read_valid_cache(path, key, manifest, args):
                 or meta.get("support_augmented_samples", -1) < 0
                 or meta.get("cache_key") != key
                 or meta.get("split_manifest") != manifest
-                or meta.get("pool") != "test"
+                or meta.get("pool") != getattr(args, "pool", "test")
             ):
                 return False
-            labels, ids = expected_rows(manifest)
+            labels, ids = expected_rows(manifest, getattr(args, "pool", "test"))
             m = len(labels)
             if not np.array_equal(z["labels"], labels) or not np.array_equal(
                 z["flow_id"], ids
@@ -342,6 +342,8 @@ def prepare(args):
     if len(set(train_ids + test_ids)) != len(train_ids) + len(test_ids):
         raise RuntimeError("Duplicate or overlapping original Flow IDs")
 
+    pool = getattr(args, "pool", "test")
+    active = tr if pool == "train" else te
     digest = pc._digest(manifest)
     aug_config = None
     if args.aug_variants:
@@ -364,7 +366,8 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-test-support-views-v1",
+        "schema": "netmambaplus-hypertor-support-views-v2",
+        "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -416,7 +419,7 @@ def prepare(args):
         simulator = tor.TCPSequenceSimulator(aug_config) if aug_config else None
         encode = make_encoder(args)
         wanted = defaultdict(set)
-        for refs in te.values():
+        for refs in active.values():
             for db, identity, _ in refs:
                 wanted[Path(db)].add(int(identity))
 
@@ -426,9 +429,9 @@ def prepare(args):
             paired[db] = replay_test_flows(
                 root / sources[db]["path"], db, ids, args, pc, encode
             )
-        labels, ids = expected_rows(manifest)
+        labels, ids = expected_rows(manifest, pool)
         bs, ss, ts, avs, avt, protocols = [], [], [], [], [], []
-        for c, refs in sorted(te.items()):
+        for c, refs in sorted(active.items()):
             for db, identity, _ in refs:
                 fid = f"{Path(db).resolve()}:{int(identity)}"
                 b, raw, iat, protocol = paired[Path(db)][int(identity)]
@@ -464,7 +467,7 @@ def prepare(args):
         meta = {
             "schema": 5,
             "dataset": args.dataset,
-            "pool": "test",
+            "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
             "train_fraction": args.train_fraction,
             "split_seed": args.split_seed,
@@ -618,6 +621,7 @@ def main():
         default=2026,
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
+    p.add_argument("--pool", choices=["train", "test"], default="test", help="Train pool is reserved for adaptation validation")
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument(
         "--aug-variants",

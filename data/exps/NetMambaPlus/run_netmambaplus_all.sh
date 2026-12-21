@@ -78,7 +78,7 @@ if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else inclu
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query"
+split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query_val_v5"
 for dataset in $DATASETS; do
     case "$dataset" in
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
@@ -111,6 +111,16 @@ for dataset in $DATASETS; do
         "${include_udp_args[@]}" \
         --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
         --print-cache-path "${prep_extra[@]}")"
+    validation_cache="$(run_logged_capture "${prep_log_dir}/validation" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
+        --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
+        --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
+        --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
+        --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
+        --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+        --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
+        "${include_udp_args[@]}" \
+        --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
+        --pool train --print-cache-path "${prep_extra[@]}")"
     [[ -f "$cache" && "$cache" == *.npz ]] || { echo "Preparation did not return a valid .npz cache: $cache" >&2; exit 1; }
     echo "[PREPARE READY] dataset=$dataset cache=$cache"
     for shot in $SHOTS; do
@@ -122,7 +132,7 @@ for dataset in $DATASETS; do
             for seed in $SEEDS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
                 run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
-                    --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" \
+                    --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" --validation-cache "$validation_cache" \
                     --labels "$class_labels" \
                     --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
                     --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query 15 \

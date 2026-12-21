@@ -642,6 +642,19 @@ class BaseCNNLayer(nn.Module):
         )
 
 
+def _support_batch_norm(x, moments, weight, bias, eps):
+    """Normalize using only current Support activations (no query statistics)."""
+    dtype = x.dtype
+    work = x.float() if dtype in (torch.float16, torch.bfloat16) else x
+    mean, var = moments
+    out = (work - mean) * torch.rsqrt(var + eps)
+    if weight is not None:
+        out = out * weight.view(1, -1, 1, 1)
+    if bias is not None:
+        out = out + bias.view(1, -1, 1, 1)
+    return out.to(dtype)
+
+
 class ConvLayer(BaseCNNLayer):
     """Conv Layer of the CNN."""
 
@@ -904,7 +917,16 @@ class ConvLayer(BaseCNNLayer):
                 gamma = selected_weights.get("gamma", None)
                 beta = selected_weights.get("beta", None)
 
-        if not self.generate_bn:
+        if self.model_config.support_conditioned_bn and (not self.generate_bn or self.add_trainable_weights):
+            if not evaluation:
+                work = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+                var, mean = torch.var_mean(work, dim=(0, 2, 3), correction=0, keepdim=True)
+                self._support_moments = (mean, var)
+            elif not hasattr(self, "_support_moments"):
+                raise RuntimeError("Generate CNN weights from Support before evaluating Query")
+            weight, bias = (gamma, beta) if self.generate_bn else (bn_layer.weight, bn_layer.bias)
+            x = _support_batch_norm(x, self._support_moments, weight, bias, bn_layer.eps)
+        elif not self.generate_bn:
             x = bn_layer(x)
         elif self.add_trainable_weights:
             # NOTE: always True
@@ -1696,6 +1718,7 @@ class LayerwiseModel(nn.Module):
             inputs = layer.apply(
                 inputs,
                 weight_blocks=weight_blocks,
+                training=self.training,
                 separate_bn_variables=self.separate_bn_variables,
             )
             # Intermediate heads are only needed for head-supervised warmup.

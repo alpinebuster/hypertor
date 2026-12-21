@@ -189,6 +189,11 @@ def _read_metarocketc_split_cache(path, cache_key, height, seq_len):
                     raise ValueError(
                         f"Invalid {split_name} source Flow IDs for class {label}"
                     )
+        for label in labels:
+            if np.intersect1d(train_groups[label], test_groups[label]).size:
+                raise ValueError(f"class {label}: Train/Test source Flow overlap")
+            if len(np.unique(test_groups[label])) != len(test_groups[label]):
+                raise ValueError(f"class {label}: duplicate Test source Flow IDs")
         return train, test, train_groups, test_groups, metadata
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
         logging.warning(
@@ -317,8 +322,11 @@ def load_split_data(args):
         simulator_hash = pc._file_sha256(Path(tor.__file__))
     except OSError:
         simulator_hash = "unavailable"
+    from hypertor.core import baseline_validation as validation
+
     signature = {
-        "schema": "metarocketc-flow-group-disjoint-episodes-train-only-aug-clean-test-v3",
+        "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
+        "schema": "metarocketc-flow-group-disjoint-episodes-paired-train-views-clean-test-v4",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -361,8 +369,8 @@ def load_split_data(args):
             )
             if cached is None:
                 logging.info("[METAROCKETC SPLIT CACHE MISS] %s", split_cache)
-                train_arrays, train_provenance, train_aug_counts = pc._build_arrays(
-                    train_selected, train_aug, TCPSequenceSimulator
+                train_arrays, train_provenance, train_aug_counts = validation.build_training_views(
+                    pc, train_selected, train_aug, test_aug, TCPSequenceSimulator
                 )
                 test_arrays, test_provenance, test_aug_counts = pc._build_arrays(
                     test_selected, test_aug, TCPSequenceSimulator
@@ -556,15 +564,40 @@ class RocketRNG:
             np.random.set_state(old)
 
 
+@numba.njit
+def seed_numba(seed):
+    np.random.seed(seed)
+
+
 def seed_rocket(seed, threads):
     numba.set_num_threads(min(threads, numba.config.NUMBA_NUM_THREADS))
-
-    @numba.njit
-    def seed_numba(s):
-        np.random.seed(s)
-
     seed_numba(seed)
     return RocketRNG(seed)
+
+
+@contextlib.contextmanager
+def fixed_episode_features(model, task):
+    """Use one MultiRocket feature coordinate system for all inner updates.
+
+    Keep MeTaRockETC's existing transductive protocol (unlabeled Query input).
+    ReferenceModel has no rocket and follows its original path.
+    """
+    classifier = model.classifier
+    if not hasattr(classifier, "rocket"):
+        yield
+        return
+    xs, _, xq, _ = input_episode(task)
+    # Reset Numba's independent RNG from this episode's isolated NumPy RNG.
+    # Validation therefore cannot change the next training episode's kernels.
+    seed_numba(int(np.random.randint(0, 2**31 - 1)))
+    with torch.no_grad():
+        classifier._episode_features = classifier.rocket.fit(
+            torch.cat((xs, xq), 0), classifier.device
+        )
+    try:
+        yield
+    finally:
+        del classifier._episode_features
 
 
 def build_model(n, args, device):
@@ -660,8 +693,8 @@ def adapt_step(model, ps, xs, ys, xq, step, second_order, meta_s, meta_q):
 
 
 def classify(model, ps, xs, xq, step):
-    # Upstream refits MultiRocket on the joint support/query batch for every forward
-    # Do not split the final batch: doing so changes feature mapping and batch statistics
+    # The per-episode MultiRocket features are fixed by fixed_episode_features.
+    # Keep the joint batch for the original transductive normalization.
     return model.classifier.forward(
         x=torch.cat((xs, xq), 0),
         params=ps,
@@ -672,6 +705,11 @@ def classify(model, ps, xs, xq, step):
 
 
 def task_loss(model, task, args, update_idx):
+    with fixed_episode_features(model, task):
+        return _task_loss(model, task, args, update_idx)
+
+
+def _task_loss(model, task, args, update_idx):
     xs, ys, xq, yq = input_episode(task)
     ps = weights(model, model.classifier)
     ms, mq = weights(model, model.meta_loss), weights(model, model.meta_query_loss)
@@ -702,7 +740,7 @@ def task_loss(model, task, args, update_idx):
     return total, (query.argmax(1) == yq).float().mean()
 
 
-def train(model, episodes, args, device, rng):
+def train(model, episodes, args, device, rng, selector=None):
     model.train()
     opt = model.optimizer
     reset_peak(device)
@@ -731,9 +769,16 @@ def train(model, episodes, args, device, rng):
                     f"step={i} loss={loss_avg.item():.5f} acc={acc_avg.item() * 100:.2f}%",
                     flush=True,
                 )
+            if selector is not None and selector.check(model, i):
+                break
+
+    if selector is not None:
+        selector.restore(model)
 
     sync(device)
     elapsed, mem = time.perf_counter() - t0, peak(device)
+    if selector is not None and mem is not None:
+        mem = max(mem, selector.peak)
     opt.zero_grad(set_to_none=True)
     # Evaluation memory should not contain the training Adam moments
     opt.state.clear()
@@ -744,6 +789,11 @@ def train(model, episodes, args, device, rng):
 def eval_episode(model, task, args, device):
     sync(device)
     start = time.perf_counter()
+    with fixed_episode_features(model, task):
+        return _eval_episode(model, task, args, device, start)
+
+
+def _eval_episode(model, task, args, device, start):
     xs, ys, xq, yq = input_episode(task)
     with torch.enable_grad():
         ps = {
@@ -953,6 +1003,8 @@ def parser():
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--eval-only-checkpoint")
+    from hypertor.core.baseline_validation import add_validation_flags
+    add_validation_flags(p)
 
     return p
 
@@ -1210,9 +1262,28 @@ def main():
         )
 
     shape = (args.height, args.seq_len)
-    train_ep = Episodes(
-        cfg_train, data_train, tr, n, args.k_shot, args.q_query, shape, groups_train
+    from hypertor.core import baseline_validation as validation
+
+    if min(args.val_every, args.val_episodes, args.val_patience) < 1:
+        raise ValueError("Validation intervals, episodes and patience must be positive")
+    fit, fit_groups, clean_fit, clean_groups, val, val_groups = validation.partition_training(
+        data_train, groups_train, tr, args.val_fraction, args.split_seed,
+        args.k_shot + args.q_query,
     )
+    train_ep = Episodes(
+        cfg_train, fit, tr, n, args.k_shot, args.q_query, shape, fit_groups
+    )
+    clean_train_ep = Episodes(
+        cfg_test, clean_fit, tr, n, args.k_shot, args.q_query, shape, clean_groups
+    )
+    val_ep = Episodes(
+        cfg_test, val, tr, n, args.k_shot, args.q_query, shape, val_groups
+    ) if args.val_fraction else None
+    selector = validation.ValidationSelector(args, evaluate, val_ep, device) if val_ep is not None else None
+    selection_config = validation.validation_config(args)
+    print("fit/validation original Flows:", {
+        c: (len(clean_groups[c]), len(val_groups[c])) for c in tr
+    }, flush=True)
     test_ep = Episodes(
         cfg_test, data_test, te, n, args.k_shot, args.q_query, shape, groups_test
     )
@@ -1263,22 +1334,47 @@ def main():
             raise ValueError(
                 "Checkpoint was trained with a different data split/label mapping"
             )
+        if ckpt.get("split_cache_key") != split_cache_key:
+            raise ValueError("Checkpoint was trained on a different Flow cache")
+        if ckpt.get("selection_config") != selection_config:
+            raise ValueError("Checkpoint training/validation configuration mismatch; retrain")
+        if ckpt.get("train_labels") != tr or ckpt.get("test_labels") != te or ckpt.get("shuffle_labels_seed") != args.shuffle_labels_seed:
+            raise ValueError("Checkpoint class mapping mismatch; retrain")
         net.load_state_dict(ckpt["state_dict"])
+        selection = ckpt.get("selection", {})
         seconds = train_mem = None
     else:
-        seconds, train_mem = train(net, train_ep, args, device, rng)
+        seconds, train_mem = train(net, train_ep, args, device, rng, selector=selector)
+        selection = selector.metadata() if selector is not None else {}
         torch.save(
             dict(
                 state_dict=net.state_dict(),
                 model_config=model_config,
                 data_config=data_config,
                 split_cache_key=split_cache_key,
+                selection_config=selection_config,
+                selection=selection,
+                train_labels=tr,
+                test_labels=te,
+                shuffle_labels_seed=args.shuffle_labels_seed,
                 split_protocol="original_flow_train_test_and_episode_disjoint",
             ),
             out / "metarocketc.pt",
         )
 
+    clean_train_accuracy = validation.diagnostic_evaluate(
+        evaluate, net, clean_train_ep, args, device, args.eval_seed
+    )
     result = evaluate(net, test_ep, args, device)
+    result.update(
+        clean_fit_accuracy_pct=clean_train_accuracy,
+        clean_fit_minus_test_accuracy_pct=clean_train_accuracy - result["accuracy_pct"],
+        validation_config=selection_config,
+        validation=selection,
+        fit_flow_counts={str(c): len(clean_groups[c]) for c in tr},
+        fit_augmented_row_counts={str(c): len(fit_groups[c]) - len(clean_groups[c]) for c in tr},
+        validation_flow_counts={str(c): len(val_groups[c]) for c in tr},
+    )
     result.update(counts)
     result.update(
         method="MeTaRockETC",
@@ -1294,7 +1390,7 @@ def main():
         test_augmented_samples=0,
         test_support_augmented=False,
         test_query_augmented=False,
-        augmentation_protocol="train_only_aug_clean_support_clean_query",
+        augmentation_protocol="fit_only_sample_clean_or_augmented_view_clean_validation_and_test",
         train_fraction=args.train_fraction,
         include_udp=bool(args.include_udp),
         pcap_flow_mode=args.pcap_flow_mode,

@@ -4,11 +4,12 @@ import functools
 import dataclasses
 import os
 import time
+import random
 import re
-
 from typing import cast, TYPE_CHECKING, Callable, Optional, Union
 
 from absl import flags, logging
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -20,6 +21,7 @@ from hypertor import common_flags
 import hypertor.core.layerwise as layerwise
 import hypertor.variable_proto.push as push
 from hypertor.variable_proto.util import list_of_distances
+from hypertor.core.evaluation_lib import apply_layerwise_model
 
 if TYPE_CHECKING:
     from hypertor.core import common_ht
@@ -39,6 +41,9 @@ class TrainConfig:
     small_summaries_every: int = 100
     large_summaries_every: int = 500
     monitor_test: bool = True
+    validation_every: int = 0
+    validation_episodes: int = 64
+    validation_seed: int = 2028
 
 
 @dataclasses.dataclass
@@ -60,6 +65,7 @@ class TrainState:
     checkpoint_dir: str = "logs"
     checkpoint_suffix: str = "model"
     vp_pending_expansion: bool = False
+    run_signature: Optional[str] = None
 
     summary_writer: Optional[util.MultiFileWriter] = None
     small_summaries: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -134,6 +140,7 @@ class TrainState:
                 if self.scheduler is not None
                 else None,
                 "global_step": self.global_step,
+                "run_signature": self.run_signature,
                 **vp_data,
             },
             path,
@@ -152,7 +159,9 @@ class TrainState:
                 continue
             if src.shape == dst.shape:
                 new[name] = src
-            elif src.ndim == dst.ndim and all(a <= b for a, b in zip(src.shape, dst.shape)):
+            elif src.ndim == dst.ndim and all(
+                a <= b for a, b in zip(src.shape, dst.shape)
+            ):
                 dst = dst.clone()
                 dst[tuple(slice(0, n) for n in src.shape)] = src
                 new[name] = dst
@@ -166,12 +175,19 @@ class TrainState:
         data = torch.load(ckpt_path, map_location="cpu")
 
         assert not isinstance(self.model, DDP)
+        if (
+            self.run_signature is not None
+            and data.get("run_signature") != self.run_signature
+        ):
+            raise RuntimeError(
+                "Incompatible training checkpoint; use a fresh directory"
+            )
         if data.get("vp_pending_expansion"):
             self.load_expanded_model(data["model"])
             self.global_step = 0
             return True, str(ckpt_path)
 
-        self.model.load_state_dict(data["model"], strict=False)
+        self.model.load_state_dict(data["model"], strict=self.run_signature is not None)
         self.optimizer.load_state_dict(data["optimizer"])
         if self.scheduler is not None:
             self.scheduler.load_state_dict(data["scheduler"])
@@ -559,6 +575,74 @@ def _calculate_loss(
     return total_loss, acc_dict
 
 
+def _validate_and_save(state, model, provider, config, device, total_step):
+    py, np_state = random.getstate(), np.random.get_state()
+    modes = [(m, m.training) for m in model.modules()]
+    cuda_devices = (
+        [device.index if device.index is not None else torch.cuda.current_device()]
+        if device.type == "cuda"
+        else []
+    )
+    try:
+        with torch.random.fork_rng(devices=cuda_devices), torch.no_grad():
+            random.seed(config.validation_seed)
+            np.random.seed(config.validation_seed)
+            torch.random.default_generator.manual_seed(config.validation_seed)
+            model.eval()
+            scores = []
+            for _ in range(config.validation_episodes):
+                b = provider().to(device)
+                scores.append(
+                    apply_layerwise_model(
+                        model,
+                        b.transformer_samples,
+                        b.transformer_labels,
+                        b.transformer_masks,
+                        b.cnn_samples,
+                        b.cnn_labels,
+                    ).accuracy.item()
+                )
+    finally:
+        random.setstate(py)
+        np.random.set_state(np_state)
+        for m, mode in modes:
+            m.training = mode
+
+    score = float(np.mean(scores))
+    if not np.isfinite(score):
+        raise FloatingPointError("Non-finite validation accuracy")
+    path = os.path.join(state.checkpoint_dir, "best_validation.pt")
+    old = torch.load(path, map_location="cpu") if os.path.isfile(path) else None
+    if old is not None and old.get("run_signature") != state.run_signature:
+        raise RuntimeError(
+            "Stale validation checkpoint; use a fresh training directory"
+        )
+    if old is None or score > old["validation_accuracy"]:
+        vp = state.vp_state
+        payload = dict(
+            model={k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
+            global_step=state.global_step,
+            validation_accuracy=score,
+            validation_total_step=total_step,
+            validation_seed=config.validation_seed,
+            run_signature=state.run_signature,
+        )
+        if vp is not None:
+            payload.update(
+                step_updated=vp.step_updated,
+                prototype_shape=vp.prototype_shape,
+                prototype_class_identity=vp.prototype_class_identity.cpu(),
+                prototype_ids_per_class=vp.prototype_ids_per_class,
+                vp_pending_expansion=False,
+            )
+        os.makedirs(state.checkpoint_dir, exist_ok=True)
+        torch.save(payload, path + ".tmp")
+        os.replace(path + ".tmp", path)
+
+    logging.info("validation step=%d accuracy=%.4f", total_step, score)
+    return score
+
+
 def train(
     train_config: TrainConfig,
     model_config: "common_ht.LayerwiseModelConfig",
@@ -613,16 +697,25 @@ def train(
     opt_state = state.optimizer.state_dict()
     sched_state = state.scheduler.state_dict() if state.scheduler is not None else None
     state.optimizer, state.scheduler = util.make_optimizer(
-        train_config, default_optimizer_config, state.model,
+        train_config,
+        default_optimizer_config,
+        state.model,
     )
     state.optimizer.load_state_dict(opt_state)
     if sched_state is not None:
         state.scheduler.load_state_dict(sched_state)
-    if state.vp_state is not None and state.global_step == 0 and state.vp_state.step_updated:
+    if (
+        state.vp_state is not None
+        and state.global_step == 0
+        and state.vp_state.step_updated
+    ):
         # A rebuilt VP model uses fresh moments but retains the global LR progress.
         epoch = state.vp_state.step_updated
         state.scheduler.last_epoch = epoch
-        lrs = [base * fn(epoch) for base, fn in zip(state.scheduler.base_lrs, state.scheduler.lr_lambdas)]
+        lrs = [
+            base * fn(epoch)
+            for base, fn in zip(state.scheduler.base_lrs, state.scheduler.lr_lambdas)
+        ]
         for group, lr in zip(state.optimizer.param_groups, lrs):
             group["lr"] = lr
         state.scheduler._last_lr = lrs
@@ -645,11 +738,7 @@ def train(
             output_device=local_rank,
             find_unused_parameters=True,  # Speed up
         )
-        state.optimizer, state.scheduler = util.make_optimizer(
-            train_config,
-            default_optimizer_config,
-            state.model,
-        )
+        # DDP wraps the same Parameter objects; preserve optimizer moments and LR.
 
     start_step = state.global_step
     step_updated = 0
@@ -711,7 +800,10 @@ def train(
             state.small_summaries["accuracy/shared_head_accuracy"] = shared_head_acc
         else:
             if model_config.use_variable_proto:
-                if state.global_step + step_updated >= variable_proto_config.push_warmup_steps:
+                if (
+                    state.global_step + step_updated
+                    >= variable_proto_config.push_warmup_steps
+                ):
                     unwrapped_model.joint()
                 else:
                     unwrapped_model.warm()
@@ -723,7 +815,7 @@ def train(
                 mask=train_batch.transformer_masks,
                 mask_random_samples=True,
                 enable_fe_dropout=True,
-                deterministic_inference=False,
+                deterministic_inference=True,
             )
             total_loss, acc_dict = _calculate_loss(
                 model_config,
@@ -772,17 +864,23 @@ def train(
         total_step = step_updated + state.global_step
         # Push on the global schedule, not a reset local step after expansion.
         if model_config.use_variable_proto:
-            if (total_step >= variable_proto_config.push_start
+            if (
+                total_step >= variable_proto_config.push_start
                 and total_step < train_config.train_steps
-                and total_step % variable_proto_config.push_freq == 0):
+                and total_step % variable_proto_config.push_freq == 0
+            ):
                 # Refresh cached query distances after the optimizer update.
                 unwrapped_model.joint()
                 state.model.eval()
                 with torch.no_grad():
-                    state.model(train_batch.transformer_samples, train_batch.transformer_labels,
-                                train_batch.cnn_samples, mask=train_batch.transformer_masks,
-                                deterministic_inference=False)
-                                
+                    state.model(
+                        train_batch.transformer_samples,
+                        train_batch.transformer_labels,
+                        train_batch.cnn_samples,
+                        mask=train_batch.transformer_masks,
+                        deterministic_inference=False,
+                    )
+
                 assert state.vp_state is not None
                 (
                     update_kurt,
@@ -830,7 +928,9 @@ def train(
                 assert last_layer.last_linear_weight is not None
                 if p_layer.prototype_activation_func != "linear":
                     unwrapped_model.last_only()
-                    previous_grad = [(p, p.requires_grad) for p in unwrapped_model.parameters()]
+                    previous_grad = [
+                        (p, p.requires_grad) for p in unwrapped_model.parameters()
+                    ]
                     for p, _ in previous_grad:
                         p.requires_grad_(False)
                     for p in last_layer.generator.parameters():
@@ -881,6 +981,32 @@ def train(
         # Test always uses the final joint architecture, not the push-only stage.
         if model_config.use_variable_proto:
             unwrapped_model.joint()
+        if (
+            train_config.validation_every
+            and not common_flags.PRETRAIN_SHARED_FEATURE.value
+            and (
+                total_step == 1
+                or total_step % train_config.validation_every == 0
+                or total_step == train_config.train_steps
+            )
+        ):
+            if not FLAGS.use_ddp or global_rank == 0:
+                score = _validate_and_save(
+                    state,
+                    unwrapped_model,
+                    batch_provider[1],
+                    train_config,
+                    device,
+                    total_step,
+                )
+                state.summary_writer.add_scalar(
+                    "accuracy/validation_accuracy",
+                    score,
+                    global_step=total_step,
+                    writer_name="validation",
+                )
+            if FLAGS.use_ddp:
+                dist.barrier()
         # Never inspect held-out evaluation accuracy during paper training.
         if test_batch is not None and not common_flags.PRETRAIN_SHARED_FEATURE.value:
             state.model.eval()
@@ -893,9 +1019,7 @@ def train(
                     deterministic_inference=False,
                 )
             test_pred_labels = torch.argmax(test_predictions, dim=-1)
-            test_accuracy = (
-                test_pred_labels == test_batch.cnn_labels
-            ).float().mean()
+            test_accuracy = (test_pred_labels == test_batch.cnn_labels).float().mean()
             state.small_summaries["accuracy/test_accuracy"] = test_accuracy
 
         if (state.global_step - start_step) % 100 == 1 and (

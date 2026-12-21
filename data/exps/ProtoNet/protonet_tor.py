@@ -220,6 +220,12 @@ def _read_protonet_split_cache(path, cache_key, height, seq_len):
                     raise ValueError(
                         f"Invalid {split_name} source Flow IDs for class {label}"
                     )
+                
+        for label in labels:
+            if np.intersect1d(train_groups[label], test_groups[label]).size:
+                raise ValueError(f"class {label}: Train/Test source Flow overlap")
+            if len(np.unique(test_groups[label])) != len(test_groups[label]):
+                raise ValueError(f"class {label}: duplicate Test source Flow IDs")
         return train, test, train_groups, test_groups, metadata
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
         logging.warning("[PROTONET SPLIT CACHE INVALID] %s: %s; rebuilding", path, exc)
@@ -343,8 +349,11 @@ def load_split_data(args):
         simulator_hash = pc._file_sha256(Path(tor.__file__))
     except OSError:
         simulator_hash = "unavailable"
+    from hypertor.core import baseline_validation as validation
+
     signature = {
-        "schema": "protonet-flow-group-disjoint-episodes-train-only-aug-clean-test-v3",
+        "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
+        "schema": "protonet-flow-group-disjoint-episodes-paired-train-views-clean-test-v4",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -387,8 +396,10 @@ def load_split_data(args):
             )
             if cached is None:
                 logging.info("[PROTONET SPLIT CACHE MISS] %s", split_cache)
-                train_arrays, train_provenance, train_aug_counts = pc._build_arrays(
-                    train_selected, train_aug, TCPSequenceSimulator
+                train_arrays, train_provenance, train_aug_counts = (
+                    validation.build_training_views(
+                        pc, train_selected, train_aug, test_aug, TCPSequenceSimulator
+                    )
                 )
                 test_arrays, test_provenance, test_aug_counts = pc._build_arrays(
                     test_selected, test_aug, TCPSequenceSimulator
@@ -589,7 +600,7 @@ def meta_step(net, optimizer, batch):
     return loss, acc
 
 
-def train(net, episodes, args, device):
+def train(net, episodes, args, device, selector=None):
     net.train()
 
     opt = torch.optim.Adam(net.parameters(), lr=args.meta_lr)
@@ -607,10 +618,16 @@ def train(net, episodes, args, device):
                 flush=True,
             )
         del batch, loss, acc
+        if selector is not None and selector.check(net, step):
+            break
 
+    if selector is not None:
+        selector.restore(net)
     sync(device)
     seconds = time.perf_counter() - t0
     mem = peak(device)
+    if selector is not None and mem is not None:
+        mem = max(mem, selector.peak)
     opt.zero_grad(set_to_none=True)
 
     return seconds, mem
@@ -756,6 +773,9 @@ def parser():
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--eval-only-checkpoint")
+    from hypertor.core.baseline_validation import add_validation_flags
+
+    add_validation_flags(p)
 
     return p
 
@@ -936,8 +956,41 @@ def main():
     te = sorted(data_test) if test_labels is None else test_labels
     n = args.n_way if args.n_way is not None else min(len(tr), len(te))
     shape = (args.height, args.seq_len)
+    from hypertor.core import baseline_validation as validation
+
+    if min(args.val_every, args.val_episodes, args.val_patience) < 1:
+        raise ValueError("Validation intervals, episodes and patience must be positive")
+    fit, fit_groups, clean_fit, clean_groups, val, val_groups = (
+        validation.partition_training(
+            data_train,
+            groups_train,
+            tr,
+            args.val_fraction,
+            args.split_seed,
+            args.k_shot + args.q_query,
+        )
+    )
     train_ep = Episodes(
-        cfg_train, data_train, tr, n, args.k_shot, args.q_query, shape, groups_train
+        cfg_train, fit, tr, n, args.k_shot, args.q_query, shape, fit_groups
+    )
+    clean_train_ep = Episodes(
+        cfg_test, clean_fit, tr, n, args.k_shot, args.q_query, shape, clean_groups
+    )
+    val_ep = (
+        Episodes(cfg_test, val, tr, n, args.k_shot, args.q_query, shape, val_groups)
+        if args.val_fraction
+        else None
+    )
+    selector = (
+        validation.ValidationSelector(args, evaluate, val_ep, device)
+        if val_ep is not None
+        else None
+    )
+    selection_config = validation.validation_config(args)
+    print(
+        "fit/validation original Flows:",
+        {c: (len(clean_groups[c]), len(val_groups[c])) for c in tr},
+        flush=True,
     )
     test_ep = Episodes(
         cfg_test, data_test, te, n, args.k_shot, args.q_query, shape, groups_test
@@ -979,22 +1032,53 @@ def main():
                 "Checkpoint was trained with a different Flow split/cache; "
                 "use the matching split or train a new checkpoint"
             )
+        if ckpt.get("selection_config") != selection_config:
+            raise ValueError(
+                "Checkpoint training/validation configuration mismatch; retrain"
+            )
+        if (
+            ckpt.get("train_labels") != tr
+            or ckpt.get("test_labels") != te
+            or ckpt.get("shuffle_labels_seed") != args.shuffle_labels_seed
+        ):
+            raise ValueError("Checkpoint class mapping mismatch; retrain")
         net.load_state_dict(ckpt["state_dict"])
+        selection = ckpt.get("selection", {})
         seconds = train_mem = None
     else:
-        seconds, train_mem = train(net, train_ep, args, device)
+        seconds, train_mem = train(net, train_ep, args, device, selector=selector)
+        selection = selector.metadata() if selector is not None else {}
         torch.save(
             dict(
                 state_dict=net.state_dict(),
                 model_config=model_config,
                 split_cache_key=split_cache_key,
+                selection_config=selection_config,
+                selection=selection,
+                train_labels=tr,
+                test_labels=te,
+                shuffle_labels_seed=args.shuffle_labels_seed,
                 split_protocol="original_flow_train_test_and_episode_disjoint",
             ),
             out / "protonet.pt",
         )
 
     seed_all(args.eval_seed)
+    clean_train_accuracy = validation.diagnostic_evaluate(
+        evaluate, net, clean_train_ep, args, device, args.eval_seed
+    )
     result = evaluate(net, test_ep, args, device)
+    result.update(
+        clean_fit_accuracy_pct=clean_train_accuracy,
+        clean_fit_minus_test_accuracy_pct=clean_train_accuracy - result["accuracy_pct"],
+        validation_config=selection_config,
+        validation=selection,
+        fit_flow_counts={str(c): len(clean_groups[c]) for c in tr},
+        fit_augmented_row_counts={
+            str(c): len(fit_groups[c]) - len(clean_groups[c]) for c in tr
+        },
+        validation_flow_counts={str(c): len(val_groups[c]) for c in tr},
+    )
     result.update(
         method="ProtoNet",
         dataset=args.dataset,
@@ -1009,7 +1093,7 @@ def main():
         test_augmented_samples=0,
         test_support_augmented=False,
         test_query_augmented=False,
-        augmentation_protocol="train_only_aug_clean_support_clean_query",
+        augmentation_protocol="fit_only_sample_clean_or_augmented_view_clean_validation_and_test",
         train_fraction=args.train_fraction,
         include_udp=bool(args.include_udp),
         pcap_flow_mode=args.pcap_flow_mode,

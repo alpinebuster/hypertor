@@ -501,7 +501,17 @@ def tensor(x, device="cpu"):
     return torch.as_tensor(x, device=device)
 
 
-def source_train(args, data, labels, device):
+def source_snapshot(model, labels):
+    return {
+        "features": {k: v.detach().cpu().clone() for k, v in model.features.state_dict().items()},
+        "prototype_vectors": model.prototype_vectors.detach().cpu().clone(),
+        "last_layer": {k: v.detach().cpu().clone() for k, v in model.last_layer.state_dict().items()},
+        "prototype_owners": [int(x) for x in proto_owners(model)],
+        "source_labels": [int(x) for x in labels],
+    }
+
+
+def source_train(args, data, labels, device, val=None, val_labels=None, n_way=None):
     n = len(labels)
     rng = np.random.default_rng(args.seed + 17)
     b, a, y = source_arrays(data, labels)
@@ -514,6 +524,8 @@ def source_train(args, data, labels, device):
     opt = optimizer(model, args.source_lr, args.source_proto_lr, args.source_head_lr)
 
     head_updates = 0
+    source_peak = peak(device)
+    best_state, best_score, best_step, bad, history = None, -float("inf"), None, 0, []
     for step in range(1, args.train_steps + 1):
         stage(model, "warm" if step <= args.source_warm_steps else "joint")
         ids = rng.choice(len(b), min(args.batch_size, len(b)), replace=False)
@@ -555,12 +567,45 @@ def source_train(args, data, labels, device):
                 flush=True,
             )
 
+        if val is not None and (step == 1 or step % args.val_every == 0 or step == args.train_steps):
+            import copy
+            opts = copy.copy(args)
+            opts.warmup, opts.eval_episodes, opts.eval_seed = 0, args.val_episodes, args.eval_seed + 1
+            devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
+            if device.type == "cuda":
+                source_peak = max(source_peak, peak(device))
+            candidate = source_snapshot(model, labels)
+            candidate = dict(candidate, features={k: v.to(device) for k,v in candidate["features"].items()},
+                prototype_vectors=candidate["prototype_vectors"].to(device),
+                last_layer={k:v.to(device) for k,v in candidate["last_layer"].items()})
+            with torch.random.fork_rng(devices=devices):
+                score = float(np.mean([row["accuracy_pct"] for row in evaluate(opts, candidate, val, val_labels, n_way, device)]))
+            if not np.isfinite(score):
+                raise FloatingPointError("Non-finite LEXNet validation accuracy")
+            if device.type == "cuda":
+                reset_peak(device)
+            history.append({"step": step, "accuracy_pct": score})
+            if score > best_score:
+                best_state, best_score, best_step, bad = source_snapshot(model, labels), score, step, 0
+            else:
+                bad += 1
+            print(f"validation step={step} accuracy={score:.2f}%", flush=True)
+            if bad >= args.val_patience:
+                break
+
     sync(device)
     elapsed = time.perf_counter() - start
+    if best_state is not None:
+        model = build_model(n, best_state["prototype_owners"], device)
+        model.features.load_state_dict(best_state["features"])
+        with torch.no_grad():
+            model.prototype_vectors.copy_(best_state["prototype_vectors"])
+        model.last_layer.load_state_dict(best_state["last_layer"])
     stats = dict(
+        validation=dict(best_step=best_step, best_validation_accuracy_pct=best_score if best_state is not None else None, validation_history=history),
         gpu_hours=elapsed / 3600 if device.type == "cuda" else None,
         source_wall_seconds=elapsed,
-        train_peak_memory_gb=peak(device),
+        train_peak_memory_gb=max(source_peak, peak(device)) if device.type == "cuda" else None,
         source_model_params_m=count(model) / 1e6,
         source_prototypes=len(proto_owners(model)),
         source_prototype_owners=[int(x) for x in proto_owners(model)],
@@ -836,7 +881,9 @@ def signature(args, data, labels):
         "aug_probability",
         "aug_variants",
         "aug_seed",
-        "train_steps",
+        "train_steps", "val_fraction", "val_every", "val_episodes", "val_patience",
+        "k_shot", "q_query", "n_way", "test_labels", "eval_seed", "ft_steps",
+        "ft_lr", "ft_proto_lr", "ft_head_lr", "ft_head_steps", "ft_push_every", "grow_target",
         "source_lr",
         "source_proto_lr",
         "source_head_lr",
@@ -1078,6 +1125,10 @@ def parser():
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=float, default=v)
 
+    p.add_argument("--val-fraction", type=float, default=0.25)
+    p.add_argument("--val-every", type=int, default=250)
+    p.add_argument("--val-episodes", type=int, default=16)
+    p.add_argument("--val-patience", type=int, default=8)
     return p
 
 
@@ -1320,8 +1371,20 @@ def main():
                 "or lower --train-fraction."
             )
 
-    scalers = fit_scalers(raw_train, train_labels)
-    train = normalized_pool({k: raw_train[k] for k in train_labels}, scalers)
+    from hypertor.core.baseline_validation import validation_indices
+    fit_raw, val_raw = {}, {}
+    if min(args.val_every, args.val_episodes, args.val_patience) < 1:
+        raise ValueError("Invalid validation configuration")
+    for k in split_labels:
+        b, a = raw_train[k]
+        fi, vi = validation_indices(len(b), k, args.val_fraction, args.split_seed,
+            args.k_shot + args.q_query, fit_required=1)
+        fit_raw[k] = (b[fi], a[fi])
+        val_raw[k] = (b[vi], np.empty((len(vi), 0, T), dtype=np.float32))
+        split_stats[str(k)].update(fit_flows=len(fi), validation_flows=len(vi))
+    scalers = fit_scalers(fit_raw, train_labels)
+    train = normalized_pool({k: fit_raw[k] for k in train_labels}, scalers)
+    val = normalized_pool({k: val_raw[k] for k in train_labels}, scalers) if args.val_fraction else None
     test = normalized_pool({k: raw_test[k] for k in test_labels}, scalers)
     if any(test[k][1].shape[1] != 0 for k in test_labels):
         raise RuntimeError(
@@ -1337,6 +1400,11 @@ def main():
         raise RuntimeError("CUDA unavailable")
 
     key = signature(args, train, train_labels)
+    if val is not None:
+        h = hashlib.sha256(key.encode())
+        for k in train_labels:
+            h.update(str(k).encode()); h.update(val[k][0].tobytes())
+        key = h.hexdigest()
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     ckpt = (
@@ -1381,7 +1449,7 @@ def main():
             )
 
     if not reuse_checkpoint:
-        state, stats = source_train(args, train, train_labels, device)
+        state, stats = source_train(args, train, train_labels, device, val, train_labels, min(n, len(train_labels)))
         ckpt.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             dict(

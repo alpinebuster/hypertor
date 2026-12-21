@@ -1616,12 +1616,17 @@ class MLPReLUNormNetwork(nn.Module):
             layer_name = path_bits[0]
             if layer_name not in param_dict:
                 param_dict[layer_name] = None
-        with torch.no_grad():
-            s_time = time.time()
-            out = self.rocket.fit(x, self.device)
-            e_time = time.time()
-            print('Feature Extraction spend {}s'.format(e_time-s_time))
-            self.extraction_time+=e_time-s_time
+        if hasattr(self, '_episode_features'):
+            out = self._episode_features
+            if out.shape[0] != x.shape[0]:
+                raise ValueError('Cached episode features do not match joint batch')
+        else:
+            with torch.no_grad():
+                s_time = time.time()
+                out = self.rocket.fit(x, self.device)
+                e_time = time.time()
+                print('Feature Extraction spend {}s'.format(e_time-s_time))
+                self.extraction_time+=e_time-s_time
         s_time = time.time()
         for i in range(self.num_stages):
             if 'mlp{}'.format(i) not in param_dict:

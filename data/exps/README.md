@@ -13,8 +13,7 @@ selected SafeSurf2025/Tor and SC/TOR datasets have no P2P class, so they use
 `0-3,5-7`; CICDarknet and TCUB retain `0-7`. The existing model-side samplers
 map each selected global class to contiguous episode-local labels with
 `enumerate()` (`0..6` for SafeSurf2025/SC, `0..7` for CICDarknet/TCUB). Global
-IDs remain in the raw/split caches and result metadata; cache-key generation
-and the Python adapters that are hashed by those keys are unchanged.
+IDs remain in the raw/split caches and result metadata.
 
 ## Automatic logs and command records
 

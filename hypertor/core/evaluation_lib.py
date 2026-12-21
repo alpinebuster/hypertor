@@ -391,6 +391,7 @@ def evaluate_dataset(
     return test_accs, all_accs
 
 
+@torch.no_grad()
 def apply_layerwise_model(
     model: layerwise.LayerwiseModel,
     transformer_samples: torch.Tensor,
@@ -398,7 +399,7 @@ def apply_layerwise_model(
     transformer_masks: Optional[torch.Tensor],
     cnn_samples: torch.Tensor,
     cnn_labels: torch.Tensor,
-) -> common.ModelOutputs:
+) -> "common.ModelOutputs":
     """Applies a layerwise model to a dataset."""
     predictions: torch.Tensor = model(
         transformer_samples,

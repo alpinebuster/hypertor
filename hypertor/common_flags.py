@@ -62,6 +62,7 @@ NUMBER_OF_TRAINED_CNN_LAYERS = flags.DEFINE_integer(
 )
 flags.DEFINE_float("dropout_rate", 0.0, "Transformer dropout rate.")
 flags.DEFINE_float("cnn_dropout_rate", 0.0, "CNN dropout rate.")
+flags.DEFINE_bool("support_conditioned_bn", True, "Use current Support statistics for generated CNN normalization in both training and evaluation.")
 flags.DEFINE_float("label_smoothing", 0.0, "Cross-entropy label smoothing.")
 
 flags.DEFINE_float("smooth_probability", 0.5, "Probability of smoothing an sample.")

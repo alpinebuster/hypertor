@@ -7,10 +7,10 @@ import time
 import json
 import dataclasses
 import random
+import hashlib
+
 import numpy as np
-
 from absl import app, flags, logging
-
 import torch
 import torch.distributed as dist
 
@@ -30,6 +30,8 @@ from hypertor.core import multi_flow_context
 from hypertor.variable_proto import common_vp
 from hypertor.variable_proto.receptive_field import compute_proto_layer_rf_info
 from hypertor.aug.tcp import tor
+from hypertor.core.baseline_validation import validation_indices
+from hypertor.core.pcap_cache import load_pcap_dataset
 
 FLAGS = flags.FLAGS
 
@@ -63,6 +65,11 @@ def make_train_config():
         train_steps=FLAGS.train_steps,
         steps_between_saves=FLAGS.steps_between_saves,
         monitor_test=not bool(FLAGS.pcap_train_fraction),
+        validation_every=FLAGS.pcap_val_every
+        if FLAGS.pcap_train_fraction and FLAGS.pcap_val_fraction
+        else 0,
+        validation_episodes=FLAGS.pcap_val_episodes,
+        validation_seed=FLAGS.eval_seed + 1,
     )
 
 
@@ -134,6 +141,7 @@ def make_layerwise_model_config():
         shared_input_dim=FLAGS.shared_input_dim,
         shared_features_dim=FLAGS.shared_features_dim,
         separate_bn_vars=FLAGS.separate_evaluation_bn_vars,
+        support_conditioned_bn=FLAGS.support_conditioned_bn,
         shared_feature_extractor_padding=FLAGS.shared_feature_extractor_padding,
         label_smoothing=FLAGS.label_smoothing,
         generator=FLAGS.layerwise_generator,
@@ -205,13 +213,15 @@ def make_test_dataset_config(dataset_spec=""):
         use_label_subset=label_set,
         ds_split="test" if FLAGS.pcap_train_fraction else FLAGS.test_split,
         tcp_aug_config=tor.make_tcp_augmentation_config(),
-        smooth_probability=_default(
-            FLAGS.test_smooth_probability, FLAGS.smooth_probability
-        ),
-        negate_probability=_default(
-            FLAGS.test_negate_probability, FLAGS.negate_probability
-        ),
-        per_label_augmentation=FLAGS.test_per_label_augmentation,
+        smooth_probability=0.0
+        if FLAGS.pcap_train_fraction
+        else _default(FLAGS.test_smooth_probability, FLAGS.smooth_probability),
+        negate_probability=0.0
+        if FLAGS.pcap_train_fraction
+        else _default(FLAGS.test_negate_probability, FLAGS.negate_probability),
+        per_label_augmentation=False
+        if FLAGS.pcap_train_fraction
+        else FLAGS.test_per_label_augmentation,
         balanced_batches=FLAGS.balanced_batches,
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         cache_path=FLAGS.data_numpy_dir,
@@ -367,21 +377,98 @@ def train(
     logging.info(f"{util.get_ddp_msg()}Creating the dataset...")
 
     # ALL data
-    numpy_arr = train_lib.make_numpy_array(
-        data_config=dataset_config,
-        batch_size=model_config.num_transformer_samples,
-        flows_shape=model_config.flows_shape,
-    )
-
-    test_numpy_arr = (
-        train_lib.make_numpy_array(
-            data_config=test_dataset_config,
+    numpy_arr = (
+        None
+        if dataset_config.pcap_train_fraction
+        else train_lib.make_numpy_array(
+            data_config=dataset_config,
             batch_size=model_config.num_transformer_samples,
             flows_shape=model_config.flows_shape,
         )
-        if dataset_config.pcap_train_fraction
-        else numpy_arr
     )
+
+    test_numpy_arr = numpy_arr
+    run_signature = None
+    if dataset_config.pcap_train_fraction:
+        # Hash the actual aligned training data, flags, and identity partition.
+        # Never resume a checkpoint trained with the historical data protocol.
+        numpy_arr, aug_ids = load_pcap_dataset(
+            dataset_config, model_config.flows_shape, return_flow_ids=True
+        )
+        if (
+            not 0 <= FLAGS.pcap_val_fraction < 1
+            or min(FLAGS.pcap_val_every, FLAGS.pcap_val_episodes) < 1
+        ):
+            raise ValueError("Invalid PCAP validation configuration")
+        clean_aug = dataclasses.replace(
+            dataset_config.tcp_aug_config,
+            simulate_nagle=False,
+            simulate_packet_shift=False,
+            simulate_packet_loss=False,
+            simulate_packet_duplication=False,
+        )
+        clean_cfg = dataclasses.replace(
+            dataset_config,
+            tcp_aug_config=clean_aug,
+            smooth_probability=0.0,
+            negate_probability=0.0,
+            per_label_augmentation=False,
+            augment_individually=False,
+        )
+        clean, clean_ids = load_pcap_dataset(
+            clean_cfg, model_config.flows_shape, return_flow_ids=True
+        )
+        fit, clean_fit, val = {}, {}, {}
+        n = model_config.num_labels
+        support = (
+            model_config.num_transformer_samples
+            - n * dataset_config.num_unlabeled_per_class
+        )
+        required = (support + n - 1) // n + (model_config.num_cnn_samples + n - 1) // n
+        signature = hashlib.sha256(
+            json.dumps(FLAGS.flag_values_dict(), sort_keys=True, default=str).encode()
+        )
+        for label in dataset_config.use_label_subset or list(numpy_arr):
+            if clean[label].shape != numpy_arr[label].shape or not np.array_equal(
+                clean_ids[label], aug_ids[label]
+            ):
+                raise RuntimeError("Clean/augmented Flow views are not aligned")
+            # Canonical ID order, shared with the episodic baseline partition.
+            order = np.argsort(clean_ids[label])
+            a, b = validation_indices(
+                len(clean[label]),
+                label,
+                FLAGS.pcap_val_fraction,
+                dataset_config.pcap_split_seed,
+                required,
+            )
+            a, b = order[a], order[b]
+            for array in (clean_ids[label], clean[label], numpy_arr[label], a, b):
+                signature.update(str(array.shape).encode())
+                signature.update(array.tobytes())
+            fit[label], clean_fit[label], val[label] = (
+                numpy_arr[label][a],
+                clean[label][a],
+                clean[label][b],
+            )
+            logging.info("class=%s fit=%s validation=%s", label, len(a), len(b))
+        run_signature = signature.hexdigest()
+        prior = util.latest_checkpoint(FLAGS.train_log_dir)
+        if (
+            prior
+            and torch.load(prior, map_location="cpu").get("run_signature")
+            != run_signature
+        ):
+            raise RuntimeError(
+                "Checkpoint data/config differs from this run; use a fresh --train_log_dir"
+            )
+        numpy_arr = fit
+        dataset_config = dataclasses.replace(dataset_config, clean_views=clean_fit)
+        # Do not even load outer Test during optimization. Validation uses the
+        # outer Train's clean rows and the train-side auxiliary capture, if needed.
+        test_numpy_arr = val if train_config.validation_every else fit
+        test_dataset_config = clean_cfg
+
     train_batch_provider, test_batch_provider = (
         multi_flow_context.build_batch_providers(
             numpy_arr,
@@ -391,9 +478,20 @@ def train(
             test_numpy_arr=test_numpy_arr,
             enabled=FLAGS.use_unlabeled,
             train_path=FLAGS.data_unlabeled_pcap_dir,
-            test_path=FLAGS.test_unlabeled_pcap_dir,
+            test_path=(
+                FLAGS.data_unlabeled_pcap_dir
+                if FLAGS.test_unlabeled_pcap_dir and train_config.validation_every
+                else ""
+            )
+            if dataset_config.pcap_train_fraction
+            else FLAGS.test_unlabeled_pcap_dir,
             train_label_map=FLAGS.unlabeled_pcap_label_map,
-            test_label_map=FLAGS.test_unlabeled_pcap_label_map,
+            test_label_map=FLAGS.unlabeled_pcap_label_map
+            if dataset_config.pcap_train_fraction
+            else FLAGS.test_unlabeled_pcap_label_map,
+            validation_fraction=FLAGS.pcap_val_fraction
+            if dataset_config.pcap_train_fraction and train_config.validation_every
+            else 0.0,
             pretrain_shared_feature=common_flags.PRETRAIN_SHARED_FEATURE.value,
         )
     )
@@ -509,6 +607,7 @@ def train(
                 train_config=train_config,
             )
         state = create_model(**_args)
+        state.run_signature = run_signature
 
         if model_config.use_variable_proto:
             state.vp_state = common_vp.VariableProtoState(

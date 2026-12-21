@@ -53,7 +53,7 @@ if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else inclu
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v5"
 for dataset in $DATASETS; do
   # Map LEXNet dataset IDs to HyperTor's actual raw PCAP directories
   case "$dataset" in
@@ -90,9 +90,10 @@ for dataset in $DATASETS; do
       extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
     fi
     for seed in $SEEDS; do
-      checkpoint="$RESULT_ROOT/$dataset/source/$aug/$split_tag/seed$seed/lexnet_source.pt"
+
       for shot in $SHOTS; do
         output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+        checkpoint="$output_dir/lexnet_source.pt"
         run_logged "$output_dir" "$PYTHON" "$HERE/lexnet_tor.py" \
           --lexnet-root "$LEXNET_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
           --dataset "$dataset" \

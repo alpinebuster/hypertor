@@ -678,8 +678,14 @@ def sample_episode(train_data, test_data, labels, n_way, k, q, rng):
                 f"Class {global_id} needs {k} train and {q} test flows; "
                 f"got {len(train_pool)} train and {len(test_pool)} test"
             )
-        si = rng.choice(len(train_pool), size=k, replace=False)
-        qi = rng.choice(len(test_pool), size=q, replace=False)
+        if train_data is test_data:
+            if len(test_pool) < k + q:
+                raise ValueError(f"Class {global_id}: need {k+q} disjoint flows")
+            indices = rng.choice(len(test_pool), size=k+q, replace=False)
+            si, qi = indices[:k], indices[k:]
+        else:
+            si = rng.choice(len(train_pool), size=k, replace=False)
+            qi = rng.choice(len(test_pool), size=q, replace=False)
 
         sx.append(train_pool[si])
         sy.extend([local] * k)
@@ -843,7 +849,10 @@ def run_episode(model, source, episode, args, device, group_fn):
     confusion = np.zeros((len(selected), len(selected)), dtype=np.int64)
     np.add.at(confusion, (truth_np, prediction_np), 1)
 
-    return accuracy, adapt_ms, query_ms, adapt_peak, query_peak, selected, confusion
+    with torch.no_grad():
+        support_pred = torch.cat([model(x) for x in xs.split(args.query_batch_size or len(xs))]).argmax(1)
+    support_acc = 100 * (support_pred == ys).float().mean().item()
+    return accuracy, adapt_ms, query_ms, adapt_peak, query_peak, selected, confusion, support_acc
 
 
 def summary(
@@ -910,6 +919,7 @@ def summary(
         test_support_augmented=False,
         test_query_augmented=False,
         augmentation_protocol="none_clean_support_clean_query_official_pretrained_checkpoint",
+        adaptation_validation=split_info.get("adaptation_validation"),
         episode_protocol=split_info.get(
             "episode_protocol", "train_support_test_query_flow_disjoint"
         ),
@@ -922,6 +932,8 @@ def summary(
         gpu_hours_scope=args.gpu_hours_scope,
         adaptation_gpu_hours=ft_gpu_h,
         accuracy_pct=float(arr[:, 0].mean()),
+        support_accuracy_pct=float(np.mean([r[7] for r in records])) if len(records[0]) > 7 else None,
+        support_minus_query_accuracy_pct=float(np.mean([r[7] for r in records]) - arr[:, 0].mean()) if len(records[0]) > 7 else None,
         episode_accuracy_std_pct=float(arr[:, 0].std(ddof=1)) if len(arr) > 1 else None,
         per_class_query_accuracy_pct=per_class_accuracy,
         per_class_query_count={
@@ -1036,6 +1048,28 @@ def evaluate(
     fingerprint,
     split_info,
 ):
+    from hypertor.core.baseline_validation import select_adaptation_steps
+    if not getattr(args, "legacy_train_support", False):
+        if any(len(test_data[c]) < args.k_shot + args.q_query for c in labels):
+            raise ValueError("Held-out Support/Query need K+Q Test flows per class")
+        split_info = dict(split_info, episode_protocol="heldout_support_query_flow_disjoint")
+        if args.val_episodes:
+            if any(len(train_data[c]) < args.k_shot + args.q_query for c in labels):
+                raise ValueError("Insufficient outer Train flows for adaptation validation")
+            import copy
+            def score(steps):
+                opts = copy.copy(args); opts.ft_steps = steps
+                acc = []
+                for i in range(args.val_episodes):
+                    rng = np.random.default_rng(np.random.SeedSequence([args.eval_seed, 371, i]))
+                    torch.manual_seed(args.seed + 371 + i)
+                    ep = sample_episode(train_data, train_data, labels, n_way, args.k_shot, args.q_query, rng)
+                    acc.append(run_episode(model, source, ep, opts, device, group_fn)[0])
+                return np.mean(acc)
+            selection = select_adaptation_steps(args, score)
+            args.ft_steps = selection["selected_ft_steps"]
+            split_info["adaptation_validation"] = selection
+        train_data = test_data
     records = []
     for i in range(-args.warmup, args.eval_episodes):
         # Independent per-episode seeds; warmup count cannot change measured episodes
@@ -1230,6 +1264,8 @@ def parser():
     )
     p.add_argument("--checkpoint-sha256", default=OFFICIAL_SHA)
     p.add_argument("--ft-steps", type=int, default=20)
+    p.add_argument("--val-episodes", type=int, default=16, help="Outer Train episodes for adaptation-step selection; 0 disables")
+    p.add_argument("--legacy-train-support", action="store_true", help="Use historical Train Support/Test Query protocol without selection")
     p.add_argument("--ft-lr", type=float, default=5e-4)
     p.add_argument(
         "--ft-batch-size",
@@ -1291,6 +1327,7 @@ def main():
             args.query_batch_size,
             args.samples_per_label,
             args.warmup,
+            args.val_episodes,
             args.seed,
             args.eval_seed,
             args.pcap_sampling_seed,
@@ -1355,7 +1392,7 @@ def main():
         if args.disjoint:
             logging.warning(
                 "--disjoint is deprecated and has no effect: Support/Query are "
-                "always sampled from separate Train/Test flow pools"
+                "always sampled from disjoint original Flow IDs"
             )
 
     device = torch.device(args.device)

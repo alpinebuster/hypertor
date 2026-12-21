@@ -203,6 +203,14 @@ class TaskGenerator:
                 pick += 1
             yield label, pick
 
+    def _sample_views(self, label, indices):
+        rows = self.data[label][indices]
+        clean = getattr(self.data_config, "clean_views", None)
+        if clean is not None:
+            mask = np.random.random(len(indices)) < 0.5
+            rows[mask] = clean[label][indices[mask]]
+        return rows
+
     def _samples_labels(
         self,
         label_generator: Callable[[], LabelGenerator],
@@ -218,7 +226,7 @@ class TaskGenerator:
                 size=num_samples,
                 replace=False,
             )
-            samples.append(sample[chosen, :, :])
+            samples.append(self._sample_views(label, chosen))
             chosen_labels = np.array([consecutive_label] * num_samples)
             remove_label = [(i < unlabeled) for i in range(num_samples)]
             # One additional class is reserved for "no label" class
@@ -260,7 +268,7 @@ class TaskGenerator:
                 for (samples, labels, classes), size, unlabeled in zip(
                     output, sizes, num_unlabeled_per_class
                 ):
-                    samples.append(self.data[label][indices[offset : offset + size]])
+                    samples.append(self._sample_views(label, indices[offset : offset + size]))
                     y = np.full(size, c)
                     y[:unlabeled] = self.num_labels
                     labels.append(y)

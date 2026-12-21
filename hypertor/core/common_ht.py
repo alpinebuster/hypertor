@@ -53,6 +53,8 @@ class DatasetConfig:
     # flow references before augmentation (same split for all TCP strategies).
     pcap_train_fraction: float = 0.0
     pcap_split_seed: int = 2026
+    # Optional aligned clean views; each row still denotes exactly one Flow.
+    clean_views: Optional[dict] = None
 
 
 @dataclasses.dataclass
@@ -181,6 +183,7 @@ class LayerwiseModelConfig(ModelConfig):
     # between the CNN generating the weights and CNN computing the final
     # predictions.
     separate_bn_vars: bool = False
+    support_conditioned_bn: bool = False
     train_heads: bool = False
     max_prob_remove_unlabeled: float = 0
     max_prob_remove_labeled: float = 0
