@@ -189,7 +189,7 @@ def get_inter_diff_by_stream(arr: List[float], coefs: float = 1.0) -> List[float
     return result.tolist()
 
 
-def get_sign(curr_flow, pkt_num_threshold: int = 30) -> list:
+def get_sign(curr_flow, pkt_num_threshold: int = 32) -> list:
     sign_pkt_list = []
 
     for idx, pkt in enumerate(curr_flow):
@@ -201,11 +201,11 @@ def get_sign(curr_flow, pkt_num_threshold: int = 30) -> list:
     return sign_pkt_list
 
 
-def get_sign_pktlength(curr_flow, pkt_num: int = 30) -> list:
+def get_sign_pktlength(curr_flow, pkt_num: int = 32) -> list:
     """Collects the lengths of packets from the current flow,
     indicating their direction with positive or negative values.
     It limits the number of packets processed to the specified pkt_num,
-    lexnet is set to 20, and tolnet is set to 30 by default.
+    lexnet is set to 20, and tolnet is set to 32 by default.
 
     Args:
         pkt_num (int, optional): Only the first pkt_num packets will be processed.
@@ -228,7 +228,7 @@ def get_sign_pktlength(curr_flow, pkt_num: int = 30) -> list:
 
 
 def get_sign_inter_iat(
-    curr_flow, pkt_num_threshold: int = 30
+    curr_flow, pkt_num_threshold: int = 32
 ) -> Tuple[List[float], List[float], List[float]]:
     pkts_up: List[float] = []
     pkts_down: List[float] = []
@@ -260,7 +260,7 @@ def get_sign_inter_iat(
 
 
 def get_sign_inter_payload_diff(
-    curr_flow, pkt_num_threshold: int = 30
+    curr_flow, pkt_num_threshold: int = 32
 ) -> Tuple[List[float], List[float], List[float]]:
     pkts_up: List[float] = []
     pkts_down: List[float] = []
@@ -289,7 +289,7 @@ def get_sign_inter_payload_diff(
     return pdiff_up, pdiff_down, pdiff_global
 
 
-def get_sign_flag(curr_flow, pkt_num_threshold: int = 30) -> list:
+def get_sign_flag(curr_flow, pkt_num_threshold: int = 32) -> list:
     sign_flag_list = []
 
     for idx, pkt in enumerate(curr_flow):
@@ -307,7 +307,7 @@ def get_sign_flag(curr_flow, pkt_num_threshold: int = 30) -> list:
     return sign_flag_list
 
 
-def replenish_list(_list: list, target_len: int = 30) -> list:
+def replenish_list(_list: list, target_len: int = 32) -> list:
     (
         _list.extend([float("inf")] * (target_len - len(_list)))
         if len(_list) < target_len

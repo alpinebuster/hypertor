@@ -94,6 +94,7 @@ def test_simulate(simulator: TCPSequenceSimulator):
 def test_tcp_augmentation_defaults_are_conservative_and_single_seed():
     config = TCPAugmentationConfig()
     assert config.simulation_seeds == (2026, 2026)
+    assert config.target_seq_len == 32
     assert config.max_rate == pytest.approx(0.05)
     assert config.anomaly_probability == pytest.approx(0.01)
 

@@ -4,6 +4,6 @@
 ./scripts/eval-darkflow_1shot.sh --samples_transformer=35 --samples_cnn=70 --eval_batch_size=210 --num_labels=7 \
   --train_dataset='cicdarknet:0-6' --test_dataset='cicdarknet:0-6' --eval_datasets='cicdarknet' \
   --use_variable_proto \
-  --use_darkflow --flows_shape=3,30 --shared_input_dim=3 \
+  --use_darkflow --flows_shape=3,32 --shared_input_dim=3 \
   --newold_flows=1 \
   --gpus=0 $@

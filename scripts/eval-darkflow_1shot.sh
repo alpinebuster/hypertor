@@ -19,8 +19,8 @@ python -m hypertor.evaluate --num_layerwise_features=8 --default_num_channels=8 
   --test_smooth_probability=0.0 --test_negate_probability=0.0 \
   --warmup_steps=0 --use_variable_proto --number_of_trained_cnn_layers=0 \
   --push_start=7500 --push_warmup_steps=3000 --push_last_steps=2000 \
-  --use_darkflow --flows_shape=3,30 --shared_input_dim=3 \
+  --use_darkflow --flows_shape=3,32 --shared_input_dim=3 \
   --newold_flows=1 \
   --nosimulate_nagle --nosimulate_packet_shift --nosimulate_packet_loss \
-  --tcpsim_target_seq_len=30 --simulation_seeds=2026,2026 --simulation_samples_perclass=6 \
+  --tcpsim_target_seq_len=32 --simulation_seeds=2026,2026 --simulation_samples_perclass=6 \
   --gpus=1 $@

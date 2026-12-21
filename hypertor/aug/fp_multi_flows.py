@@ -417,7 +417,7 @@ def build_sim_flags(sim_name: str):
 # %% [markdown]
 #
 # 1) Single Flow
-#    * Len 30 -> raw, aug(nagle, shift, loss, all)
+#    * Len 32 -> raw, aug(nagle, shift, loss, all)
 #    * Len 60 -> raw, aug(nagle, shift, loss, all)
 #    * Len 90 -> raw, aug(nagle, shift, loss, all)
 # 2) 3 Flow
@@ -476,7 +476,7 @@ def _exp_sc_darknet(aug_config: "tcp_aug.TCPAugmentationConfig", ratio):
     )
 
 
-# flows: [1], sim: [none, nagle, shift, loss, all], seq_len: [30, 60, 90]
+# flows: [1], sim: [none, nagle, shift, loss, all], seq_len: [32, 60, 90]
 def run_sc_exp(num_flows, sim_name, seq_len, ratio, maxrate, seed=2026):
     sim_flags = build_sim_flags(sim_name)
 
@@ -501,7 +501,7 @@ def exp_sc_flows(ratio, maxrate, seed=2026):
     else:
         flows = [1, 3, 6, 9]
     sims = ["none", "nagle", "shift", "loss", "all"]
-    seq_lens = [30, 60, 90]
+    seq_lens = [32, 60, 90]
 
     run_sc_exp_partial = functools.partial(
         run_sc_exp,

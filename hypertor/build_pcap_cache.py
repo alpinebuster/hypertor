@@ -91,8 +91,8 @@ if __name__ == "__main__":
         --pcap_label_map=./label_map.json \
         --samples_per_label=100 \
         --newold_flows=1 \
-        --flows_shape=15,30 \
-        --tcpsim_target_seq_len=30 \
+        --flows_shape=15,32 \
+        --tcpsim_target_seq_len=32 \
         --drop_seq_len=5 \
         --nosimulate_nagle \
         --nosimulate_packet_shift \

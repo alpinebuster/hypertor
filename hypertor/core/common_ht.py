@@ -69,7 +69,7 @@ class ModelConfig:
     embedding_dim: int = 8
 
     # Samples
-    flows_shape: tuple[int, int] = (3, 30)
+    flows_shape: tuple[int, int] = (3, 32)
     # samples_per_label = num_transformer_samples // self.num_labels
     num_transformer_samples: int = 32
     num_cnn_samples: int = 128

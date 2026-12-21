@@ -1049,7 +1049,7 @@ def parser():
         help="Allow a common smaller Q for Fit/Validation/Test when original flows are insufficient; K and outer split stay fixed.",
     )
     p.add_argument("--height", type=int, default=3)
-    p.add_argument("--seq-len", type=int, default=30)
+    p.add_argument("--seq-len", type=int, default=32)
     p.add_argument("--full-aug", choices=AUGS[1:], default="SimAll")
     p.add_argument("--full-u", type=int, choices=US, default=3)
     p.add_argument("--train-steps", type=int, default=60000)

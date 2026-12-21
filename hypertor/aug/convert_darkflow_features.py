@@ -44,7 +44,7 @@ def log_min_max_normalize_np(arr: np.ndarray):
 
 def df_to_normalized_numpy(
     df: pd.DataFrame,
-    target_len: int = 30,
+    target_len: int = 32,
     drop_len: int = 3,
 ) -> tuple[np.ndarray, list[str]]:
     # NOT perform norm on 'pkt_usec_seq' & 'pkt_len_seq' for data augmentation
@@ -77,7 +77,7 @@ def df_to_normalized_numpy(
     num_features = len(all_cols)
     X = np.zeros((num_samples, num_features, target_len), dtype=np.float32)
 
-    def _fit_list(_list: list, _target_len: int = 30) -> list:
+    def _fit_list(_list: list, _target_len: int = 32) -> list:
         if len(_list) < _target_len:
             _list.extend([0] * (_target_len - len(_list)))
         else:

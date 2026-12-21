@@ -941,7 +941,7 @@ def parser():
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--shuffle-labels-seed", type=int, default=0)
     p.add_argument("--height", type=int, default=3)
-    p.add_argument("--seq-len", type=int, default=30)
+    p.add_argument("--seq-len", type=int, default=32)
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=100)
     p.add_argument("--tcp-aug", action="store_true")
@@ -1029,7 +1029,7 @@ def smoke_test(args, reference=False):
     seed_all(7)
 
     args.inner_steps = args.test_inner_steps = 2
-    args.height, args.seq_len = 3, 30
+    args.height, args.seq_len = 3, 32
     args.num_features = 672
     args.channels = 8
     args.num_stages = 2
@@ -1057,9 +1057,9 @@ def smoke_test(args, reference=False):
 
         def episodes():
             return (
-                torch.randn(n * 2, 1, 3, 30),
+                torch.randn(n * 2, 1, 3, 32),
                 torch.arange(n).repeat(2),
-                torch.randn(n * 3, 1, 3, 30),
+                torch.randn(n * 3, 1, 3, 32),
                 torch.arange(n).repeat(3),
             )
 

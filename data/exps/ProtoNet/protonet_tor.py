@@ -737,7 +737,7 @@ def parser():
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--shuffle-labels-seed", type=int, default=0)
     p.add_argument("--height", type=int, default=3)
-    p.add_argument("--seq-len", type=int, default=30)
+    p.add_argument("--seq-len", type=int, default=32)
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=100)
     p.add_argument("--tcp-aug", action="store_true")
@@ -828,9 +828,9 @@ def smoke_test():
     assert count == 74880
     opt = torch.optim.Adam(net.parameters(), lr=0.001)
     for n in (7, 8):
-        xs = torch.randn(n * 5, 1, 3, 30)
+        xs = torch.randn(n * 5, 1, 3, 32)
         ys = torch.arange(n).repeat(5)
-        xq = torch.randn(n * 15, 1, 3, 30)
+        xq = torch.randn(n * 15, 1, 3, 32)
         yq = torch.arange(n).repeat(15)
         before = [p.detach().clone() for p in net.parameters()]
         loss, acc = meta_step(net, opt, tuple(x.unsqueeze(0) for x in (xs, ys, xq, yq)))

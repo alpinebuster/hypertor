@@ -147,7 +147,7 @@ for dataset in $DATASETS; do
           --split-seed "$SPLIT_SEED" \
           --clean-test \
           --height 3 \
-          --seq-len 30 \
+          --seq-len 32 \
           --k-shot "$shot" \
           --q-query "$Q_QUERY" \
           --samples-per-label "$SAMPLES_PER_LABEL" \

@@ -55,7 +55,7 @@ class TCPAugmentationConfig:
     anomaly_probability: float = 0.01
     loc: float = 6e-06  # 6 μs
     scale: float = 0.012  # 12 ms
-    target_seq_len: int = 100
+    target_seq_len: int = 32
     drop_seq_len: int = 5
     num_newold_flows: int = 1
     # Inclusive pool of deterministic simulator seeds. The cache builder picks
@@ -434,7 +434,7 @@ if __name__ == "__main__":
         # "simulate_packet_duplication": True,
         "max_rate": 0.404,
         "max_rtt": 0.011,
-        "target_seq_len": 30,
+        "target_seq_len": 32,
     }
     config = TCPAugmentationConfig(seed=None, **args)  # type: ignore
     simulator = TCPSequenceSimulator(config, features)

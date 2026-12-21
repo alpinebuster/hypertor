@@ -33,7 +33,7 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_integer(
     "tcpsim_target_seq_len",
-    30,
+    32,
     "Number of packets selected per TCP flow for sequence modeling.",
 )
 flags.DEFINE_integer(
