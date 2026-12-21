@@ -20,56 +20,54 @@ We design a hypernetwork that generates task-conditioned CNN parameters from a s
 
 ## Getting Started
 
-The model is trained end-to-end:
-
 ```txt
-   ┌───────────────────────────┐
-   │ (a) Generate a batch of   │
-   │     samples for a new     │<─┐
-   │         episode           │  │
-   └─────────────┬─────────────┘  │
-                 │                │
-                 ▼                │
-   ┌───────────────────────────┐  │
-   │ (b) Pass support samples  │  │
-   │      to Transformer →     │  │
-   │   Transformer generates   │  │
-   │      `CNN + VP + PL`      │  │
-   └─────────────┬─────────────┘  │
-                 │                │
-                 ▼                │
-   ┌───────────────────────────┐  │
-   │ (c) Pass query samples    │  │
-   │    through **generated    |  |    Update Variable Prototypes
-   |       target model**      │  │ (VP & its associated Transformer)
-   │     and compute loss →    │──┘
-   │      Backprop to train    │
-   │        Transformer        |
-   │             ↓             |
-   | Small-batch updates to PL |
-   |   within the push cycle   |
-   └───────────────────────────┘
-                 │
-                 ▼
-```
-
-### Tor
-
-```sh
-sudo apt install tor obfs4proxy
-
-# Expired example:
-# 
-#   UseBridges 1
-#   ClientTransportPlugin obfs4 exec /usr/bin/obfs4proxy managed
-#   Bridge obfs4 57.128.68.206:12069 3D31D10FFF77231A352CA982BD373ED9235FD769 cert=xPPp3sNp0xVeoxF+SL7ixf7cefyotL7eBCgPctKyqosvDZMKD2TvvEccUcR5IFkJyM4qFQ iat-mode=0
-#   Bridge obfs4 91.134.80.41:59987 ACBB6AD034A3C0712265F1BFEC9F27D33B7EFC20 cert=GjxluYzjUz3H1aPRnwncHk46UYhFXvWjn4SA1wwFTfIAFVuBsfsvuZA5KlUi4obxcSaeIQ iat-mode=0
-# 
-sudo vi /etc/tor/torrc
-
-sudo systemctl enable tor
-sudo systemctl restart tor
-sudo journalctl -e -f -u tor@default
+   ┌───────────────────────────────┐
+   │ (a) Generate a Few-Shot       │
+   │     Episode (Support + Query) │
+   └───────────────┬───────────────┘
+                   │
+          ┌────────┴──────────────┐
+          ▼                       ▼
+   ┌──────────────────┐  ┌─────────────────┐
+   │ Extract Handshake│  │ Encode Labeled  │
+   │ Fingerprints     │  │ Support Samples │
+   └────────┬─────────┘  └─────────┬───────┘
+            ▼                      │
+   ┌─────────────────┐             │
+   │ Fingerprint-    │             │
+   │ Guided Retrieval│             │
+   │ of Unlabeled    │             │
+   │ Auxiliary Flows │             │
+   └────────┬────────┘             │
+            ▼                      ▼
+   ┌─────────────────┐  ┌─────────────────┐
+   │ Unlabeled       │  │ Labeled Support │
+   │ Context Tokens  │  │ Tokens          │
+   └────────┬────────┘  └──────────┬──────┘
+            └──────────┬───────────┘
+                       ▼
+   ┌───────────────────────────────┐
+   │ (b) Transformer-Based         │
+   │     Hypernetwork              │
+   │     Context-Aware Attention   │
+   │     Generates CNN + VP + PL   │
+   └───────────────┬───────────────┘
+                   │
+                   ▼
+   ┌───────────────────────────────┐
+   │ (c) Pass Query Samples through│
+   │     Generated Target Model    │
+   │     and Compute Query Loss    │
+   └───────────────┬───────────────┘
+                   │
+                   ▼
+   ┌───────────────────────────────┐
+   │ Backpropagate to Update       │
+   │ Transformer and VP            │
+   │                               │
+   │ Small-Batch PL Updates        │
+   │ within the Push Cycle         │
+   └───────────────────────────────┘
 ```
 
 ### Running Examples
