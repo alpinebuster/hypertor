@@ -1,9 +1,7 @@
-#
-# sudo docker run --rm --runtime=nvidia --gpus all nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04 nvidia-smi
-# 
-# docker compose build --progress=plain
-# docker compose up -d
-# docker exec -it hypertor bash
+# Usage:
+#   docker run --rm --runtime=nvidia --gpus all nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04 nvidia-smi
+#   docker compose build --progress=plain
+#   docker exec -it hypertor bash
 #
 services:
   hypertor:
