@@ -22,6 +22,19 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hypertor.core import baseline_validation as validation
+from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
+from hypertor.core.baseline_validation import add_validation_flags
+from hypertor.core.flow_episodes import sample_disjoint_flow_episode
+from hypertor.core.episode_capacity import count_for_class
+from hypertor.core.episode_capacity import required_test_flows
+from hypertor.aug.tcp import tor
+from hypertor.aug.tcp.tor import TCPSequenceSimulator
+from hypertor.core import pcap_cache as pc
+from hypertor.core.common_ht import DatasetConfig
+from hypertor.core.episode_capacity import rebalance_split_counts
+from hypertor.aug.tcp.tor import TCPAugmentationConfig
+
 
 def seed_all(seed):
     random.seed(seed)
@@ -109,8 +122,6 @@ def parse_labels(text):
 
 def build_tcp_augmentation(args, enabled):
     """Build HyperTor's TCP simulator config for one already-split flow pool."""
-    from hypertor.aug.tcp.tor import TCPAugmentationConfig
-
     opts = dict(
         simulate_nagle=enabled and args.nagle,
         simulate_packet_shift=enabled and args.shift,
@@ -138,7 +149,6 @@ def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0
     """Deterministically split per class, moving only a Test-capacity shortfall."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
-    from hypertor.core.episode_capacity import rebalance_split_counts
 
     train_refs, test_refs, stats = {}, {}, {}
     for label, refs in sorted(selected.items()):
@@ -297,11 +307,6 @@ def load_split_data(args):
     ProtoNet-specific NumPy cache is built only after splitting original flow
     references, so TCP augmentation views cannot cross the train/test boundary.
     """
-    from hypertor.aug.tcp import tor
-    from hypertor.aug.tcp.tor import TCPSequenceSimulator
-    from hypertor.core import pcap_cache as pc
-    from hypertor.core.common_ht import DatasetConfig
-
     root = Path(args.data_pcap_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"PCAP directory does not exist: {root}")
@@ -345,10 +350,10 @@ def load_split_data(args):
     if pc._inventory(root, options) != records:
         raise RuntimeError("PCAP inventory changed during raw-cache extraction")
 
-    from hypertor.core.episode_capacity import required_test_flows
-
     min_test_flows = required_test_flows(
-        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+        args.k_shot,
+        args.q_query,
+        adaptive_k=getattr(args, "adaptive_query", False),
     )
     train_selected, test_selected, split_stats = split_flow_references(
         selected, args.train_fraction, args.split_seed, min_test_flows
@@ -362,7 +367,6 @@ def load_split_data(args):
         simulator_hash = pc._file_sha256(Path(tor.__file__))
     except OSError:
         simulator_hash = "unavailable"
-    from hypertor.core import baseline_validation as validation
 
     signature = {
         "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
@@ -548,8 +552,6 @@ def load_split_data(args):
 
 class Episodes:
     def __init__(self, cfg, data, labels, n_way, k, q, shape, groups=None):
-        from hypertor.core.flow_episodes import sample_disjoint_flow_episode
-
         self.n_way, self.k, self.q = n_way, k, q
         labels = sorted(data) if labels is None else labels
         if not 2 <= n_way <= len(labels) <= 8:
@@ -564,11 +566,14 @@ class Episodes:
                 if groups is not None and c in groups
                 else len(data[c])
             )
-            if group_count < k + q:
+            k_class = count_for_class(k, c)
+            q_class = count_for_class(q, c)
+            if group_count < k_class + q_class:
                 raise ValueError(
                     f"Class {c}: only {group_count} independent source Flows; "
-                    f"disjoint {k}-shot/{q}-query episodes require {k + q}. "
-                    "Increase --samples-per-label or lower --train-fraction."
+                    f"disjoint {k_class}-shot/{q_class}-query episodes require "
+                    f"{k_class + q_class}. Increase --samples-per-label or lower "
+                    "--train-fraction."
                 )
         self.data = data
         self.groups = groups
@@ -585,13 +590,11 @@ class Episodes:
             self.q,
             self.groups,
         )
-        for y, count in ((ys, self.k), (yq, self.q)):
-            if y.ndim != 1 or not torch.equal(
-                torch.bincount(y, minlength=self.n_way),
-                torch.full((self.n_way,), count, dtype=torch.long),
-            ):
+        for y in (ys, yq):
+            counts = torch.bincount(y, minlength=self.n_way)
+            if y.ndim != 1 or counts.numel() != self.n_way or torch.any(counts < 1):
                 raise ValueError(
-                    "TaskGenerator must return balanced episode-local labels 0..N-1"
+                    "Every selected episode class must have at least one Support and Query sample"
                 )
 
         return xs, ys, xq, yq
@@ -599,15 +602,20 @@ class Episodes:
 
 def meta_step(net, optimizer, batch):
     optimizer.zero_grad(set_to_none=True)
+    if len(batch) == 4 and all(torch.is_tensor(item) for item in batch):
+        tasks = list(zip(*batch))
+    else:
+        tasks = batch
+        
     loss, acc = 0.0, 0.0
     # Same task-wise accumulation and number of episodes per update as MAML
-    for xs, ys, xq, yq in zip(*batch):
+    for xs, ys, xq, yq in tasks:
         net.process_support_set(xs, ys)
         logits = net(xq)
         l = F.cross_entropy(logits, yq)
-        (l / len(batch[0])).backward()
-        loss = loss + l.detach() / len(batch[0])
-        acc = acc + (logits.detach().argmax(-1) == yq).float().mean() / len(batch[0])
+        (l / len(tasks)).backward()
+        loss = loss + l.detach() / len(tasks)
+        acc = acc + (logits.detach().argmax(-1) == yq).float().mean() / len(tasks)
         clear_episode(net)
 
     optimizer.step()
@@ -621,10 +629,8 @@ def train(net, episodes, args, device, selector=None):
     reset_peak(device)
     t0 = time.perf_counter()
     for step in range(1, args.train_steps + 1):
-        batch = tuple(
-            torch.stack(z) for z in zip(*(episodes() for _ in range(args.task_num)))
-        )
-        batch = to_device(batch, device)
+        # Variable classwise K/Q can produce different task tensor lengths.
+        batch = [to_device(episodes(), device) for _ in range(args.task_num)]
         loss, acc = meta_step(net, opt, batch)
         if step == 1 or step % args.log_every == 0 or step == args.train_steps:
             print(
@@ -785,7 +791,6 @@ def parser():
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--eval-only-checkpoint")
-    from hypertor.core.baseline_validation import add_validation_flags
 
     add_validation_flags(p)
 
@@ -956,9 +961,6 @@ def main():
     te = sorted(data_test) if test_labels is None else test_labels
     n = args.n_way if args.n_way is not None else min(len(tr), len(te))
     shape = (args.height, args.seq_len)
-    from hypertor.core import baseline_validation as validation
-
-    from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
 
     apply_adaptive_query(
         args,
@@ -968,6 +970,14 @@ def main():
     )
     if min(args.val_every, args.val_episodes, args.val_patience) < 1:
         raise ValueError("Validation intervals, episodes and patience must be positive")
+    k_by_class = args.k_shot_by_class or args.k_shot
+    q_by_class = args.q_query_by_class or args.q_query
+    required_by_class = {
+        c: (k_by_class[c] + q_by_class[c])
+        if isinstance(k_by_class, dict) and isinstance(q_by_class, dict)
+        else args.k_shot + args.q_query
+        for c in tr
+    }
     fit, fit_groups, clean_fit, clean_groups, val, val_groups = (
         validation.partition_training(
             data_train,
@@ -975,17 +985,17 @@ def main():
             tr,
             args.val_fraction,
             args.split_seed,
-            args.k_shot + args.q_query,
+            required_by_class,
         )
     )
     train_ep = Episodes(
-        cfg_train, fit, tr, n, args.k_shot, args.q_query, shape, fit_groups
+        cfg_train, fit, tr, n, k_by_class, q_by_class, shape, fit_groups
     )
     clean_train_ep = Episodes(
-        cfg_test, clean_fit, tr, n, args.k_shot, args.q_query, shape, clean_groups
+        cfg_test, clean_fit, tr, n, k_by_class, q_by_class, shape, clean_groups
     )
     val_ep = (
-        Episodes(cfg_test, val, tr, n, args.k_shot, args.q_query, shape, val_groups)
+        Episodes(cfg_test, val, tr, n, k_by_class, q_by_class, shape, val_groups)
         if args.val_fraction
         else None
     )
@@ -1001,7 +1011,7 @@ def main():
         flush=True,
     )
     test_ep = Episodes(
-        cfg_test, data_test, te, n, args.k_shot, args.q_query, shape, groups_test
+        cfg_test, data_test, te, n, k_by_class, q_by_class, shape, groups_test
     )
     print(
         "train array counts:",

@@ -1865,7 +1865,7 @@ def load_unlabeled_pcap_dataset(
 
 
 def validate_episode(data_config, model_config, data) -> None:
-    """Readable errors instead of `np.random.choice/KeyError` for unavailable labels."""
+    """Readable errors for unavailable labels and per-class episode capacity."""
     if UNLABELED_ID in data:
         raise ValueError("Unlabeled flows must not enter the labeled episode pool")
     labels = data_config.use_label_subset
@@ -1884,10 +1884,31 @@ def validate_episode(data_config, model_config, data) -> None:
             "Episode labels must be unique, and num_labels must not exceed the selected class count"
         )
 
+    support_map = getattr(data_config, "pcap_support_per_class", None)
+    query_map = getattr(data_config, "pcap_query_per_class", None)
+    if support_map is not None or query_map is not None:
+        if support_map is None or query_map is None:
+            raise ValueError("Adaptive PCAP episodes need both per-class Support and Query maps")
+        small = {}
+        for label in labels:
+            support = int(support_map.get(label, support_map.get(str(label), 0)))
+            query = int(query_map.get(label, query_map.get(str(label), 0)))
+            if support < 1 or query < 1:
+                raise ValueError(
+                    f"class {label}: adaptive Support/Query counts must both be positive"
+                )
+            required = support + query
+            if len(data[label]) < required:
+                small[label] = {"available": len(data[label]), "required": required}
+        if small:
+            raise ValueError(
+                f"Per-class PCAP episode pools are too small: {small}; "
+                "Support/Query overlap and replacement are disabled."
+            )
+        return
+
     sizes = [model_config.num_transformer_samples, model_config.num_cnn_samples]
-    if not data_config.balanced_batches or getattr(
-        data_config, "pcap_train_fraction", 0
-    ):
+    if not data_config.balanced_batches or getattr(data_config, "pcap_train_fraction", 0):
         sizes = [sum(sizes)]
     required = max(
         (size + model_config.num_labels - 1) // model_config.num_labels

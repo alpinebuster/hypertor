@@ -1,6 +1,7 @@
 """Official NetMamba+ `fuse3_mamba` few-shot fine-tuning from a paired NPZ cache."""
 
 import argparse, csv, hashlib, json, math, random, sys, time
+import copy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,11 @@ import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from hypertor.core.episode_capacity import count_for_class
+from hypertor.core.episode_capacity import apply_adaptive_query
+from hypertor.core.episode_capacity import required_test_flows
 
 
 def sha(path):
@@ -141,23 +147,22 @@ def load_data(path, pool="test"):
 
 def make_episode(data, labels, n, k, q, rng, disjoint=True):
     classes = rng.choice(labels, n, replace=False)
-    si = []
-    qi = []
-    sy = []
-    qy = []
+    si, qi, sy, qy = [], [], [], []
     for local, c in enumerate(classes):
+        k_class = count_for_class(k, int(c))
+        q_class = count_for_class(q, int(c))
         pool = np.flatnonzero(data["labels"] == c)
         if disjoint:
-            inds = rng.choice(pool, k + q, replace=False)
-            a, b = inds[:k], inds[k:]
+            inds = rng.choice(pool, k_class + q_class, replace=False)
+            a, b = inds[:k_class], inds[k_class:]
         else:
-            a = rng.choice(pool, k, replace=False)
-            b = rng.choice(pool, q, replace=False)
+            a = rng.choice(pool, k_class, replace=False)
+            b = rng.choice(pool, q_class, replace=False)
 
         si.extend(a)
         qi.extend(b)
-        sy.extend([local] * k)
-        qy.extend([local] * q)
+        sy.extend([local] * k_class)
+        qy.extend([local] * q_class)
 
     s = rng.permutation(len(si))
     qperm = rng.permutation(len(qi))
@@ -437,14 +442,22 @@ def evaluate(data, args, model, groups, device):
 
     # NetMamba+ uses a held-out Support/Query pool. Source Flow IDs must be
     # disjoint even when Support views are augmented.
-    required = args.k_shot + args.q_query
-    small = {
-        c: int(np.sum(data["labels"] == c))
+    k_by_class = getattr(args, "k_shot_by_class", None) or args.k_shot
+    q_by_class = getattr(args, "q_query_by_class", None) or args.q_query
+    required_by_class = {
+        c: count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
         for c in labels
-        if np.sum(data["labels"] == c) < required
+    }
+    small = {
+        c: {
+            "available": int(np.sum(data["labels"] == c)),
+            "required": required_by_class[c],
+        }
+        for c in labels
+        if np.sum(data["labels"] == c) < required_by_class[c]
     }
     if small:
-        raise ValueError(f"Need {required} base flows per class; insufficient {small}")
+        raise ValueError(f"Insufficient classwise base-flow capacity: {small}")
     if args.tcp_aug and data["aug_sizes"].shape[1] == 0:
         raise ValueError("--tcp-aug requires --aug-variants >= 1 in the prepared cache")
     if not args.disjoint:
@@ -464,7 +477,7 @@ def evaluate(data, args, model, groups, device):
                 np.random.SeedSequence([args.eval_seed, phase, idx])
             )
             si, sy, qi, qy, classes = make_episode(
-                data, labels, n, args.k_shot, args.q_query, rng, args.disjoint
+                data, labels, n, k_by_class, q_by_class, rng, args.disjoint
             )
             seed = int(
                 np.random.SeedSequence([args.seed, phase, idx]).generate_state(1)[0]
@@ -517,10 +530,32 @@ def evaluate(data, args, model, groups, device):
         n_way=n,
         k_shot=args.k_shot,
         q_query=args.q_query,
+        requested_k_shot=(getattr(args, "episode_plan", None) or {}).get(
+            "requested_k_shot", args.k_shot
+        ),
+        effective_k_shot=(
+            min(args.k_shot_by_class.values())
+            if getattr(args, "k_shot_by_class", None)
+            else args.k_shot
+        ),
+        k_shot_by_class=(
+            {str(k): int(v) for k, v in args.k_shot_by_class.items()}
+            if getattr(args, "k_shot_by_class", None)
+            else None
+        ),
         requested_q_query=(getattr(args, "episode_plan", None) or {}).get(
             "requested_q_query", args.q_query
         ),
-        effective_q_query=args.q_query,
+        effective_q_query=(
+            min(args.q_query_by_class.values())
+            if getattr(args, "q_query_by_class", None)
+            else args.q_query
+        ),
+        q_query_by_class=(
+            {str(k): int(v) for k, v in args.q_query_by_class.items()}
+            if getattr(args, "q_query_by_class", None)
+            else None
+        ),
         episode_plan=getattr(args, "episode_plan", None),
         tcp_aug=bool(args.tcp_aug),
         train_tcp_aug=None,  # external official checkpoint; pretraining augmentation is unknown here
@@ -639,7 +674,7 @@ def main():
         "--capacity-val-fraction",
         type=float,
         default=0.25,
-        help="Shared adaptive-Q capacity policy; pretrained adaptation validation still uses outer Train.",
+        help="Fractional Train-capacity reserve used by the per-class adaptive K/Q planner; adaptation validation uses a separate Train cache.",
     )
     p.add_argument("--val-episodes", type=int, default=16)
     p.add_argument(
@@ -653,7 +688,11 @@ def main():
     p.add_argument("--labels")
     p.add_argument("--n-way", type=int)
     p.add_argument("--k-shot", type=int, default=10)
-    p.add_argument("--adaptive-query", action="store_true")
+    p.add_argument(
+        "--adaptive-query",
+        action="store_true",
+        help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
+    )
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument(
         "--disjoint",
@@ -806,13 +845,13 @@ def main():
         raise ValueError("cache train_fraction mismatch")
     if a.split_seed is not None and a.split_seed != data["meta"]["split_seed"]:
         raise ValueError("cache split_seed mismatch")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    from hypertor.core.episode_capacity import required_test_flows
 
-    expected_min_test = required_test_flows(a.k_shot, a.q_query, a.adaptive_query)
+    expected_min_test = required_test_flows(
+        a.k_shot, a.q_query, adaptive_k=a.adaptive_query
+    )
     if data["meta"].get("minimum_test_flows") != expected_min_test:
         raise ValueError(
-            "cache minimum Test capacity does not match K/Q/adaptive-query; "
+            "cache minimum Test capacity does not match adaptive K/Q mode; "
             "rerun prepare_netmambaplus_tor.py for this shot setting"
         )
 
@@ -824,9 +863,6 @@ def main():
         raise ValueError("invalid labels / n-way")
 
     if a.adaptive_query:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-        from hypertor.core.episode_capacity import apply_adaptive_query
-
         manifest = data["meta"]["split_manifest"]
         if a.train_fraction is None:
             a.train_fraction = data["meta"]["train_fraction"]
@@ -855,10 +891,17 @@ def main():
         for key in ("dataset", "size_key", "aug_variants", "byte_debias", "tcp_config"):
             if val["meta"][key] != data["meta"][key]:
                 raise ValueError(f"Validation cache representation mismatch: {key}")
-        if any(np.sum(val["labels"] == c) < a.k_shot + a.q_query for c in labels):
-            raise ValueError("Insufficient outer Train flows for adaptation validation")
-        # Keep this adapter independent of the HyperTor Python environment.
-        import copy
+
+        k_by_class = getattr(a, "k_shot_by_class", None) or a.k_shot
+        q_by_class = getattr(a, "q_query_by_class", None) or a.q_query
+        if any(
+            np.sum(val["labels"] == c)
+            < count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
+            for c in labels
+        ):
+            raise ValueError(
+                "Insufficient outer Train flows for classwise adaptation validation"
+            )
 
         initial = {k: v.detach().clone() for k, v in model.state_dict().items()}
         scores = []
@@ -873,7 +916,7 @@ def main():
                     np.random.SeedSequence([a.eval_seed, 371, i])
                 )
                 si, sy, qi, qy, _ = make_episode(
-                    val, labels, n, a.k_shot, a.q_query, rng
+                    val, labels, n, k_by_class, q_by_class, rng
                 )
                 seed_all(a.seed + 371 + i)
                 row = run_episode(
@@ -886,7 +929,9 @@ def main():
                     device,
                 )
                 acc.append(row["accuracy_pct"])
+
             scores.append(dict(steps=steps, accuracy_pct=float(np.mean(acc))))
+
         if not all(np.isfinite(row["accuracy_pct"]) for row in scores):
             raise FloatingPointError("Non-finite validation accuracy")
         best = max(scores, key=lambda row: (row["accuracy_pct"], -row["steps"]))
@@ -897,6 +942,7 @@ def main():
         )
         a.ft_steps = best["steps"]
         model.load_state_dict(initial, strict=True)
+
     evaluate(data, a, model, groups, device)
 
 

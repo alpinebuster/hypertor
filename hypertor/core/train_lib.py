@@ -252,7 +252,7 @@ def _make_dataset_helper_unbalanced(
 
 def _make_dataset_helper_balanced(
     numpy_arr: dict[int, np.ndarray],
-    batch_sizes: list[int],
+    batch_sizes: list[int | dict[int, int]],
     num_unlabeled_per_class: list[int],
     flows_shape,
     num_labels: int,
@@ -361,7 +361,14 @@ def _make_dataset_balanced(
     Returns:
       `DatasetSamples` structure containing Transformer and CNN samples.
     """
-    batch_sizes = [model_config.num_transformer_samples, model_config.num_cnn_samples]
+    batch_sizes = [
+        data_config.pcap_support_per_class
+        if data_config.pcap_support_per_class is not None
+        else model_config.num_transformer_samples,
+        data_config.pcap_query_per_class
+        if data_config.pcap_query_per_class is not None
+        else model_config.num_cnn_samples,
+    ]
     # Removing labels only from the Transformer batch.
     num_unlabeled_per_class = [data_config.num_unlabeled_per_class, 0]
 

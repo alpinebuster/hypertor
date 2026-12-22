@@ -56,6 +56,10 @@ class DatasetConfig:
     # Minimum outer-Test original flows reserved by the split. Zero keeps the
     # legacy ratio-only split; positive values move only the shortfall from Train.
     pcap_min_test_flows: int = 0
+    # Optional per-global-class labeled Support/Query counts for adaptive PCAP
+    # episodes. When present, these override the legacy balanced scalar batch sizes.
+    pcap_support_per_class: Optional[dict[int, int]] = None
+    pcap_query_per_class: Optional[dict[int, int]] = None
     # Optional aligned clean views; each row still denotes exactly one Flow.
     clean_views: Optional[dict] = None
 

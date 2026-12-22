@@ -25,6 +25,19 @@ from scipy.stats import kurtosis
 
 from utils.model_loading import load_model
 
+from hypertor.core.episode_capacity import (
+    apply_adaptive_query,
+    count_for_class,
+    rebalance_split_counts,
+    required_test_flows,
+    query_metadata,
+)
+from hypertor.core.baseline_validation import validation_indices
+from hypertor.aug.tcp import tor
+from hypertor.core import pcap_cache as pc
+from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
+
+
 T = 20
 C = 32
 COEFS = dict(crs_ent=1.0, clst=0.8, sep=-0.08, reg_protos=1e-3, reg_last=1e-4)
@@ -64,8 +77,6 @@ def signed_sizes(raw):
 
 def _flow_split_indices(count, label, train_fraction, seed, min_test_flows=0):
     """Deterministic split with the minimum required Test capacity."""
-    from hypertor.core.episode_capacity import rebalance_split_counts
-
     if count < 2:
         raise ValueError(f"class {label} needs at least two flows for train/test split")
     n_train, n_test, _ = rebalance_split_counts(
@@ -81,10 +92,6 @@ def load_pool(args, augment):
 
     Train/test partitioning happens later on these extracted original flows.
     """
-    from hypertor.aug.tcp import tor
-    from hypertor.core import pcap_cache as pc
-    from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
-
     root = Path(args.data_pcap_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(root)
@@ -123,10 +130,10 @@ def load_pool(args, augment):
         drop_seq_len=args.drop_seq_len,
         seed=None,
     )
-    from hypertor.core.episode_capacity import required_test_flows
-
     min_test_flows = required_test_flows(
-        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+        args.k_shot,
+        args.q_query,
+        adaptive_k=getattr(args, "adaptive_query", False),
     )
     key = pc._digest(
         [
@@ -312,26 +319,28 @@ def episode(data, labels, n, k, q, rng):
     sb, sa, sy, qb, qy = [], [], [], [], []
     for j, label in enumerate(chosen):
         b, a = data[label]
-        if len(b) < k + q:
+        k_class = count_for_class(k, label)
+        q_class = count_for_class(q, label)
+        required = k_class + q_class
+        if len(b) < required:
             raise ValueError(
                 f"class {label}: only {len(b)} independent source Flows, but a "
-                f"disjoint {k}-shot/{q}-query episode requires {k + q}. "
-                "Increase --samples-per-label or lower --train-fraction; "
-                "Support/Query overlap is disabled."
+                f"disjoint {k_class}-shot/{q_class}-query episode requires "
+                f"{required}. Increase --samples-per-label or adjust "
+                "--train-fraction; Support/Query overlap is disabled."
             )
-        # Support and Query must be drawn from different original Flow IDs.
-        # Augmentation views are attached to each base row and never become
-        # additional independent examples.
-        selected = rng.choice(len(b), k + q, replace=False)
-        s, t = selected[:k], selected[k:]
+            
+        # Support and Query are selected from distinct original Flow IDs.
+        selected = rng.choice(len(b), required, replace=False)
+        s, t = selected[:k_class], selected[k_class:]
         sb.append(b[s])
         sa.append(a[s])
-        sy.extend([j] * k)
+        sy.extend([j] * k_class)
         qb.append(b[t])
-        qy.extend([j] * q)
+        qy.extend([j] * q_class)
 
-    s = rng.permutation(n * k)
-    t = rng.permutation(n * q)
+    s = rng.permutation(sum(len(x) for x in sb))
+    t = rng.permutation(sum(len(x) for x in qb))
 
     return (
         np.concatenate(sb)[s],
@@ -866,7 +875,12 @@ def evaluate(args, state, data, labels, n, device):
             int(np.random.SeedSequence([args.seed, tag, ep_index]).generate_state(1)[0])
         )
         sb, sa, sy, qb, qy, chosen_labels = episode(
-            data, labels, n, args.k_shot, args.q_query, rng
+            data,
+            labels,
+            n,
+            getattr(args, "k_shot_by_class", None) or args.k_shot,
+            getattr(args, "q_query_by_class", None) or args.q_query,
+            rng,
         )
         if sa.shape[1] != 0:
             raise RuntimeError(
@@ -1001,8 +1015,6 @@ def signature(args, data, labels):
 
 
 def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, device):
-    from hypertor.core.episode_capacity import query_metadata
-
     avg = lambda k: float(np.mean([r[k] for r in rows]))
     maxval = lambda k: max(r[k] for r in rows) if rows[0][k] is not None else None
     acc = np.asarray([r["accuracy_pct"] for r in rows])
@@ -1198,7 +1210,11 @@ def parser():
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=float, default=v)
 
-    p.add_argument("--adaptive-query", action="store_true")
+    p.add_argument(
+        "--adaptive-query",
+        action="store_true",
+        help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
+    )
     p.add_argument("--val-fraction", type=float, default=0.25)
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-episodes", type=int, default=16)
@@ -1412,10 +1428,10 @@ def main():
     ):
         raise ValueError("Invalid training/evaluation counts")
 
-    from hypertor.core.episode_capacity import required_test_flows
-
     min_test_flows = required_test_flows(
-        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+        args.k_shot,
+        args.q_query,
+        adaptive_k=getattr(args, "adaptive_query", False),
     )
     raw_pool = load_pool(args, args.tcp_aug)
     train_labels = parse_labels(args.train_labels, raw_pool)
@@ -1431,25 +1447,25 @@ def main():
     if not 2 <= n <= len(test_labels):
         raise ValueError("Invalid N-way")
 
-    from hypertor.core.episode_capacity import apply_adaptive_query
-
     apply_adaptive_query(
         args,
         {k: len(raw_train[k][0]) for k in split_labels},
         {k: len(raw_test[k][0]) for k in test_labels},
         val_fraction=args.val_fraction,
+        fit_required=1,
     )
+    k_by_class = args.k_shot_by_class or args.k_shot
+    q_by_class = args.q_query_by_class or args.q_query
 
     for k in test_labels:
-        if len(raw_test[k][0]) < args.k_shot + args.q_query:
+        required = count_for_class(k_by_class, k) + count_for_class(q_by_class, k)
+        if len(raw_test[k][0]) < required:
             raise ValueError(
-                f"class {k} has {len(raw_test[k][0])} Test Flows, but disjoint "
-                f"{args.k_shot}-shot/{args.q_query}-query evaluation requires "
-                f"{args.k_shot + args.q_query}. Increase --samples-per-label "
-                "or lower --train-fraction."
+                f"class {k} has {len(raw_test[k][0])} Test Flows, but its "
+                f"disjoint {count_for_class(k_by_class, k)}-shot/"
+                f"{count_for_class(q_by_class, k)}-query episode requires "
+                f"{required}. Increase --samples-per-label or adjust --train-fraction."
             )
-
-    from hypertor.core.baseline_validation import validation_indices
 
     fit_raw, val_raw = {}, {}
     if min(args.val_every, args.val_episodes, args.val_patience) < 1:
@@ -1461,7 +1477,7 @@ def main():
             k,
             args.val_fraction,
             args.split_seed,
-            args.k_shot + args.q_query,
+            count_for_class(k_by_class, k) + count_for_class(q_by_class, k),
             fit_required=1,
         )
         fit_raw[k] = (b[fi], a[fi])

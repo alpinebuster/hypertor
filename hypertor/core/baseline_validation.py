@@ -56,8 +56,9 @@ def partition_training(data, groups, labels, fraction, seed, required):
         ids = np.asarray(groups[label]).astype(str)
         unique, first = np.unique(ids, return_index=True)
         count = len(unique)
+        class_required = _class_value(required, label)
         if fraction:
-            _, chosen = validation_indices(count, label, fraction, seed, required)
+            _, chosen = validation_indices(count, label, fraction, seed, class_required)
         else:
             chosen = np.empty(0, dtype=int)
         mask = np.ones(count, dtype=bool)
@@ -71,8 +72,12 @@ def partition_training(data, groups, labels, fraction, seed, required):
 
 def add_validation_flags(parser):
     parser.add_argument(
-        "--adaptive-query", action="store_true",
-        help="Reduce Q to fit disjoint original-flow pools; never reduce K.",
+        "--adaptive-query",
+        action="store_true",
+        help=(
+            "Adapt K and Q independently per class to each class's disjoint "
+            "Fit/Validation/Test capacity; reduce Q before reducing K."
+        ),
     )
     parser.add_argument(
         "--val-fraction",
@@ -92,6 +97,7 @@ def add_validation_flags(parser):
 
 def validation_config(args):
     from hypertor.core.episode_capacity import query_metadata
+
     config = {
         key: getattr(args, key)
         for key in (
@@ -196,17 +202,35 @@ class ValidationSelector:
         )
 
 
+def _class_value(value, label):
+    if isinstance(value, dict):
+        if label in value:
+            return int(value[label])
+        if str(label) in value:
+            return int(value[str(label)])
+        raise KeyError(f"No validation capacity requirement for class {label}")
+    return int(value)
+
+
 def validation_indices(count, label, fraction, seed, required, fit_required=None):
-    """Deterministic partition of already outer-Train rows, never Test."""
+    """Deterministic partition of already outer-Train rows, never Test.
+
+    ``required`` and ``fit_required`` may be scalar counts or class-keyed maps.
+    """
     if not 0 <= fraction < 1:
-        raise ValueError("Validation fraction must be in [0,1)")
-    fit_required = required if fit_required is None else fit_required
+        raise ValueError("--val-fraction must be in [0,1)")
+    required = _class_value(required, label)
+    fit_required = (
+        required if fit_required is None else _class_value(fit_required, label)
+    )
     if not fraction:
         return np.arange(count), np.empty(0, dtype=int)
     if count < required + fit_required:
         raise ValueError(
-            f"class {label}: {count} Train flows; fit and validation need {fit_required} and {required} flows respectively. "
-            "Lower the requested query size, collect more eligible original flows, or use an explicitly feasible split; never duplicate flows across partitions."
+            f"class {label}: {count} Train flows; fit and validation need "
+            f"{fit_required} and {required} flows respectively. "
+            "Reduce this class's K/Q, collect more eligible original flows, "
+            "or choose a feasible split; never duplicate flows across partitions."
         )
     nval = min(count - fit_required, max(required, round(count * fraction)))
     rng = np.random.default_rng(np.random.SeedSequence([seed, int(label), 7919]))

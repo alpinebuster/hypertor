@@ -635,3 +635,23 @@ def test_population_counts_from_same_cache_for_train_and_test(setup_data):
     for c in counts:
         assert not set(train_ids[c]) & set(test_ids[c])
     assert len(calls) == 2  # Raw PCAP cache is shared between the two views.
+
+
+def test_validate_episode_uses_classwise_support_query_capacities():
+    cfg = SimpleNamespace(
+        use_label_subset=[0, 1],
+        pcap_support_per_class={0: 4, 1: 2},
+        pcap_query_per_class={0: 3, 1: 2},
+        balanced_batches=True,
+        pcap_train_fraction=0.8,
+    )
+    model = SimpleNamespace(num_labels=2)
+    data = {
+        0: np.zeros((7, 3, 32), dtype=np.float32),
+        1: np.zeros((4, 3, 32), dtype=np.float32),
+    }
+    pc.validate_episode(cfg, model, data)
+
+    data[1] = np.zeros((3, 3, 32), dtype=np.float32)
+    with pytest.raises(ValueError, match="Per-class PCAP episode pools are too small"):
+        pc.validate_episode(cfg, model, data)

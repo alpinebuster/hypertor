@@ -1,11 +1,11 @@
 """Online model evaluation script."""
 
 import functools
+import dataclasses
 import os
 import json
 import random
 import time
-
 from typing import Optional, Callable
 
 from absl import app, flags, logging
@@ -427,8 +427,16 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
                 population, model_config, dataset_configs["train"], config
             )
             verify_pool_counts(arr, episode_plan["outer_test_counts"], "Test")
-            model_config.num_cnn_samples = (
-                model_config.num_labels * episode_plan["effective_q_query"]
+            config = dataclasses.replace(
+                config,
+                pcap_support_per_class={
+                    int(label): int(value)
+                    for label, value in episode_plan["k_shot_by_class"].items()
+                },
+                pcap_query_per_class={
+                    int(label): int(value)
+                    for label, value in episode_plan["q_query_by_class"].items()
+                },
             )
             logging.info("[EPISODE PLAN] %s", json.dumps(episode_plan, sort_keys=True))
         else:

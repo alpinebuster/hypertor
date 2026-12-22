@@ -24,8 +24,8 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${PYTHON:=python}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${Q_QUERY:=15}"
-: "${ADAPTIVE_QUERY:=0}"
-# Accept either ADAPTIVE_QUERY=1 or a launcher --adaptive-query flag.
+: "${ADAPTIVE_QUERY:=1}"
+# Adaptive K/Q is enabled by default; set ADAPTIVE_QUERY=0 to keep fixed episodes.
 for arg in "$@"; do
   if [[ "$arg" == --adaptive-query ]]; then ADAPTIVE_QUERY=1; fi
 done
@@ -80,7 +80,7 @@ esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
 split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v6"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
-if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptiveq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
+if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
   read -r -a selected_datasets <<< "$DATASETS"
   if (( ${#selected_datasets[@]} != 1 )); then

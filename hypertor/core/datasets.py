@@ -181,7 +181,7 @@ class TaskGenerator:
     def _sample_random_labels(
         self,
         labels: list[int],
-        batch_size: int,
+        batch_size: int | dict[int, int],
         same_labels: Optional[bool] = None,
     ) -> LabelGenerator:
         """Generator producing random labels and corr. numbers of samples."""
@@ -194,6 +194,16 @@ class TaskGenerator:
             chosen_labels = np.random.choice(
                 labels, size=self.num_labels, replace=False
             )
+
+        if isinstance(batch_size, dict):
+            for label in chosen_labels:
+                count = batch_size.get(label, batch_size.get(int(label)))
+                if count is None or int(count) < 1:
+                    raise ValueError(
+                        f"No positive per-class episode count configured for class {label}"
+                    )
+                yield label, int(count)
+            return
 
         samples_per_label = batch_size // self.num_labels
         labels_with_extra = batch_size % self.num_labels
@@ -238,7 +248,7 @@ class TaskGenerator:
 
     def _make_semisupervised_samples(
         self,
-        batch_sizes: list[int],
+        batch_sizes: list[int | dict[int, int]],
         num_unlabeled_per_class: list[int],
     ) -> list[SupervisedSamplesNumpy]:
         """Helper function for creating multiple semi-supervised samples."""
@@ -291,7 +301,7 @@ class TaskGenerator:
 
     def _make_semisupervised_batches(
         self,
-        batch_sizes: list[int],
+        batch_sizes: list[int | dict[int, int]],
         num_unlabeled_per_class: list[int],
     ) -> Tuple[np.ndarray, ...]:
         """Creates batches of semi-supervised samples."""

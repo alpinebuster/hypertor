@@ -11,6 +11,16 @@ import numpy as np
 import torch
 
 
+def _class_count(value, label):
+    if isinstance(value, dict):
+        if label in value:
+            return int(value[label])
+        if str(label) in value:
+            return int(value[str(label)])
+        raise KeyError(f"No episode count configured for class {label}")
+    return int(value)
+
+
 def sample_disjoint_flow_episode(
     data: dict[int, np.ndarray],
     labels: list[int],
@@ -29,8 +39,10 @@ def sample_disjoint_flow_episode(
     labels = [int(label) for label in labels]
     if not 1 <= n_way <= len(labels):
         raise ValueError(f"n_way={n_way} is invalid for {len(labels)} labels")
-    if k_shot < 1 or q_query < 1:
-        raise ValueError("k_shot and q_query must be positive")
+    if not isinstance(k_shot, dict) and int(k_shot) < 1:
+        raise ValueError("k_shot must be positive")
+    if not isinstance(q_query, dict) and int(q_query) < 1:
+        raise ValueError("q_query must be positive")
 
     chosen_labels = np.random.choice(np.asarray(labels), size=n_way, replace=False)
     support_x, support_y, query_x, query_y = [], [], [], []
@@ -54,11 +66,15 @@ def sample_disjoint_flow_episode(
             raise ValueError(f"class {label}: empty source Flow ID")
 
         unique_groups = np.unique(groups)
-        required = k_shot + q_query
+        k_class = _class_count(k_shot, label)
+        q_class = _class_count(q_query, label)
+        if k_class < 1 or q_class < 1:
+            raise ValueError(f"class {label}: Support and Query counts must be positive")
+        required = k_class + q_class
         if len(unique_groups) < required:
             raise ValueError(
                 f"class {label}: only {len(unique_groups)} independent source Flows, "
-                f"but a disjoint {k_shot}-shot/{q_query}-query episode requires "
+                f"but its disjoint {k_class}-shot/{q_class}-query episode requires "
                 f"{required}. Increase --samples-per-label or lower "
                 "--train-fraction; Support/Query overlap is disabled."
             )
@@ -77,12 +93,12 @@ def sample_disjoint_flow_episode(
             else:
                 selected_rows.append(clean_row)
 
-        support_rows = selected_rows[:k_shot]
-        query_rows = selected_rows[k_shot:]
+        support_rows = selected_rows[:k_class]
+        query_rows = selected_rows[k_class:]
         support_x.append(samples[support_rows])
         query_x.append(samples[query_rows])
-        support_y.extend([local_label] * k_shot)
-        query_y.extend([local_label] * q_query)
+        support_y.extend([local_label] * k_class)
+        query_y.extend([local_label] * q_class)
 
     xs = np.concatenate(support_x, axis=0)
     xq = np.concatenate(query_x, axis=0)

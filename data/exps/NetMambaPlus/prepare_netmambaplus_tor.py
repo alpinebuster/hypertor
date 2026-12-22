@@ -12,6 +12,12 @@ import numpy as np
 from scapy.plist import PacketList
 from scapy.all import IP, IPv6, TCP, UDP
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from hypertor.core.episode_capacity import required_test_flows
+from hypertor.core import pcap_cache as pc
+from hypertor.aug.tcp import tor
+from hypertor.core.episode_capacity import rebalance_split_counts
+
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
 L = 20
 MTU = 1500
@@ -75,7 +81,6 @@ def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0
     """Deterministically split per class, moving only a Test-capacity shortfall."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
-    from hypertor.core.episode_capacity import rebalance_split_counts
 
     train_refs, test_refs, stats = {}, {}, {}
     for label, refs in sorted(selected.items()):
@@ -298,10 +303,6 @@ def read_valid_cache(path, key, manifest, args):
 
 
 def prepare(args):
-    sys.path.insert(0, str(Path(args.hypertor_root).expanduser().resolve()))
-    from hypertor.core import pcap_cache as pc
-    from hypertor.aug.tcp import tor
-
     root = Path(args.data_pcap_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(root)
@@ -340,10 +341,11 @@ def prepare(args):
         raise ValueError(f"Fewer than two eligible classes: {candidates}")
     if pc._inventory(root, options) != records:
         raise RuntimeError("PCAP inventory changed during raw extraction")
-    from hypertor.core.episode_capacity import required_test_flows
 
     min_test_flows = required_test_flows(
-        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+        args.k_shot,
+        args.q_query,
+        adaptive_k=getattr(args, "adaptive_query", False),
     )
     tr, te, split_stats = split_flow_references(
         selected, args.train_fraction, args.split_seed, min_test_flows
@@ -645,7 +647,10 @@ def main():
     p.add_argument(
         "--adaptive-query",
         action="store_true",
-        help="Reserve only K+1 Test flows and resolve the common Q from actual capacity.",
+        help=(
+            "Reserve only the minimum disjoint Test flows, then resolve K/Q "
+            "independently per class from actual original-Flow capacity."
+        ),
     )
     p.add_argument(
         "--pool",

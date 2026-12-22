@@ -411,7 +411,7 @@ def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
         or FLAGS.samples_cnn != FLAGS.eval_batch_size
     ):
         raise ValueError(
-            "Adaptive Q requires a shared PCAP split, balanced episodes, and equal integral per-class Train/Test Q"
+            "Adaptive K/Q requires a shared PCAP split, balanced episodes, and integral per-class requested Support/Query counts"
         )
 
     tr = train_cfg.use_label_subset or list(population)
@@ -432,6 +432,7 @@ def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
             model_config.num_cnn_samples // n,
             adaptive_query=True,
         ),
+        adapt_k=True,
     )
 
 
@@ -447,7 +448,7 @@ def train(
     logging.info(f"{util.get_ddp_msg()}Creating the dataset...")
 
     if FLAGS.pcap_adaptive_query and not dataset_config.pcap_train_fraction:
-        raise ValueError("Adaptive Q requires a positive --pcap_train_fraction")
+        raise ValueError("Adaptive K/Q requires a positive --pcap_train_fraction")
 
     # ALL data
     numpy_arr = (
@@ -500,8 +501,18 @@ def train(
                 population, model_config, dataset_config, test_dataset_config
             )
             verify_pool_counts(clean, episode_plan["outer_train_counts"], "Train")
-            model_config.num_cnn_samples = (
-                model_config.num_labels * episode_plan["effective_q_query"]
+            support_map = {
+                int(label): int(value)
+                for label, value in episode_plan["k_shot_by_class"].items()
+            }
+            query_map = {
+                int(label): int(value)
+                for label, value in episode_plan["q_query_by_class"].items()
+            }
+            dataset_config = dataclasses.replace(
+                dataset_config,
+                pcap_support_per_class=support_map,
+                pcap_query_per_class=query_map,
             )
             logging.info("[EPISODE PLAN] %s", json.dumps(episode_plan, sort_keys=True))
         else:
@@ -510,11 +521,20 @@ def train(
             )
         fit, clean_fit, val = {}, {}, {}
         n = model_config.num_labels
-        support = (
-            model_config.num_transformer_samples
-            - n * dataset_config.num_unlabeled_per_class
-        )
-        required = (support + n - 1) // n + (model_config.num_cnn_samples + n - 1) // n
+        if episode_plan is not None:
+            required = {
+                int(label): int(episode_plan["k_shot_by_class"][str(label)])
+                + int(episode_plan["q_query_by_class"][str(label)])
+                for label in episode_plan["k_shot_by_class"]
+            }
+        else:
+            support = (
+                model_config.num_transformer_samples
+                - n * dataset_config.num_unlabeled_per_class
+            )
+            required = (support + n - 1) // n + (
+                model_config.num_cnn_samples + n - 1
+            ) // n
         signature = hashlib.sha256(
             json.dumps(FLAGS.flag_values_dict(), sort_keys=True, default=str).encode()
         )
@@ -560,6 +580,12 @@ def train(
         # outer Train's clean rows and the train-side auxiliary capture, if needed.
         test_numpy_arr = val if train_config.validation_every else fit
         test_dataset_config = clean_cfg
+        if episode_plan is not None:
+            test_dataset_config = dataclasses.replace(
+                test_dataset_config,
+                pcap_support_per_class=support_map,
+                pcap_query_per_class=query_map,
+            )
 
     train_batch_provider, test_batch_provider = (
         multi_flow_context.build_batch_providers(

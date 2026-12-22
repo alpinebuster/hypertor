@@ -5,6 +5,33 @@ flow-level train/test split where supported. Use the corresponding
 `run_*_all.sh` launcher for full comparison runs; each launcher now records its
 own invocation and every child Python command automatically.
 
+## Capacity-aware few-shot episodes
+
+All six `run_*_all.sh` comparison launchers now enable `ADAPTIVE_QUERY=1` by
+default. The shared planner computes an independent K/Q pair for every global class
+from that class's eligible original-Flow counts and its disjoint Fit/Validation/Test
+pools:
+
+1. Keep the requested K-shot whenever possible.
+2. Reduce Q-query as needed, but keep at least one Query per class.
+3. If even one Query cannot fit at the requested K, reduce that class's K until
+   one Support and one Query fit.
+4. Other classes keep their own feasible K/Q; no global minimum is imposed.
+5. If a class has fewer than two eligible original flows in a required pool,
+   stop with a clear error; sampling with replacement and cross-split overlap
+   remain disabled.
+
+Adaptive runs preserve the original `adaptive_query` split policy by reserving
+at least requested `K+1` Test flows per class where possible. The remaining
+Fit/Validation capacity can still force that class's K lower. The requested K/Q,
+each class's effective K/Q, limiting pool, and per-class pool counts are written
+to the episode plan in the run log and result metadata.
+`k_shot`/`q_query` remain the requested scalar settings; use
+`k_shot_by_class`/`q_query_by_class` for the actual episode sizes.
+
+Set `ADAPTIVE_QUERY=0` when invoking a `run_*_all.sh` script to retain fixed
+K/Q behavior. Direct Python adapter invocations remain fixed unless passed
+`--adaptive-query`.
 
 ## Global and model-local class IDs
 

@@ -1,4 +1,4 @@
-"""Adaptive Q counts and runnable command plans (no real PCAP or GPU)."""
+"""Adaptive K/Q counts and runnable command plans (no real PCAP or GPU)."""
 
 import json
 import shlex
@@ -26,9 +26,15 @@ def test_hypertor_and_all_baseline_plans_agree():
         adaptive_query=True, k_shot=5, q_query=15, train_fraction=0.8
     )
     apply_adaptive_query(args, {0: 150, 1: 36}, {0: 38, 1: 9}, val_fraction=0.25)
-    assert plan == args.episode_plan
-    assert args.q_query == 4 and args.k_shot == 5
-    assert query_metadata(args)["requested_q_query"] == 15
+    assert plan["k_shot_by_class"] == args.episode_plan["k_shot_by_class"]
+    assert plan["q_query_by_class"] == args.episode_plan["q_query_by_class"]
+    assert args.q_query == 15 and args.k_shot == 5  # requested settings are preserved
+    assert args.k_shot_by_class == {0: 5, 1: 5}
+    assert args.q_query_by_class == {0: 15, 1: 4}
+    metadata = query_metadata(args)
+    assert metadata["requested_k_shot"] == 5
+    assert metadata["requested_q_query"] == 15
+    assert metadata["q_query_by_class"] == {"0": 15, "1": 4}
 
 
 def test_flow_views_do_not_expand_capacity_and_partition_remains_disjoint():
@@ -39,20 +45,16 @@ def test_flow_views_do_not_expand_capacity_and_partition_remains_disjoint():
         adaptive_query=True, k_shot=5, q_query=15, train_fraction=0.8
     )
     apply_adaptive_query(args, {1: len(np.unique(ids))}, {1: 9}, val_fraction=0.25)
+    required = {1: args.k_shot_by_class[1] + args.q_query_by_class[1]}
     _, fit_groups, _, _, _, val_groups = partition_training(
-        {1: data},
-        {1: ids},
-        [1],
-        0.25,
-        2026,
-        args.k_shot + args.q_query,
+        {1: data}, {1: ids}, [1], 0.25, 2026, required
     )
     assert len(set(fit_groups[1])) == 27 and len(set(val_groups[1])) == 9
     assert not set(fit_groups[1]) & set(val_groups[1])
 
 
 @pytest.mark.parametrize("val_fraction", [0, 0.25])
-def test_keep_q_if_possible_and_never_reduce_k(val_fraction):
+def test_keep_q_if_possible_and_fixed_k_mode(val_fraction):
     assert (
         plan_from_split_counts({0: 160}, {0: 40}, 5, 15, 0.8, val_fraction)[
             "effective_q_query"
@@ -63,7 +65,43 @@ def test_keep_q_if_possible_and_never_reduce_k(val_fraction):
         plan_from_split_counts({0: 36}, {0: 9}, 10, 15, 0.8, val_fraction)
 
 
-def test_dry_run_command_file(tmp_path):
+def test_adaptive_episode_reduces_q_then_k_per_class_only_when_needed():
+    args = SimpleNamespace(
+        adaptive_query=True, k_shot=20, q_query=15, train_fraction=0.8
+    )
+    apply_adaptive_query(
+        args,
+        {0: 80, 2: 30, 3: 80},
+        {0: 20, 2: 8, 3: 40},
+        val_fraction=0.25,
+    )
+    assert args.k_shot == 20 and args.q_query == 15
+    assert args.k_shot_by_class == {0: 19, 2: 7, 3: 20}
+    assert args.q_query_by_class == {0: 1, 2: 1, 3: 15}
+    plan = args.episode_plan
+    assert plan["requested_k_shot"] == 20
+    assert plan["requested_q_query"] == 15
+    assert plan["per_class"]["2"]["capacity"] == 8
+    assert plan["per_class"]["2"]["effective_k_shot"] == 7
+    assert plan["per_class"]["2"]["effective_q_query"] == 1
+    assert plan["per_class"]["3"]["effective_k_shot"] == 20
+    assert plan["per_class"]["3"]["effective_q_query"] == 15
+
+    # Re-applying the planner must not overwrite the original request metadata.
+    apply_adaptive_query(
+        args, {0: 80, 2: 30, 3: 80}, {0: 20, 2: 8, 3: 40}, val_fraction=0.25
+    )
+    assert args.episode_plan["requested_k_shot"] == 20
+    assert args.episode_plan["requested_q_query"] == 15
+
+
+def test_adaptive_episode_fails_only_when_one_support_and_query_cannot_fit():
+    with pytest.raises(ValueError, match="at least 2 distinct flows"):
+        plan_from_split_counts({2: 2}, {2: 1}, 20, 15, 0.8, 0.25, adapt_k=True)
+
+
+def test_dry_run_writes_background_commands_per_dataset(tmp_path):
+    datasets = ("cicdarknet", "sc")
     subprocess.run(
         [
             sys.executable,
@@ -71,8 +109,7 @@ def test_dry_run_command_file(tmp_path):
             "--tables",
             "tcpaug",
             "--datasets",
-            "cicdarknet",
-            "sc",
+            *datasets,
             "--gpu",
             "1",
             "--adaptive-query",
@@ -86,38 +123,63 @@ def test_dry_run_command_file(tmp_path):
         check=True,
         capture_output=True,
     )
-    (path,) = (tmp_path / "_logs").glob("*.commands.txt")
-    subprocess.run(["bash", "-n", str(path)], check=True)
-    lines = path.read_text().splitlines()
-    commands = [
-        shlex.split(line)
-        for line in lines
-        if line and not line.startswith("#") and " bash " in f" {line} "
-    ]
-    assert len(commands) == len(launcher.COMPARISON_LAUNCHERS)
-    assert len([line for line in lines if line.startswith("# TRAIN:")]) == 0
-    assert len([line for line in lines if line.startswith("# EVALUATE:")]) == 0
-    command_lines = [
-        line
-        for line in lines
-        if line and not line.startswith("#") and " bash " in f" {line} "
-    ]
-    assert all(
-        "ADAPTIVE_QUERY=1" in line
-        and "SAMPLES_PER_LABEL=100" in line
-        and "SHOTS='5 10'" in line
-        and "CUDA_VISIBLE_DEVICES=1" in line
-        for line in command_lines
-    )
-    for model, script in launcher.COMPARISON_LAUNCHERS.items():
-        assert (
-            sum(
-                any(arg.endswith(f"/{model}/{script}") for arg in cmd)
-                for cmd in commands
-            )
-            == 1
+
+    log_root = tmp_path / "_logs"
+    manifest_candidates = [
+        path
+        for path in log_root.glob("*.commands.txt")
+        if not any(
+            path.name.endswith(f"_{dataset}.commands.txt") for dataset in datasets
         )
+    ]
+    assert len(manifest_candidates) == 1
+    manifest = manifest_candidates[0]
+    manifest_text = manifest.read_text()
+
+    for dataset in datasets:
+        (command_file,) = log_root.glob(f"*_{dataset}.commands.txt")
+        subprocess.run(["bash", "-n", str(command_file)], check=True)
+        lines = command_file.read_text().splitlines()
+        assert f"DATASETS={dataset}" in "\n".join(lines)
+        assert f"--datasets {dataset}" in "\n".join(lines)
+
+        launch_lines = [
+            line
+            for line in lines
+            if line.startswith("nohup ") and line.rstrip().endswith("&")
+        ]
+        # One ablation launcher plus all six comparison models.
+        assert len(launch_lines) == 1 + len(launcher.COMPARISON_LAUNCHERS)
+        assert all(
+            ' > "$LOG_DIR/' in line and " 2>&1 &" in line for line in launch_lines
+        )
+        ablation_lines = [
+            line for line in launch_lines if "scripts/run_experiments.py" in line
+        ]
+        assert len(ablation_lines) == 1
+        assert "--gpu 1" in ablation_lines[0]
+        assert "--adaptive-query" in ablation_lines[0]
+        comparison_lines = [line for line in launch_lines if "bash " in line]
+        assert len(comparison_lines) == len(launcher.COMPARISON_LAUNCHERS)
+        assert all("ADAPTIVE_QUERY=1" in line for line in comparison_lines)
+        assert all("SAMPLES_PER_LABEL=100" in line for line in comparison_lines)
+        assert all("CUDA_VISIBLE_DEVICES=1" in line for line in comparison_lines)
+        assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
+        assert all("SHOTS=5 10" in line for line in comparison_lines)
+        assert all("--dry-run" not in line for line in launch_lines)
+        for model, script in launcher.COMPARISON_LAUNCHERS.items():
+            assert sum(f"/{model}/{script}" in line for line in comparison_lines) == 1
+        assert str(command_file) in manifest_text
+
     assert not (tmp_path / "runs").exists()
+
+
+def test_all_comparison_launchers_default_to_adaptive_kq():
+    for model, script in launcher.COMPARISON_LAUNCHERS.items():
+        path = launcher.ROOT / "data" / "exps" / model / script
+        source = path.read_text()
+        assert ': "${ADAPTIVE_QUERY:=1}"' in source
+        assert "adaptive_args+=(--adaptive-query)" in source
 
 
 @pytest.mark.parametrize("model", list(launcher.COMPARISON_LAUNCHERS))
@@ -196,11 +258,54 @@ def test_adaptive_query_plan_minimally_rebalances_outer_test():
     plan = plan_queries({1: 45}, [1], [1], 10, 15, 0.8, 0.25)
     assert plan["outer_train_counts"] == {"1": 34}
     assert plan["outer_test_counts"] == {"1": 11}
-    assert plan["effective_q_query"] == 1
+    assert plan["k_shot_by_class"] == {"1": 10}
+    assert plan["q_query_by_class"] == {"1": 1}
 
 
 def test_required_test_flows_respects_adaptive_and_fixed_query_modes():
     from hypertor.core.episode_capacity import required_test_flows
 
     assert required_test_flows(10, 15, adaptive_query=True) == 11
+    assert required_test_flows(10, 15, adaptive_k=True) == 11
     assert required_test_flows(10, 15, adaptive_query=False) == 25
+
+
+def test_native_hypertor_plans_per_class_from_realistic_flow_counts():
+    population = {0: 100, 1: 48, 2: 38, 3: 100, 4: 100, 5: 100, 6: 100, 7: 100}
+    labels = list(population)
+    five = plan_queries(population, labels, labels, 5, 15, 0.8, 0.25)
+    ten = plan_queries(population, labels, labels, 10, 15, 0.8, 0.25)
+    twenty = plan_queries(population, labels, labels, 20, 15, 0.8, 0.25)
+
+    assert five["k_shot_by_class"] == {str(c): 5 for c in labels}
+    assert five["q_query_by_class"] == {
+        str(c): (3 if c == 2 else 5 if c == 1 else 15) for c in labels
+    }
+    assert ten["k_shot_by_class"] == {str(c): 10 for c in labels}
+    assert ten["q_query_by_class"] == {
+        str(c): (1 if c in (1, 2) else 10) for c in labels
+    }
+    assert twenty["k_shot_by_class"] == {
+        str(c): (7 if c == 2 else 12 if c == 1 else 20) for c in labels
+    }
+    assert twenty["q_query_by_class"] == {str(c): 1 for c in labels}
+    assert twenty["outer_train_counts"] == {
+        "0": 79,
+        "1": 27,
+        "2": 17,
+        "3": 79,
+        "4": 79,
+        "5": 79,
+        "6": 79,
+        "7": 79,
+    }
+    assert twenty["outer_test_counts"] == {
+        "0": 21,
+        "1": 21,
+        "2": 21,
+        "3": 21,
+        "4": 21,
+        "5": 21,
+        "6": 21,
+        "7": 21,
+    }

@@ -34,6 +34,13 @@ from dataset.dataset_common import raw_packet_to_string, read_5hp_list
 from src.models_net_mamba import net_mamba_classifier
 from src.util.lr_decay import param_groups_lrd
 
+from hypertor.core.episode_capacity import count_for_class
+from hypertor.core.baseline_validation import select_adaptation_steps
+from hypertor.core.episode_capacity import apply_adaptive_query
+from hypertor.core.episode_capacity import required_test_flows
+from hypertor.core import pcap_cache as pc
+from hypertor.core.episode_capacity import rebalance_split_counts
+
 CLASSES = (
     "Browsing",
     "Chat",
@@ -181,8 +188,6 @@ def capture_arrays(
     path, idle_timeout=30.0, min_packets=5, include_udp=False, flow_mode="cicflowmeter"
 ):
     """Standalone capture encoding; use the same partition engine as raw cache."""
-    from hypertor.core import pcap_cache as pc
-
     options = pc.PcapOptions(
         idle_timeout=idle_timeout, include_udp=include_udp, flow_mode=flow_mode
     )
@@ -229,7 +234,6 @@ def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0
     """Deterministically split per class, moving only a Test-capacity shortfall."""
     if not 0.0 < train_fraction < 1.0:
         raise ValueError("train_fraction must be strictly between 0 and 1")
-    from hypertor.core.episode_capacity import rebalance_split_counts
 
     train_refs, test_refs, stats = {}, {}, {}
     for label, refs in sorted(selected.items()):
@@ -379,8 +383,6 @@ def prepare_data(args, netmamba_root):
     Few-shot episodes always draw Support from Train and Query from Test. The
     two pools are disjoint by HyperTor flow identity, not merely by array index.
     """
-    from hypertor.core import pcap_cache as pc
-
     root = Path(args.data_pcap_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"PCAP directory does not exist: {root}")
@@ -436,10 +438,10 @@ def prepare_data(args, netmamba_root):
             "PCAP inventory changed during HyperTor raw-cache extraction"
         )
 
-    from hypertor.core.episode_capacity import required_test_flows
-
     min_test_flows = required_test_flows(
-        args.k_shot, args.q_query, getattr(args, "adaptive_query", False)
+        args.k_shot,
+        args.q_query,
+        adaptive_k=getattr(args, "adaptive_query", False),
     )
     train_selected, test_selected, split_stats = split_flow_references(
         selected, args.train_fraction, args.split_seed, min_test_flows
@@ -666,9 +668,8 @@ def choose_classes(train_data, test_data, args):
     if getattr(args, "adaptive_query", False):
         if args.legacy_train_support:
             raise ValueError(
-                "Adaptive Q requires held-out Support/Query; remove --legacy-train-support"
+                "Adaptive K/Q requires held-out Support/Query; remove --legacy-train-support"
             )
-        from hypertor.core.episode_capacity import apply_adaptive_query
 
         apply_adaptive_query(
             args,
@@ -677,16 +678,21 @@ def choose_classes(train_data, test_data, args):
             val_fraction=args.capacity_val_fraction if args.val_episodes else 0.0,
         )
 
+    k_by_class = getattr(args, "k_shot_by_class", None) or args.k_shot
+    q_by_class = getattr(args, "q_query_by_class", None) or args.q_query
     small_train = {
-        k: len(train_data[k]) for k in labels if len(train_data[k]) < args.k_shot
+        k: len(train_data[k])
+        for k in labels
+        if len(train_data[k]) < count_for_class(k_by_class, k)
     }
     small_test = {
-        k: len(test_data[k]) for k in labels if len(test_data[k]) < args.q_query
+        k: len(test_data[k])
+        for k in labels
+        if len(test_data[k]) < count_for_class(q_by_class, k)
     }
     if small_train or small_test:
         raise ValueError(
-            "Insufficient flow-disjoint episode pools: "
-            f"need Support={args.k_shot}/class, Query={args.q_query}/class; "
+            "Insufficient flow-disjoint episode pools after classwise planning: "
             f"train={small_train}, test={small_test}. "
             "Increase --samples-per-label or adjust --train-fraction."
         )
@@ -698,26 +704,31 @@ def sample_episode(train_data, test_data, labels, n_way, k, q, rng):
     selected = rng.choice(labels, size=n_way, replace=False).tolist()
     sx, sy, qx, qy = [], [], [], []
     for local, global_id in enumerate(selected):
+        k_class = count_for_class(k, global_id)
+        q_class = count_for_class(q, global_id)
         train_pool = train_data[global_id]
         test_pool = test_data[global_id]
-        if len(train_pool) < k or len(test_pool) < q:
+        if len(train_pool) < k_class or len(test_pool) < q_class:
             raise ValueError(
-                f"Class {global_id} needs {k} train and {q} test flows; "
-                f"got {len(train_pool)} train and {len(test_pool)} test"
+                f"Class {global_id} needs {k_class} Support and {q_class} Query "
+                f"flows; got {len(train_pool)} Train and {len(test_pool)} Test"
             )
         if train_data is test_data:
-            if len(test_pool) < k + q:
-                raise ValueError(f"Class {global_id}: need {k + q} disjoint flows")
-            indices = rng.choice(len(test_pool), size=k + q, replace=False)
-            si, qi = indices[:k], indices[k:]
+            required = k_class + q_class
+            if len(test_pool) < required:
+                raise ValueError(
+                    f"Class {global_id}: need {required} distinct Support/Query flows"
+                )
+            indices = rng.choice(len(test_pool), size=required, replace=False)
+            si, qi = indices[:k_class], indices[k_class:]
         else:
-            si = rng.choice(len(train_pool), size=k, replace=False)
-            qi = rng.choice(len(test_pool), size=q, replace=False)
+            si = rng.choice(len(train_pool), size=k_class, replace=False)
+            qi = rng.choice(len(test_pool), size=q_class, replace=False)
 
         sx.append(train_pool[si])
-        sy.extend([local] * k)
+        sy.extend([local] * k_class)
         qx.append(test_pool[qi])
-        qy.extend([local] * q)
+        qy.extend([local] * q_class)
 
     def shuffle(xs, ys):
         xs, ys = np.concatenate(xs), np.asarray(ys, dtype=np.int64)
@@ -948,10 +959,32 @@ def summary(
         n_way=n_way,
         k_shot=args.k_shot,
         q_query=args.q_query,
+        requested_k_shot=(getattr(args, "episode_plan", None) or {}).get(
+            "requested_k_shot", args.k_shot
+        ),
+        effective_k_shot=(
+            min(args.k_shot_by_class.values())
+            if getattr(args, "k_shot_by_class", None)
+            else args.k_shot
+        ),
+        k_shot_by_class=(
+            {str(k): int(v) for k, v in args.k_shot_by_class.items()}
+            if getattr(args, "k_shot_by_class", None)
+            else None
+        ),
         requested_q_query=(getattr(args, "episode_plan", None) or {}).get(
             "requested_q_query", args.q_query
         ),
-        effective_q_query=args.q_query,
+        effective_q_query=(
+            min(args.q_query_by_class.values())
+            if getattr(args, "q_query_by_class", None)
+            else args.q_query
+        ),
+        q_query_by_class=(
+            {str(k): int(v) for k, v in args.q_query_by_class.items()}
+            if getattr(args, "q_query_by_class", None)
+            else None
+        ),
         episode_plan=getattr(args, "episode_plan", None),
         available_global_labels=labels,
         input_byte_length=BYTE_LEN,
@@ -1097,18 +1130,26 @@ def evaluate(
     fingerprint,
     split_info,
 ):
-    from hypertor.core.baseline_validation import select_adaptation_steps
-
     if not getattr(args, "legacy_train_support", False):
-        if any(len(test_data[c]) < args.k_shot + args.q_query for c in labels):
-            raise ValueError("Held-out Support/Query need K+Q Test flows per class")
+        k_by_class = getattr(args, "k_shot_by_class", None) or args.k_shot
+        q_by_class = getattr(args, "q_query_by_class", None) or args.q_query
+        if any(
+            len(test_data[c])
+            < count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
+            for c in labels
+        ):
+            raise ValueError("Held-out Support/Query need classwise K+Q Test flows")
         split_info = dict(
             split_info, episode_protocol="heldout_support_query_flow_disjoint"
         )
         if args.val_episodes:
-            if any(len(train_data[c]) < args.k_shot + args.q_query for c in labels):
+            if any(
+                len(train_data[c])
+                < count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
+                for c in labels
+            ):
                 raise ValueError(
-                    "Insufficient outer Train flows for adaptation validation"
+                    "Insufficient outer Train flows for classwise adaptation validation"
                 )
             import copy
 
@@ -1126,8 +1167,8 @@ def evaluate(
                         train_data,
                         labels,
                         n_way,
-                        args.k_shot,
-                        args.q_query,
+                        k_by_class,
+                        q_by_class,
                         rng,
                     )
                     acc.append(
@@ -1154,7 +1195,13 @@ def evaluate(
             % (2**32)
         )
         episode = sample_episode(
-            train_data, test_data, labels, n_way, args.k_shot, args.q_query, rng
+            train_data,
+            test_data,
+            labels,
+            n_way,
+            getattr(args, "k_shot_by_class", None) or args.k_shot,
+            getattr(args, "q_query_by_class", None) or args.q_query,
+            rng,
         )
         row = run_episode(model, source, episode, args, device, group_fn)
         if i >= 0:
@@ -1315,7 +1362,11 @@ def parser():
     p.add_argument("--labels", default="")
     p.add_argument("--n-way", type=int)
     p.add_argument("--k-shot", type=int, default=10)
-    p.add_argument("--adaptive-query", action="store_true")
+    p.add_argument(
+        "--adaptive-query",
+        action="store_true",
+        help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
+    )
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument(
         "--disjoint",
@@ -1336,7 +1387,7 @@ def parser():
         "--capacity-val-fraction",
         type=float,
         default=0.25,
-        help="Shared adaptive-Q capacity policy; pretrained adaptation validation still uses outer Train.",
+        help="Fractional Train-capacity reserve used by the per-class adaptive K/Q planner; validation episodes use outer Train.",
     )
     p.add_argument(
         "--val-episodes",

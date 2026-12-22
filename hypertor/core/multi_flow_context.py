@@ -25,9 +25,18 @@ def _validate_enabled(model_config, data_config, count):
         raise ValueError(
             "Unlabeled auxiliary-context requires `--balanced_batches=True`"
         )
-    labeled = total - n * count
-    if labeled < n or labeled % n:
-        raise ValueError("Require `samples_transformer = N*(K+U)`, with `K >= 1`")
+    support_map = getattr(data_config, "pcap_support_per_class", None)
+    if support_map is not None:
+        if not support_map or any(int(value) < 1 for value in support_map.values()):
+            raise ValueError("Adaptive Support counts must be positive for every class")
+        # The class-keyed map determines the actual labeled Support length for
+        # each sampled task. This scalar is only a legacy config hint; the map
+        # takes precedence in TaskGenerator.
+        labeled = sum(int(value) for value in support_map.values())
+    else:
+        labeled = total - n * count
+        if labeled < n or labeled % n:
+            raise ValueError("Require `samples_transformer = N*(K+U)`, with `K >= 1`")
     if model_config.generator != "joint":
         raise ValueError(
             "This unlabeled auxiliary-context integration supports only `--layerwise_generator=joint`"
