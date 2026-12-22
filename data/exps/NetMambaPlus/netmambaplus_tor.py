@@ -690,7 +690,8 @@ def main():
     p.add_argument("--k-shot", type=int, default=10)
     p.add_argument(
         "--adaptive-query",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
     )
     p.add_argument("--q-query", type=int, default=15)

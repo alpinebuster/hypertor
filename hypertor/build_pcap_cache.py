@@ -89,7 +89,7 @@ if __name__ == "__main__":
         --pcap_deduplicate=true \
         --include_udp=false \
         --pcap_label_map=./label_map.json \
-        --samples_per_label=100 \
+        --samples_per_label=0 \
         --newold_flows=1 \
         --flows_shape=15,32 \
         --tcpsim_target_seq_len=32 \

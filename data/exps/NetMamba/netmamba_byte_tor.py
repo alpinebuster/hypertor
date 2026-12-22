@@ -1354,7 +1354,7 @@ def parser():
         type=int,
         default=5,
     )
-    p.add_argument("--samples-per-label", type=int, default=100)
+    p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--rebuild-cache", action="store_true")
@@ -1364,7 +1364,8 @@ def parser():
     p.add_argument("--k-shot", type=int, default=10)
     p.add_argument(
         "--adaptive-query",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
     )
     p.add_argument("--q-query", type=int, default=15)
@@ -1589,7 +1590,7 @@ if __name__ == "__main__":
         --data-pcap-dir /workspace/hypertor/data/_traces/_raw/SC/TOR \
         --cache-dir /data/cache/sc/cache \
         --train-fraction 0.8 --split-seed 2026 \
-        --samples-per-label 100 --min-flow-packets 5 \
+        --samples-per-label 0 --min-flow-packets 5 \
         --prepare-only
     """
     main()

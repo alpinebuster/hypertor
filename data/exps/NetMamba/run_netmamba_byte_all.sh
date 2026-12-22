@@ -36,12 +36,12 @@ for arg in "$@"; do
 done
 adaptive_args=()
 case "$ADAPTIVE_QUERY" in
-  0) ;;
+  0) adaptive_args+=(--no-adaptive-query);;
   1) adaptive_args+=(--adaptive-query);;
   *) echo "ADAPTIVE_QUERY must be 0 or 1" >&2; exit 2;;
 esac
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then
-  : "${SAMPLES_PER_LABEL:=100}"
+  : "${SAMPLES_PER_LABEL:=0}"
   : "${RECURSIVE:=1}"
 fi
 if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
@@ -52,7 +52,7 @@ fi
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${IDLE_TIMEOUT:=30}"
-: "${SAMPLES_PER_LABEL:=100}"
+: "${SAMPLES_PER_LABEL:=0}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=2026}"
 : "${RECURSIVE:=0}"
@@ -106,7 +106,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v6"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v6"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 

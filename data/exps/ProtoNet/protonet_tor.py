@@ -745,7 +745,7 @@ def parser():
     p.add_argument("--height", type=int, default=3)
     p.add_argument("--seq-len", type=int, default=32)
     p.add_argument("--drop-seq-len", type=int, default=5)
-    p.add_argument("--samples-per-label", type=int, default=100)
+    p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--clean-test", action="store_true")
 

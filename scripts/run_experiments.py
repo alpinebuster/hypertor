@@ -1120,10 +1120,11 @@ def parser():
     )
     p.add_argument(
         "--adaptive-query",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "Adapt K/Q independently per class from disjoint original-flow "
-            "capacities in comparison baselines and HyperTor's native PCAP path."
+            "Adapt K/Q independently per class to disjoint Fit/Validation/Test "
+            "capacities (default); use --no-adaptive-query for fixed K/Q."
         ),
     )
     p.add_argument("--height", type=int, default=3)
@@ -1143,8 +1144,8 @@ def parser():
     p.add_argument(
         "--samples-per-label",
         type=int,
-        default=100,
-        help="Maximum retained original flows per class (100 reproduces the distribution table).",
+        default=0,
+        help="Maximum eligible original flows per class; 0 uses every eligible flow.",
     )
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--simulation-seeds", default="2026,2026")
@@ -1193,6 +1194,7 @@ def main():
         or not 2 <= args.seq_len <= 256
         or not 2 <= args.drop_seq_len <= 256
         or (args.n_way is not None and args.n_way < 2)
+        or args.samples_per_label < 0
         or (args.comparison_shots and min(args.comparison_shots) < 1)
     ):
         p.error("Invalid experiment sizes or train fraction")

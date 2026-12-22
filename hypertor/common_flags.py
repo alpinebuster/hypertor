@@ -15,7 +15,7 @@ flags.DEFINE_integer(
     "(overwritten by `train_dataset` label specification).",
 )
 flags.DEFINE_integer(
-    "samples_per_label", 100, "Number of samples per label for numpy array."
+    "samples_per_label", 0, "Maximum flows per class; 0 keeps all eligible flows."
 )
 # NOTE: [1e-4, 3e-5]
 flags.DEFINE_float("learning_rate", 5e-4, "Learning rate.")

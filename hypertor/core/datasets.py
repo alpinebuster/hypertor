@@ -504,15 +504,18 @@ def make_numpy_data(
         }
        batch_size: Batch size used by DataLoader.
        num_labels: Total number of labels.
-       num_samples_per_label: Number of samples per label to accumulate.
+       num_samples_per_label: Maximum samples per label to accumulate; 0 means all.
        sample_key: Key of the sample tensor.
        label_key: Key of the label tensor.
        transpose: If True, the sample is transposed (XY).
        max_batches: If provided, we process no more than this number of batches.
 
     Returns:
-       Dictionary mapping labels to tensors containing all samples (num_samples_per_label, C, H, W).
+       Dictionary mapping labels to tensors containing all selected samples (N, C, H, W).
     """
+    if num_samples_per_label < 0:
+        raise ValueError("num_samples_per_label must be nonnegative (0 means all)")
+
     loader: DataLoader[Mapping[str, Any]] = DataLoader(
         ds,
         batch_size=batch_size,
@@ -537,13 +540,14 @@ def make_numpy_data(
         samples: int = labels_np.shape[0]
         for idx in range(samples):
             label: int = int(labels_np[idx])
-            if len(examples[label]) < num_samples_per_label:
+            if num_samples_per_label == 0 or len(examples[label]) < num_samples_per_label:
                 examples[label].append(samples_np[idx])
 
-        # Stop if enough samples per label are collected
-        min_examples: int = min(len(v) for v in examples.values())
-        if min_examples >= num_samples_per_label:
-            break
+        # A zero limit means consume the complete dataset, not an empty pool.
+        if num_samples_per_label:
+            min_examples: int = min(len(v) for v in examples.values())
+            if min_examples >= num_samples_per_label:
+                break
 
         batch_index += 1
         if max_batches is not None and batch_index >= max_batches:
@@ -560,6 +564,10 @@ def make_numpy_data(
         label_1: np.ndarray [N, C, H, W],
         ...}
     """
+    empty = [label for label, rows in examples.items() if not rows]
+    if empty:
+        raise ValueError(f"No samples found for labels {empty}")
+
     stacked: dict[int, np.ndarray] = {
         k: np.stack(v, axis=0) for k, v in examples.items()
     }

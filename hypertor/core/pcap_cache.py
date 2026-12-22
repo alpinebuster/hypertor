@@ -1046,7 +1046,10 @@ def _log_raw_flow_inventory(raw_sources, options: PcapOptions) -> dict[str, int]
 
 
 def _select_flows(raw_sources, limit: int, minimum: int, seed: int):
-    """Reservoir-sample base flows across all files in each class, without padding."""
+    """Select eligible base flows across files; limit=0 keeps every eligible flow."""
+    limit = int(limit)
+    if limit < 0:
+        raise ValueError("samples_per_label must be nonnegative (0 means all)")
     selected: dict[int, list[tuple[Path, int, str]]] = defaultdict(list)
     counts: dict[int, int] = defaultdict(int)
     rngs = {
@@ -1523,6 +1526,8 @@ def load_pcap_dataset(
     from hypertor.aug.tcp import tor
 
     options = PcapOptions(**(getattr(data_config, "pcap_options", None) or {}))
+    if int(data_config.num_samples_per_label) < 0:
+        raise ValueError("num_samples_per_label must be nonnegative (0 means all)")
     augmentation = data_config.tcp_aug_config
     fraction = getattr(data_config, "pcap_train_fraction", 0.0)
     split_seed = getattr(data_config, "pcap_split_seed", 2026)

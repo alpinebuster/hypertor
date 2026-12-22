@@ -631,8 +631,8 @@ def main():
     p.add_argument(
         "--samples-per-label",
         type=int,
-        default=100,
-        help="Cap before train/test splitting; 0 retains all",
+        default=0,
+        help="Cap before train/test splitting; 0 retains all eligible flows",
     )
     p.add_argument(
         "--pcap-sampling-seed",
@@ -646,7 +646,8 @@ def main():
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument(
         "--adaptive-query",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
             "Reserve only the minimum disjoint Test flows, then resolve K/Q "
             "independently per class from actual original-Flow capacity."

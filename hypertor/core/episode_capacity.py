@@ -6,15 +6,16 @@ from __future__ import annotations
 def required_test_flows(k_shot, q_query, adaptive_query=False, *, adaptive_k=False):
     """Minimum outer-Test flows needed before the classwise plan is known.
 
-    Preserve the original adaptive_query split policy: reserve requested K+1
-    Test flows so requested K can remain feasible when the Train/Validation
-    pool permits it. The classwise planner may still lower K and Q independently.
+    Adaptive mode preserves the requested outer Train/Test ratio and lets the
+    classwise planner fit K/Q to the resulting disjoint pools. Fixed mode still
+    reserves K+Q Test flows and fails clearly when that cannot be satisfied.
     """
     k, q = int(k_shot), int(q_query)
     if k < 1 or q < 1:
         raise ValueError("k_shot and q_query must be positive")
     if adaptive_query or adaptive_k:
-        return k + 1
+        # Every disjoint Test episode still needs at least one Support and Query.
+        return 2
     return k + q
 
 
@@ -136,7 +137,7 @@ def plan_queries(
 
     train_labels, test_labels = sorted(set(train_labels)), sorted(set(test_labels))
     train_counts, test_counts = {}, {}
-    minimum = (k + 1 if adapt_k else k + q) if min_test_flows is None else int(min_test_flows)
+    minimum = (2 if adapt_k else k + q) if min_test_flows is None else int(min_test_flows)
     for label in sorted(set(train_labels + test_labels)):
         total = int(population.get(label, 0))
         if total < 2:

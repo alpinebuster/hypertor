@@ -31,18 +31,18 @@ for arg in "$@"; do
 done
 adaptive_args=()
 case "$ADAPTIVE_QUERY" in
-  0) ;;
+  0) adaptive_args+=(--no-adaptive-query);;
   1) adaptive_args+=(--adaptive-query);;
   *) echo "ADAPTIVE_QUERY must be 0 or 1" >&2; exit 2;;
 esac
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then
-  : "${SAMPLES_PER_LABEL:=100}"
+  : "${SAMPLES_PER_LABEL:=0}"
   : "${RECURSIVE:=1}"
 fi
 if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
   echo "Q_QUERY must be a positive integer" >&2; exit 2
 fi
-: "${SAMPLES_PER_LABEL:=100}"
+: "${SAMPLES_PER_LABEL:=0}"
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=0}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"

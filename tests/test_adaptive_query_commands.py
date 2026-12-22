@@ -162,7 +162,7 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         comparison_lines = [line for line in launch_lines if "bash " in line]
         assert len(comparison_lines) == len(launcher.COMPARISON_LAUNCHERS)
         assert all("ADAPTIVE_QUERY=1" in line for line in comparison_lines)
-        assert all("SAMPLES_PER_LABEL=100" in line for line in comparison_lines)
+        assert all("SAMPLES_PER_LABEL=0" in line for line in comparison_lines)
         assert all("CUDA_VISIBLE_DEVICES=1" in line for line in comparison_lines)
         assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
         assert all("SHOTS=5 10" in line for line in comparison_lines)
@@ -174,12 +174,25 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
     assert not (tmp_path / "runs").exists()
 
 
+def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
+    args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
+    assert args.samples_per_label == 0
+    assert args.adaptive_query is True
+    assert args.train_fraction == 0.8
+    assert args.val_fraction == 0.25
+    fixed = launcher.parser().parse_args(
+        ["--datasets", "sc", "--dry-run", "--no-adaptive-query"]
+    )
+    assert fixed.adaptive_query is False
+
+
 def test_all_comparison_launchers_default_to_adaptive_kq():
     for model, script in launcher.COMPARISON_LAUNCHERS.items():
         path = launcher.ROOT / "data" / "exps" / model / script
         source = path.read_text()
         assert ': "${ADAPTIVE_QUERY:=1}"' in source
         assert "adaptive_args+=(--adaptive-query)" in source
+        assert "adaptive_args+=(--no-adaptive-query)" in source
 
 
 @pytest.mark.parametrize("model", list(launcher.COMPARISON_LAUNCHERS))
@@ -238,7 +251,7 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
         assert job[job.index("--q-query") + 1] == "15"
         assert job[job.index("--k-shot") + 1] == "5"
         if model != "NetMambaPlus":
-            assert job[job.index("--samples-per-label") + 1] == "100"
+            assert job[job.index("--samples-per-label") + 1] == "0"
             assert "--recursive" in job
     if model == "NetMambaPlus":
         preparations = [call for call in calls if "--print-cache-path" in call]
@@ -247,26 +260,26 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
             "--k-shot" in call
             and "--adaptive-query" in call
             and "--recursive" in call
-            and call[call.index("--samples-per-label") + 1] == "100"
+            and call[call.index("--samples-per-label") + 1] == "0"
             for call in preparations
         )
 
 
-def test_adaptive_query_plan_minimally_rebalances_outer_test():
+def test_adaptive_query_preserves_outer_train_test_ratio():
     from hypertor.core.episode_capacity import plan_queries
 
     plan = plan_queries({1: 45}, [1], [1], 10, 15, 0.8, 0.25)
-    assert plan["outer_train_counts"] == {"1": 34}
-    assert plan["outer_test_counts"] == {"1": 11}
-    assert plan["k_shot_by_class"] == {"1": 10}
+    assert plan["outer_train_counts"] == {"1": 36}
+    assert plan["outer_test_counts"] == {"1": 9}
+    assert plan["k_shot_by_class"] == {"1": 8}
     assert plan["q_query_by_class"] == {"1": 1}
 
 
-def test_required_test_flows_respects_adaptive_and_fixed_query_modes():
+def test_required_test_flows_preserves_train_capacity_in_adaptive_mode():
     from hypertor.core.episode_capacity import required_test_flows
 
-    assert required_test_flows(10, 15, adaptive_query=True) == 11
-    assert required_test_flows(10, 15, adaptive_k=True) == 11
+    assert required_test_flows(10, 15, adaptive_query=True) == 2
+    assert required_test_flows(10, 15, adaptive_k=True) == 2
     assert required_test_flows(10, 15, adaptive_query=False) == 25
 
 
@@ -281,31 +294,33 @@ def test_native_hypertor_plans_per_class_from_realistic_flow_counts():
     assert five["q_query_by_class"] == {
         str(c): (3 if c == 2 else 5 if c == 1 else 15) for c in labels
     }
-    assert ten["k_shot_by_class"] == {str(c): 10 for c in labels}
+    assert ten["k_shot_by_class"] == {
+        str(c): (9 if c == 1 else 7 if c == 2 else 10) for c in labels
+    }
     assert ten["q_query_by_class"] == {
         str(c): (1 if c in (1, 2) else 10) for c in labels
     }
     assert twenty["k_shot_by_class"] == {
-        str(c): (7 if c == 2 else 12 if c == 1 else 20) for c in labels
+        str(c): (7 if c == 2 else 9 if c == 1 else 19) for c in labels
     }
     assert twenty["q_query_by_class"] == {str(c): 1 for c in labels}
     assert twenty["outer_train_counts"] == {
-        "0": 79,
-        "1": 27,
-        "2": 17,
-        "3": 79,
-        "4": 79,
-        "5": 79,
-        "6": 79,
-        "7": 79,
+        "0": 80,
+        "1": 38,
+        "2": 30,
+        "3": 80,
+        "4": 80,
+        "5": 80,
+        "6": 80,
+        "7": 80,
     }
     assert twenty["outer_test_counts"] == {
-        "0": 21,
-        "1": 21,
-        "2": 21,
-        "3": 21,
-        "4": 21,
-        "5": 21,
-        "6": 21,
-        "7": 21,
+        "0": 20,
+        "1": 10,
+        "2": 8,
+        "3": 20,
+        "4": 20,
+        "5": 20,
+        "6": 20,
+        "7": 20,
     }

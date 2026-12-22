@@ -39,7 +39,8 @@ class DatasetConfig:
     pcap_path: Optional[str] = ""
     balanced_batches: bool = False
     shuffle_labels_seed: int = 0
-    num_samples_per_label: int = 100
+    # Zero means use every available sample for each class.
+    num_samples_per_label: int = 0
     # Number of unlabeled samples in the training batch (per label)
     num_unlabeled_per_class: int = 0
 

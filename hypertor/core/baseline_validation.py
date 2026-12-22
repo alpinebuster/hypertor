@@ -1,5 +1,6 @@
 """Clean, flow-disjoint validation and train-view handling for episodic baselines."""
 
+import argparse
 import copy
 import random
 
@@ -73,7 +74,8 @@ def partition_training(data, groups, labels, fraction, seed, required):
 def add_validation_flags(parser):
     parser.add_argument(
         "--adaptive-query",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
             "Adapt K and Q independently per class to each class's disjoint "
             "Fit/Validation/Test capacity; reduce Q before reducing K."

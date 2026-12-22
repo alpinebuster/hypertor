@@ -85,6 +85,43 @@ def test_make_numpy_data(data_params):
         assert len(data[label]) == samples_per_label
 
 
+def test_make_numpy_data_zero_limit_keeps_all_samples():
+    samples = np.arange(15, dtype=np.float32).reshape(15, 1, 1, 1)
+    labels = np.repeat(np.arange(3, dtype=np.int32), 5)
+    ds = datasets.HTDataset(samples, labels)
+
+    data = datasets.make_numpy_data(
+        ds,
+        batch_size=4,
+        num_labels=3,
+        num_samples_per_label=0,
+        transpose=False,
+    )
+
+    assert {label: len(rows) for label, rows in data.items()} == {
+        0: 5,
+        1: 5,
+        2: 5,
+    }
+    for label in range(3):
+        assert np.array_equal(data[label].reshape(-1), np.arange(label * 5, label * 5 + 5))
+
+
+def test_make_numpy_data_rejects_negative_limit():
+    ds = datasets.HTDataset(
+        np.zeros((2, 1, 1, 1), dtype=np.float32),
+        np.array([0, 1], dtype=np.int32),
+    )
+    with pytest.raises(ValueError, match="nonnegative"):
+        datasets.make_numpy_data(
+            ds,
+            batch_size=2,
+            num_labels=2,
+            num_samples_per_label=-1,
+            transpose=False,
+        )
+
+
 def test_gen_get_batch(data_params):
     """Tests image and label generation in the `TaskGenerator`."""
     batch_size = data_params["batch_size"]

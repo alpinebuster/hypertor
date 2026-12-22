@@ -1170,7 +1170,7 @@ def parser():
         n_way=0,
         k_shot=10,
         q_query=15,
-        samples_per_label=100,
+        samples_per_label=0,
         packet_limit=256,
         drop_seq_len=5,
         data_seed=2026,
@@ -1212,7 +1212,8 @@ def parser():
 
     p.add_argument(
         "--adaptive-query",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
     )
     p.add_argument("--val-fraction", type=float, default=0.25)
