@@ -34,11 +34,11 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 1
+RAW_CACHE_VERSION = 2
 VIEW_CACHE_VERSION = 4
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
-CIC_IDLE_TIMEOUT = 30.0
+CIC_IDLE_TIMEOUT = 240.0
 CIC_PACKETS_PER_GC = 1000
 CIC_GC_DURATION_NS = 90 * 1_000_000_000
 CIC_TRIGGER_DURATION_NS = 120 * 1_000_000_000
@@ -156,7 +156,7 @@ class PcapOptions:
     fingerprint: str = "stat"  # "sha256" re-reads source bytes on every invocation
     sampling_seed: int = 2026
     unlabeled: bool = False
-    include_udp: bool = False
+    include_udp: bool = True
     flow_mode: str = "cicflowmeter"
 
 
@@ -495,7 +495,7 @@ def _iter_packet_records(
     path: Path,
     capture: dict[str, Any] | None = None,
     *,
-    include_udp: bool = False,
+    include_udp: bool = True,
     flow_mode: str = "cicflowmeter",
     with_native: bool = False,
     progress_callback=None,
@@ -611,7 +611,8 @@ def _flow_events(packets, options: PcapOptions):
 
     def collect_cic(now_ns: int):
         # The reference collects on packet events, not on every packet.
-        # At collection time, either idle >= 240 s or duration >= 90 s
+        # At collection time, either idle >= the configured timeout (240 s
+        # by default) or duration >= 90 s
         # is sufficient. Duration is latest observed time - first time.
         for key, flow in list(active.items()):
             if (
@@ -708,9 +709,13 @@ def _flow_events(packets, options: PcapOptions):
             active.move_to_end(key)
         yield flow, packet, native
         if cic:
+            # Keep the upstream early-GC branch separate: only an existing,
+            # non-expired bucket can enter it. FIN does not close a flow itself.
+            if fin_gc:
+                yield from collect_cic(packet.time_ns)
+                continue
             if (
-                fin_gc
-                or processed % CIC_PACKETS_PER_GC == 0
+                processed % CIC_PACKETS_PER_GC == 0
                 or flow.last_ns - flow.first_ns > CIC_TRIGGER_DURATION_NS
             ):
                 yield from collect_cic(packet.time_ns)
@@ -720,6 +725,14 @@ def _flow_events(packets, options: PcapOptions):
 
     for flow in active.values():
         yield flow, None, None
+
+
+def _flow_duration_ns(flow: _Flow, options: PcapOptions) -> int:
+    """CICFlowMeter duration is latest timestamp minus first observed timestamp."""
+    if options.flow_mode == "cicflowmeter":
+        return flow.last_ns - flow.first_ns
+    # Legacy last_ns uses the capture watermark, not the flow's own timestamp.
+    return flow.max_packet_ns - flow.min_packet_ns
 
 
 def _feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
@@ -791,7 +804,7 @@ def _extract_to_sqlite(
                 (
                     flow.identity,
                     flow.full_n,
-                    flow.max_packet_ns - flow.min_packet_ns,
+                    _flow_duration_ns(flow, options),
                     flow.protocol,
                 ),
             )
@@ -869,6 +882,8 @@ def _replay_selected_flows(
     if set(expected_stats) != wanted or _stat(path) != identity["stat"]:
         raise RuntimeError(f"Raw cache/source mismatch: {database}")
 
+    if identity.get("raw_cache_version", RAW_CACHE_VERSION) != RAW_CACHE_VERSION:
+        raise RuntimeError(f"Outdated raw cache: {database}; rebuild before native replay")
     parser_options = identity.get("parser_options", identity)
     options = PcapOptions(
         **{
@@ -998,7 +1013,7 @@ def _replay_selected_flows(
         rows, prefix, lengths, times = pending.pop(fid)
         expected, protocol = _load_sequence_and_protocol(database, fid)
         actual = np.asarray(rows, dtype="<f8").T
-        stats = (flow.full_n, flow.max_packet_ns - flow.min_packet_ns, flow.protocol)
+        stats = (flow.full_n, _flow_duration_ns(flow, options), flow.protocol)
         if (
             fid in result
             or not np.array_equal(actual, expected)
@@ -1152,7 +1167,7 @@ def _dataset_statistics(
     duplicates,
     cache_key,
     *,
-    include_udp: bool = False,
+    include_udp: bool = True,
     flow_mode: str = "cicflowmeter",
 ):
     """Aggregate exact full-flow statistics for selected real flows, before augmentation."""

@@ -26,12 +26,12 @@ flags.DEFINE_enum(
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
-    30.0,
+    240.0,
     "Idle expiry in seconds. Zero disables idle expiry, not CIC duration-based GC.",
 )
 flags.DEFINE_bool(
     "include_udp",
-    False,
+    True,
     "Include UDP flows alongside TCP flows when parsing raw PCAP files.",
 )
 flags.DEFINE_string(

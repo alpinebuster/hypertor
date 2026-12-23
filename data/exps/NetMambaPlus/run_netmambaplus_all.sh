@@ -50,12 +50,12 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
   echo "Q_QUERY must be a positive integer" >&2; exit 2
 fi
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=0}"
+: "${INCLUDE_UDP:=1}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${AUG_SEED:=2000}"
 : "${PACKET_LIMIT:=256}"
-: "${IDLE_TIMEOUT:=30}"
+: "${IDLE_TIMEOUT:=240}"
 : "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"

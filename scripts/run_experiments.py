@@ -226,7 +226,7 @@ def comparison_commands(args, cfg):
                 "INCLUDE_UDP": str(int(args.include_udp)),
                 "PCAP_FLOW_MODE": "cicflowmeter",
                 "PCAP_DEDUPLICATE": "1",
-                "IDLE_TIMEOUT": "30",
+                "IDLE_TIMEOUT": str(args.idle_timeout),
                 "RECURSIVE": str(int(args.recursive)),
             }
             flags = [
@@ -732,7 +732,7 @@ def base_flags(args, config, run):
         "--newold_flows=1",
         "--num_flows=1",
         "--pcap_flow_mode=cicflowmeter",
-        "--pcap_idle_timeout=30",
+        f"--pcap_idle_timeout={args.idle_timeout}",
         "--pcap_packet_limit=256",
         "--pcap_deduplicate=true",
         "--pcap_strict_labels=true",
@@ -1169,8 +1169,9 @@ def parser():
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--include-udp", action=argparse.BooleanOptionalAction, default=False
+        "--include-udp", action=argparse.BooleanOptionalAction, default=True
     )
+    p.add_argument("--idle-timeout", type=float, default=240.0)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--collect-only", action="store_true")

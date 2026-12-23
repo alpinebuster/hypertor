@@ -43,10 +43,10 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
 fi
 : "${SAMPLES_PER_LABEL:=0}"
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=0}"
+: "${INCLUDE_UDP:=1}"
 : "${PCAP_FLOW_MODE:=cicflowmeter}"
 : "${PCAP_DEDUPLICATE:=1}"
-: "${IDLE_TIMEOUT:=30}"
+: "${IDLE_TIMEOUT:=240}"
 : "${RECURSIVE:=1}"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES

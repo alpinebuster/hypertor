@@ -1146,8 +1146,8 @@ def parser():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
+        default=True,
+        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
     p.add_argument(
         "--pcap-flow-mode",
@@ -1203,7 +1203,7 @@ def parser():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
 
     for k, v in dict(
-        idle_timeout=30.0,
+        idle_timeout=240.0,
         train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,

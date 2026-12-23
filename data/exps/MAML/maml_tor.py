@@ -742,13 +742,13 @@ def parser():
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--packet-limit", type=int, default=256)
-    p.add_argument("--idle-timeout", type=float, default=30.0)
+    p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
+        default=True,
+        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
     p.add_argument(
         "--pcap-flow-mode",

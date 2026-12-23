@@ -185,7 +185,7 @@ def _native_packet_part(packet):
 
 
 def capture_arrays(
-    path, idle_timeout=30.0, min_packets=5, include_udp=False, flow_mode="cicflowmeter"
+    path, idle_timeout=240.0, min_packets=5, include_udp=True, flow_mode="cicflowmeter"
 ):
     """Standalone capture encoding; use the same partition engine as raw cache."""
     options = pc.PcapOptions(
@@ -1335,8 +1335,8 @@ def parser():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
+        default=True,
+        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
     p.add_argument(
         "--pcap-flow-mode",
@@ -1345,7 +1345,7 @@ def parser():
         help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--packet-limit", type=int, default=256)
-    p.add_argument("--idle-timeout", type=float, default=30.0)
+    p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument(
         "--pcap-sampling-seed",
         "--data-seed",

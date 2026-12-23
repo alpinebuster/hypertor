@@ -56,11 +56,8 @@ def extract(tmp_path, monkeypatch, packets, **kwargs):
             yield packet
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
-    # These regression tests exercise CICFlowMeter's 240 s default and both
-    # protocols; paper-table preprocessing defaults are asserted separately.
-    option_values = {"idle_timeout": 240.0, "include_udp": True}
-    option_values.update(kwargs)
-    options = pc.PcapOptions(**option_values)
+    # Exercise the production defaults, not test-only timeout/protocol overrides.
+    options = pc.PcapOptions(**kwargs)
     pc._extract_to_sqlite(source, output, options, {"stat": pc._stat(source)})
     with pc._read_db(output) as db:
         rows = db.execute(
@@ -71,6 +68,26 @@ def extract(tmp_path, monkeypatch, packets, **kwargs):
     assert len(rows) == capture["flow_count"]
     assert sum(row[0] for row in rows) == capture["accepted_packet_count"]
     return output, rows, capture
+
+
+def test_default_timeout_and_udp_match_reference(tmp_path, monkeypatch):
+    options = pc.PcapOptions()
+    assert options.idle_timeout == 240.0
+    assert options.include_udp is True
+    _, rows, _ = extract(
+        tmp_path,
+        monkeypatch,
+        [pkt(0), pkt(31, reverse=True), pkt(32, port=10001, protocol=17)],
+    )
+    assert rows == [(2, 31 * NS, 6, 2), (1, 0, 17, 1)]
+
+
+def test_out_of_order_duration_uses_first_observed_timestamp(tmp_path, monkeypatch):
+    packets = [pkt(100), pkt(70, reverse=True), pkt(110)]
+    _, rows, _ = extract(tmp_path, monkeypatch, packets)
+    assert rows == [(3, 10 * NS, 6, 3)]
+    _, rows, _ = extract(tmp_path, monkeypatch, packets, flow_mode="legacy")
+    assert rows == [(3, 40 * NS, 6, 3)]
 
 
 def test_default_merges_syn_fin_rst_and_keeps_prefix_cap(tmp_path, monkeypatch):
@@ -273,7 +290,7 @@ def test_real_capture_ipv4_tcp_udp_only(tmp_path, extension):
             for packet in packets:
                 writer.write(packet)
     output = tmp_path / "raw.sqlite3"
-    pc._extract_to_sqlite(source, output, pc.PcapOptions(include_udp=True), {"stat": pc._stat(source)})
+    pc._extract_to_sqlite(source, output, pc.PcapOptions(), {"stat": pc._stat(source)})
     with pc._read_db(output) as db:
         assert db.execute(
             "SELECT packet_count,protocol FROM flow_stats ORDER BY id"

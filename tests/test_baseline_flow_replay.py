@@ -108,6 +108,19 @@ def test_replay_fails_on_wrong_stats(tmp_path, monkeypatch):
         pc._replay_selected_flows(source, db, {0}, lambda *args: None)
 
 
+def test_replay_rejects_old_raw_cache_version(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+
+    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions())
+    with sqlite3.connect(db) as conn:
+        identity = json.loads(conn.execute("SELECT json FROM meta").fetchone()[0])
+        identity["raw_cache_version"] = pc.RAW_CACHE_VERSION - 1
+        conn.execute("UPDATE meta SET json=?", (json.dumps(identity),))
+    with pytest.raises(RuntimeError, match="Outdated raw cache"):
+        pc._replay_selected_flows(source, db, {0}, lambda *args: None)
+
+
 ADAPTERS = [
     "LEXNet/lexnet_tor.py",
     "MAML/maml_tor.py",
@@ -191,8 +204,8 @@ def test_adapter_default_and_legacy_flags(relative):
             )
     defaults = parser.parse_args(required)
     assert defaults.pcap_flow_mode == "cicflowmeter"
-    assert defaults.idle_timeout == 30.0
-    assert defaults.include_udp is False and defaults.deduplicate is True
+    assert defaults.idle_timeout == 240.0
+    assert defaults.include_udp is True and defaults.deduplicate is True
     old = parser.parse_args(
         required
         + [
