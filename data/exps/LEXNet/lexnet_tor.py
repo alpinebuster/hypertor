@@ -72,7 +72,12 @@ def signed_sizes(raw):
 
     z = np.zeros(T, dtype=np.float32)
     n = min(T, selected.shape[1])
-    z[:n] = selected[0, :n] * selected[1, :n]
+    # ISCX Tor is an MTU-1500 IPv4 capture. A small number of GRO/LRO
+    # super-packets (>1500 B) must not set the global MinMaxScaler range.
+    packet_lengths = np.clip(
+        selected[1, :n], 0.0, pc.NORMALIZATION["packet_length_bytes"]
+    )
+    z[:n] = selected[0, :n] * packet_lengths
 
     return z
 

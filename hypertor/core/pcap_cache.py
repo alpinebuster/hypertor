@@ -34,8 +34,8 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 3
-VIEW_CACHE_VERSION = 5
+RAW_CACHE_VERSION = 4
+VIEW_CACHE_VERSION = 6
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -111,10 +111,18 @@ def select_feature_axis(array, feature_names, *, axis):
         )
     indices = tuple(FEATURE_INDEX[name] for name in names)
     return np.take(values, indices, axis=axis)
+
+
 NORMALIZATION = {
-    "version": "fixed-scale-log-cumulative-iat",
+    "version": "ip-mtu1500-log-per-packet-iat-v2",
+    # The model consumes IPv4 packet length, not Ethernet frame length.
+    # ISCX Tor should be MTU-bounded; larger captures are offload/jumbo
+    # artifacts and are clipped before they can dominate MinMax/conv scales.
     "packet_length_bytes": 1500.0,
+    # Scale log(1 + per-packet IAT in microseconds); raw cache keeps
+    # cumulative relative timestamps for replay/simulation.
     "elapsed_time_us": 1_000_000.0,
+    "time_representation": "per_packet_iat_us",
     "tcp_window_bytes": 65535.0,
     "ttl": 255.0,
 }
@@ -190,7 +198,9 @@ class _Flow:
     syn_sequence: int | None
     protocol: int
     # pkt_usec_seq is cumulative nonnegative inter-arrival time in microseconds.
-    # Keep its clock state independently of CICFlowMeter's max-timestamp state.
+    # High-water timestamp used to derive monotonic relative time/IAT. This
+    # mirrors CICFlowMeter's Flow.latest_timestamp and prevents out-of-order
+    # capture records from inflating the cumulative clock.
     previous_packet_ns: int | None = None
     elapsed_us: int = 0
     rows: list[list[float]] | None = dataclasses.field(default_factory=list)
@@ -521,6 +531,13 @@ def _iter_packet_records(
                 lo, hi = capture["first_ns"], capture["last_ns"]
                 capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
                 capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
+                previous_capture_ns = capture.get("_last_seen_ns")
+                if previous_capture_ns is not None and time_ns < previous_capture_ns:
+                    capture["timestamp_regressions"] += 1
+                    capture["max_backward_ns"] = max(
+                        capture["max_backward_ns"], previous_capture_ns - time_ns
+                    )
+                capture["_last_seen_ns"] = time_ns
             if progress_callback is not None:
                 progress_callback(packet_count)
 
@@ -569,6 +586,13 @@ def _iter_packet_records(
             ipv4 = isinstance(ip, IP)
 
             ipflags = int(ip.flags) if ipv4 else 0
+            ip_total_length = getattr(ip, "len", None) if ipv4 else None
+            ip_header_length = int(getattr(ip, "ihl", 5) or 5) * 4
+            valid_ip_length = (
+                ip_total_length is not None
+                and int(ip_total_length) >= ip_header_length
+            )
+            packet_length = int(ip_total_length) if valid_ip_length else len(ip)
             record = PacketRecord(
                 time_ns=time_ns,
                 version=4 if ipv4 else 6,
@@ -577,8 +601,9 @@ def _iter_packet_records(
                 dst=str(ip.dst),
                 sport=int(transport.sport),
                 dport=int(transport.dport),
-                # length=len(packet),
-                length=len(ip),
+                # Darkflow's IPv4 PacketFeatures.length is the IP total_length.
+                # Do not include the Ethernet header as CICFlowMeter's len(packet) does.
+                length=packet_length,
                 flags=flags,
                 sequence=sequence,
                 window=window,
@@ -740,16 +765,21 @@ def _flow_duration_ns(flow: _Flow, options: PcapOptions) -> int:
 
 
 def _feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
-    """Build the raw row; elapsed time is cumulative nonnegative IAT in us.
+    """Build a raw row with monotonic cumulative relative time in microseconds.
 
-    This matches the native NetMambaPlus replay convention:
-    iat[0] = 0; iat[i] = max(0, round(t[i] - t[i-1], 6 seconds));
-    pkt_usec_seq = cumsum(iat) * 1e6.
+    Raw storage keeps cumulative relative time because the TCP simulator edits
+    packet timestamps. Use a running timestamp high-water mark (as CICFlowMeter
+    does with ``latest_timestamp``), not the immediately previous capture
+    record: otherwise a timestamp regression followed by a forward packet
+    counts the same interval twice.
     """
-    if flow.previous_packet_ns is not None:
-        delta_ns = max(0, packet.time_ns - flow.previous_packet_ns)
-        flow.elapsed_us += max(0, int(round(delta_ns / 1000.0)))
-    flow.previous_packet_ns = packet.time_ns
+    if flow.previous_packet_ns is None:
+        flow.previous_packet_ns = packet.time_ns
+    else:
+        current_ns = max(flow.previous_packet_ns, packet.time_ns)
+        delta_ns = current_ns - flow.previous_packet_ns
+        flow.elapsed_us += int(round(delta_ns / 1000.0))
+        flow.previous_packet_ns = current_ns
 
     return [
         1 if (packet.src, packet.sport) == flow.origin else -1,
@@ -784,7 +814,14 @@ def _extract_to_sqlite(
     os.close(fd)
     connection = sqlite3.connect(name)
     count = processed = 0
-    capture = {"packet_count": 0, "first_ns": None, "last_ns": None}
+    capture = {
+        "packet_count": 0,
+        "first_ns": None,
+        "last_ns": None,
+        "timestamp_regressions": 0,
+        "max_backward_ns": 0,
+        "_last_seen_ns": None,
+    }
     initial_stat = _stat(path)
     if initial_stat != identity["stat"]:
         connection.close()
@@ -888,6 +925,14 @@ def _extract_to_sqlite(
 
         capture["flow_count"] = count
         capture["accepted_packet_count"] = processed
+        capture.pop("_last_seen_ns", None)
+        if capture["timestamp_regressions"]:
+            LOG.warning(
+                "[PCAP TIMESTAMP ORDER] %s regressions=%d max_backward_ms=%.3f",
+                path.name,
+                capture["timestamp_regressions"],
+                capture["max_backward_ns"] / 1_000_000.0,
+            )
         connection.execute("INSERT INTO capture_stats VALUES (?)", (_json(capture),))
         connection.execute("INSERT INTO meta VALUES (?)", (_json(identity),))
         connection.commit()
@@ -1260,6 +1305,7 @@ def _dataset_statistics(
     lo, hi = None, None
     packet_counts, durations_ns = [], []
     per_pcap_flows = {}
+    per_pcap_timestamp_order = {}
     for source, database in raw_sources:
         with _read_db(database) as connection:
             capture = json.loads(
@@ -1267,6 +1313,22 @@ def _dataset_statistics(
             )
             original[source["label"]] += int(capture["flow_count"])
             per_pcap_flows[source["path"]] = int(capture["flow_count"])
+            per_pcap_timestamp_order[source["path"]] = {
+                "regressions": int(capture.get("timestamp_regressions", 0)),
+                "max_backward_ms": float(
+                    capture.get("max_backward_ns", 0) / 1_000_000.0
+                ),
+                "capture_start": (
+                    _utc_date(capture["first_ns"])
+                    if capture["first_ns"] is not None
+                    else None
+                ),
+                "capture_end": (
+                    _utc_date(capture["last_ns"])
+                    if capture["last_ns"] is not None
+                    else None
+                ),
+            }
             if capture["first_ns"] is not None:
                 lo = capture["first_ns"] if lo is None else min(lo, capture["first_ns"])
                 hi = capture["last_ns"] if hi is None else max(hi, capture["last_ns"])
@@ -1307,6 +1369,7 @@ def _dataset_statistics(
         "include_udp": include_udp,
         "flow_mode": flow_mode,
         "per_pcap_flows": per_pcap_flows,
+        "per_pcap_timestamp_order": per_pcap_timestamp_order,
         "transport_protocols": ["TCP", "UDP"] if include_udp else ["TCP"],
         "original_flows": sum(original.values()),
         "eligible_flows": sum(eligible.values()),
@@ -1388,12 +1451,17 @@ def _fit(sequence: np.ndarray, length: int) -> np.ndarray:
 
 
 def _normalize_features(sequence: np.ndarray) -> np.ndarray:
-    """Scale a fitted (15, T) transport-packet sequence for the NPZ view.
+    """Build the 3-channel model view from raw packet direction/size/time.
 
-    Preserve direction, binary flags and all-zero padding. Return a new
-    `float32` array so raw sequences remain available to the TCP simulator.
+    Raw ``pkt_usec_seq`` stores cumulative relative timestamps for simulation.
+    The model receives per-packet IAT (difference of those timestamps), which
+    is the packet-sequence convention used by CICFlowMeter's
+    ``PacketTime.relative_time_list`` and by NetMambaPlus in this repository.
+    Direction, flags and all-zero padding are preserved.
     """
-    x = np.array(sequence, dtype=np.float32, copy=True)
+    # Difference cumulative timestamps in float64 before casting to model
+    # precision; float32 cannot resolve microsecond gaps after long elapsed time.
+    x = np.array(sequence, dtype=np.float64, copy=True)
     if x.ndim != 2 or x.shape[0] != LEN_FEATURES:
         raise ValueError("Expected transport sequence with shape (15, T)")
     if not np.isfinite(x).all() or np.any(x[2] < 0):
@@ -1401,12 +1469,21 @@ def _normalize_features(sequence: np.ndarray) -> np.ndarray:
             "Invalid transport features: nonfinite value or negative elapsed time"
         )
 
-    x[1] /= NORMALIZATION["packet_length_bytes"]
-    # Elapsed time (microseconds)
-    x[2] = np.log1p(x[2]) / np.log1p(NORMALIZATION["elapsed_time_us"])
+    present = x[0] != 0
+    length_cap = NORMALIZATION["packet_length_bytes"]
+    x[1] = np.clip(x[1], 0.0, length_cap) / length_cap
+
+    # Convert cumulative relative time to local inter-arrival time. Ignore
+    # padding, and clamp timestamp regressions without reordering packets.
+    elapsed = np.maximum.accumulate(np.maximum(x[2, present], 0.0))
+    iat_us = np.zeros_like(x[2])
+    if elapsed.size:
+        iat_us[present] = np.diff(elapsed, prepend=elapsed[0])
+    x[2] = np.log1p(iat_us) / np.log1p(NORMALIZATION["elapsed_time_us"])
+
     x[3] /= NORMALIZATION["tcp_window_bytes"]
     x[12] /= NORMALIZATION["ttl"]
-    return x
+    return x.astype(np.float32, copy=False)
 
 
 @contextlib.contextmanager

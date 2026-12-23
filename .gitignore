@@ -31,3 +31,4 @@ test
 *-old
 *.run
 *.whl
+cli.txt

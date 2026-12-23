@@ -236,11 +236,11 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
             raise RuntimeError(
                 f"Selected flow {flow.identity} has insufficient packets"
             )
-        iat = np.asarray(
-            [0.0]
-            + [max(0.0, round(float(b - a), 6)) for a, b in zip(times, times[1:])],
-            dtype=np.float64,
+        packet_times = np.maximum.accumulate(
+            np.asarray(times, dtype=np.float64)
         )
+        iat = np.diff(packet_times, prepend=packet_times[0])
+        iat = np.maximum(np.round(iat, 6), 0.0)
         raw = expected.copy()
         raw[pc.FEATURE_INDEX["pkt_len_seq"]] = np.asarray(
             lengths, dtype=np.float64

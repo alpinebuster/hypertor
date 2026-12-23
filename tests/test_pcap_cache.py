@@ -100,7 +100,8 @@ def test_pkt_usec_seq_is_cumulative_nonnegative_iat_in_microseconds():
         )
 
     # 0 us, +100 us, then an out-of-order packet (-20 us -> 0 IAT),
-    # followed by +50 us. Cumulative IAT must remain monotonic.
+    # followed by +30 us relative to the latest observed timestamp.
+    # The cumulative relative clock must not count the 20 us regression twice.
     timestamps = [
         1_000_000_000,
         1_000_100_000,
@@ -108,27 +109,44 @@ def test_pkt_usec_seq_is_cumulative_nonnegative_iat_in_microseconds():
         1_000_130_000,
     ]
     elapsed = [pc._feature_row(flow, packet(t))[2] for t in timestamps]
-    assert elapsed == [0.0, 100.0, 100.0, 150.0]
+    assert elapsed == [0.0, 100.0, 100.0, 130.0]
 
 
-def test_fixed_scale_normalization_uses_microseconds_and_preserves_direction():
-    x = np.zeros((pc.LEN_FEATURES, 3), dtype=np.float32)
-    x[0] = [1.0, -1.0, 1.0]
-    x[1] = [1500.0, 750.0, 0.0]
-    x[2] = [0.0, 1_000_000.0, 2_000_000.0]
+def test_fixed_scale_normalization_uses_packet_iat_and_clips_mtu_outliers():
+    x = np.zeros((pc.LEN_FEATURES, 4), dtype=np.float32)
+    x[0] = [1.0, -1.0, 1.0, 0.0]
+    x[1] = [1500.0, 750.0, 8080.0, 0.0]
+    # Raw cache stores cumulative relative time, not per-packet IAT.
+    x[2] = [0.0, 1_000_000.0, 1_500_000.0, 0.0]
 
     normalized = pc._normalize_features(x)
     np.testing.assert_array_equal(normalized[0], x[0])
-    np.testing.assert_allclose(normalized[1], [1.0, 0.5, 0.0])
+    np.testing.assert_allclose(normalized[1], [1.0, 0.5, 1.0, 0.0])
     np.testing.assert_allclose(
         normalized[2],
         [
             0.0,
             1.0,
-            np.log1p(2_000_000.0) / np.log1p(1_000_000.0),
+            np.log1p(500_000.0) / np.log1p(1_000_000.0),
+            0.0,
         ],
     )
-    assert np.all(np.diff(normalized[2]) >= 0)
+
+
+def test_iat_is_differenced_in_float64_before_model_cast():
+    x = np.zeros((pc.LEN_FEATURES, 3), dtype=np.float64)
+    x[0] = [1.0, -1.0, 1.0]
+    x[2] = [0.0, 100_000_000.0, 100_000_001.0]
+
+    normalized = pc._normalize_features(x)
+    np.testing.assert_allclose(
+        normalized[2],
+        [
+            0.0,
+            np.log1p(100_000_000.0) / np.log1p(1_000_000.0),
+            np.log1p(1.0) / np.log1p(1_000_000.0),
+        ],
+    )
 
 
 def records(nflows=5, npackets=8):
@@ -216,8 +234,9 @@ def test_first_parse_second_cache_hit(setup_data, monkeypatch):
     assert set(first) == {1, 6}  # Missing classes do not renumber other labels.
     assert first[1].shape == (4, 1, 3, 30)
     np.testing.assert_array_equal(first[1][0, 0, 0, :8], [1, -1, 1, -1, 1, -1, 1, -1])
+    expected_iat = np.log1p(10.0) / np.log1p(1e6)
     np.testing.assert_allclose(
-        first[1][0, 0, 2, :8], np.log1p(np.arange(8) * 10) / np.log1p(1e6)
+        first[1][0, 0, 2, :8], [0.0] + [expected_iat] * 7
     )
     assert (first[1][..., 8:] == 0).all()
 
