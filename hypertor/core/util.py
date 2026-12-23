@@ -5,8 +5,7 @@ import glob
 import math
 import os
 import random
-
-from typing import TYPE_CHECKING, Callable, Optional, Iterable, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Iterable, Union
 
 from absl import logging, flags
 import numpy as np
@@ -16,7 +15,6 @@ import torch.nn.functional as F
 import torch.distributed as dist
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
-from torch.utils.tensorboard import SummaryWriter
 
 if TYPE_CHECKING:
     from hypertor.core import transformer
@@ -464,10 +462,17 @@ class MultiFileWriter:
     def __init__(self, logdir: str, **kwargs):
         self.summary_kwargs = dict(kwargs)
         self.logdir = logdir
-        self.writers: dict[Optional[str], SummaryWriter] = {}
+        self.writers: dict[Optional[str], Any] = {}
 
-    def _get_writer(self, writer_name: Optional[str] = "train") -> SummaryWriter:
+    def _get_writer(self, writer_name: Optional[str] = "train"):
         if writer_name not in self.writers:
+            try:
+                from torch.utils.tensorboard import SummaryWriter
+            except ImportError as exc:
+                raise RuntimeError(
+                    "TensorBoard is required for writing training/evaluation logs. "
+                    "Install the project dependencies with `poetry install`."
+                ) from exc
             self.writers[writer_name] = SummaryWriter(
                 os.path.join(self.logdir, writer_name or ""),
                 **self.summary_kwargs,
@@ -650,12 +655,20 @@ def setup_ddp(base_seed: int = 0) -> int:
     return local_rank
 
 
+def _is_ddp_enabled() -> bool:
+    """Return the DDP flag value without requiring Abseil parsing."""
+    try:
+        return bool(FLAGS["use_ddp"].value)
+    except KeyError:
+        return False
+
+
 def _ddp_reduce_scalar(tensor: torch.Tensor) -> float:
     """
     Reduce a scalar tensor across DDP ranks and return mean value (Python float).
     Safe for DDP / non-DDP.
     """
-    if not FLAGS.use_ddp or not dist.is_available() or not dist.is_initialized():
+    if not _is_ddp_enabled() or not dist.is_available() or not dist.is_initialized():
         return tensor.item()
 
     t = tensor.detach()
@@ -666,14 +679,14 @@ def _ddp_reduce_scalar(tensor: torch.Tensor) -> float:
 
 def add_scalar_ddp(name: str, value: torch.Tensor, add_scalar_fn):
     scalar = _ddp_reduce_scalar(value)
-    if not FLAGS.use_ddp or dist.get_rank() == 0:
+    if not _is_ddp_enabled() or dist.get_rank() == 0:
         add_scalar_fn(name, scalar)
 
 
 def add_scalars_ddp(values: dict[str, torch.Tensor], add_scalar_fn):
     for tag, tensor in values.items():
         scalar = _ddp_reduce_scalar(tensor)
-        if not FLAGS.use_ddp or dist.get_rank() == 0:
+        if not _is_ddp_enabled() or dist.get_rank() == 0:
             add_scalar_fn(tag, scalar)
 
 
@@ -682,7 +695,7 @@ def unwrap_model(model):
 
 
 def get_ddp_msg():
-    if FLAGS.use_ddp and dist.is_available() and dist.is_initialized():
+    if _is_ddp_enabled() and dist.is_available() and dist.is_initialized():
         return f"[DDP] global_rank={dist.get_rank()} >>> "
     return ""
 
@@ -722,7 +735,7 @@ def make_optimizer(
 
 
 def dbg_ddp(tag, **tensors):
-    if not FLAGS.use_ddp:
+    if not _is_ddp_enabled():
         return
 
     for k, v in tensors.items():

@@ -62,10 +62,12 @@ def test_make_dataset_helper(
         dataset_info=dataset_info,
     )
 
-    numpy_arr = train_lib.make_numpy_array(
-        data_config,
-        batch_size=model_config.num_transformer_samples,
-        flows_shape=model_config.flows_shape,
+    numpy_arr = datasets.make_numpy_data(
+        ds,
+        batch_size=batch_size,
+        num_labels=num_labels,
+        num_samples_per_label=num_samples_per_label,
+        transpose=False,
     )
     samples = train_lib.make_dataset(
         numpy_arr=numpy_arr,

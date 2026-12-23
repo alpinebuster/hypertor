@@ -8,8 +8,8 @@ from hypertor.core import common_ht
 from hypertor.core import datasets
 from hypertor.core import util
 from hypertor.core import layerwise
-from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import train_lib
+from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 
 
 @pytest.fixture(
@@ -78,10 +78,12 @@ def layerwise_params(request):
         use_label_subset=label_set,
     )
 
-    numpy_arr = train_lib.make_numpy_array(
-        data_config,
-        batch_size=model_config.num_transformer_samples,
-        flows_shape=model_config.flows_shape,
+    numpy_arr = datasets.make_numpy_data(
+        ds,
+        batch_size=batch_size,
+        num_labels=num_labels,
+        num_samples_per_label=num_samples_per_label,
+        transpose=False,
     )
     dataset = train_lib.make_dataset(
         numpy_arr=numpy_arr,

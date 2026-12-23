@@ -5,6 +5,7 @@ from collections import namedtuple
 import pytest
 import torch
 
+from hypertor.core import util
 from hypertor.core.util import (
     SimpleTransformerIO,
     SeparateTransformerIO,
@@ -133,3 +134,7 @@ class TestUtil:
             flows_shape=flows_shape,
             io=io,
         )
+
+
+def test_get_ddp_message_is_safe_before_absl_flag_parsing():
+    assert util.get_ddp_msg() == ""
