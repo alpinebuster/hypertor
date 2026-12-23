@@ -61,7 +61,10 @@ class TCPAugmentationConfig:
     # Inclusive pool of deterministic simulator seeds. The cache builder picks
     # one seed per selected source Flow; a range never multiplies sample count.
     simulation_seeds: tuple[int, int] = (2026, 2026)
-    simulation_samples_perclass: int = 6
+    # Zero means augment every eligible TCP source Flow in the training pool.
+    # Each source receives one deterministic view; it is not duplicated as an
+    # independent Flow, so Support/Query sampling remains source-disjoint.
+    simulation_samples_perclass: int = 0
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.max_rate) or not 0 <= self.max_rate < 1:

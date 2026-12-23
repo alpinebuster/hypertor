@@ -1361,15 +1361,17 @@ def _isolated_seed(seed: int):
         np.random.set_state(np_state)
 
 
-def _build_arrays(selected, augmentation, simulator_class):
+def _build_arrays(selected, augmentation, simulator_class, *, view_index=0):
     """Build one training view per original Flow, optionally replacing it.
 
     ``simulation_samples_perclass`` is a class-level budget across the whole
-    seed range, not a per-seed multiplier. Each selected TCP Flow receives at
-    most one augmented view in this cache. Replacing the clean row (rather than
-    appending another row) preserves the original Flow sampling weight and
-    prevents augmented copies from being mistaken for independent examples by
-    HyperTor's TaskGenerator.
+    seed range, not a per-seed multiplier. A zero/negative budget means all
+    eligible TCP source Flows in the outer Train pool. Each call creates one
+    deterministic augmented view, selected by ``view_index``. Repeated calls
+    with different indices retain the same selected source Flows but use
+    independent simulator RNG streams. Replacing the clean row (rather than
+    appending another row) preserves the original Flow sampling weight; callers
+    that need multiple views attach them to the same source-Flow identity.
     """
     enabled = any(
         getattr(augmentation, name)
@@ -1380,6 +1382,13 @@ def _build_arrays(selected, augmentation, simulator_class):
             "simulate_packet_duplication",
         )
     )
+    if (
+        isinstance(view_index, bool)
+        or not isinstance(view_index, (int, np.integer))
+        or view_index < 0
+    ):
+        raise ValueError("view_index must be a nonnegative integer")
+    view_index = int(view_index)
     first, last = (int(value) for value in augmentation.simulation_seeds)
     simulator = (
         simulator_class(dataclasses.replace(augmentation, seed=None))
@@ -1447,9 +1456,13 @@ def _build_arrays(selected, augmentation, simulator_class):
                         16,
                     )
                     seed = first + (seed_token % seed_count)
-                    derived = int(
-                        _digest([seed, augmentation.seed, base_ids[index]])[:8], 16
-                    )
+                    # Keep the source-Flow selection fixed across views while
+                    # deriving independent deterministic simulator randomness.
+                    # The default view (0) retains the historical seed exactly.
+                    seed_material = [seed, augmentation.seed, base_ids[index]]
+                    if view_index:
+                        seed_material.append(view_index)
+                    derived = int(_digest(seed_material)[:8], 16)
                     with _isolated_seed(derived):
                         sample = simulator.augment_tcp_sequence(sequences[index])
 
@@ -1598,12 +1611,14 @@ def load_pcap_dataset(
     *,
     return_flow_ids=False,
     return_population_counts=False,
+    augmentation_view_index=0,
 ):
     """Cache-first entry point. Source files must still exist for identity checks.
 
     Changing augmentation/seed/sample count reuses raw caches. Raw caches are
     invalidated only by source identity, parser-relevant settings, or an explicit
-    RAW_CACHE_VERSION bump; view caches use effective output-affecting settings.
+    RAW_CACHE_VERSION bump; view caches use effective output-affecting settings,
+    including ``augmentation_view_index``.
     With pcap_train_fraction > 0, split selected original references before
     augmentation; held-out test is always unaugmented. With zero, preserve the
     legacy single-pool behavior. Dataset overview counts describe the full
@@ -1611,6 +1626,13 @@ def load_pcap_dataset(
     """
     from hypertor.aug.tcp import tor
 
+    if (
+        isinstance(augmentation_view_index, bool)
+        or not isinstance(augmentation_view_index, (int, np.integer))
+        or augmentation_view_index < 0
+    ):
+        raise ValueError("augmentation_view_index must be a nonnegative integer")
+    augmentation_view_index = int(augmentation_view_index)
     options = PcapOptions(**(getattr(data_config, "pcap_options", None) or {}))
     if int(data_config.num_samples_per_label) < 0:
         raise ValueError("num_samples_per_label must be nonnegative (0 means all)")
@@ -1741,6 +1763,7 @@ def load_pcap_dataset(
             "unlabeled": bool(options.unlabeled),
         },
         "tcp_augmentation": _effective_augmentation_config(augmentation),
+        "augmentation_view_index": augmentation_view_index,
         "num_samples_per_label": int(data_config.num_samples_per_label),
         "split": split,
         "train_fraction": fraction,
@@ -1832,7 +1855,10 @@ def load_pcap_dataset(
                 )
 
                 output, provenance, counts = _build_arrays(
-                    split_selected, augmentation, tor.TCPSequenceSimulator
+                    split_selected,
+                    augmentation,
+                    tor.TCPSequenceSimulator,
+                    view_index=augmentation_view_index,
                 )
                 # The shared raw-flow cache and simulator retain all 15 fields;
                 # the HyperTor-specific NPZ view stores only its three model inputs.

@@ -42,16 +42,32 @@ def main(argv):
         shuffle_labels_seed=0,
     )
     flows_shape = tuple(map(int, FLAGS.flows_shape))
-    data = load_pcap_dataset(config, flows_shape)
-    for label, array in sorted(data.items()):
-        logging.info(
-            "label=%d class=%s shape=%s dtype=%s",
-            label,
-            CLASS_NAMES[label],
-            array.shape,
-            array.dtype,
+    augmentation_enabled = any(
+        getattr(config.tcp_aug_config, name)
+        for name in (
+            "simulate_nagle",
+            "simulate_packet_shift",
+            "simulate_packet_loss",
+            "simulate_packet_duplication",
         )
-    del data, array  # Release labeled arrays before loading auxiliary pools
+    )
+    view_count = FLAGS.simulation_views_per_flow if augmentation_enabled else 1
+    if not 1 <= view_count <= 4:
+        raise ValueError("--simulation_views_per_flow must be in [1, 4]")
+    for view_index in range(view_count):
+        data = load_pcap_dataset(
+            config, flows_shape, augmentation_view_index=view_index
+        )
+        for label, array in sorted(data.items()):
+            logging.info(
+                "view=%d label=%d class=%s shape=%s dtype=%s",
+                view_index,
+                label,
+                CLASS_NAMES[label],
+                array.shape,
+                array.dtype,
+            )
+        del data, array  # Release labeled arrays before loading auxiliary pools
 
     if FLAGS.use_unlabeled:
         for role, path, label_map in (
@@ -99,6 +115,6 @@ if __name__ == "__main__":
         --nosimulate_packet_loss \
         --nosimulate_packet_duplication \
         --simulation_seeds=2026,2026 \
-        --simulation_samples_perclass=20
+        --simulation_samples_perclass=0
     """
     app.run(main)

@@ -173,17 +173,181 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
 
     assert not (tmp_path / "runs").exists()
 
+    matrix_paths = list(log_root.glob("*.experiment_matrix.json"))
+    assert len(matrix_paths) == 1
+    matrix = json.loads(matrix_paths[0].read_text())
+    assert matrix["protocol"]["effective_split"] == [0.72, 0.08, 0.2]
+    assert matrix["protocol"]["comparison_shots"] == [5, 10]
+    assert matrix["protocol"]["training_seeds"] == [2026, 2027, 2028, 2029, 2030]
+    assert matrix["protocol"]["zero_aug_budget_means_all_tcp_flows"] is True
+    assert matrix["protocol"]["augmentation_policy"] == {
+        "scope": "outer_training_partition_only",
+        "protocols": ["TCP"],
+        "views_per_selected_source_flow": 1,
+        "source_flow_rows_are_duplicated": False,
+        "clean_vs_augmented_sampling_probability": 0.5,
+        "validation_and_test_augmented": False,
+        "budget": "all_eligible_training_tcp_flows",
+    }
+    baseline_example = next(
+        row
+        for row in matrix["records"]
+        if row["kind"] == "baseline"
+        and row["model"] == "MAML"
+        and row["dataset"] == "sc"
+        and row["k"] == 5
+        and row["aug"] == "no_aug"
+        and row["seed"] == 2026
+    )
+    assert baseline_example["run_dir"].endswith(
+        "sc/5shot/no_aug/samples0_train0p8_split2026_flowcicflowmeter_"
+        "idle240p0_udp1_dedup1_clean_support_query_val_v6_"
+        "adaptivekq15_samples0/seed2026"
+    )
+    blocked = [
+        row
+        for row in matrix["records"]
+        if row["model"] == "HyperTransformer"
+    ]
+    assert len(blocked) == len(datasets) * 2 * 2
+    assert all(row["status"] == "blocked" for row in blocked)
+
 
 def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
     assert args.samples_per_label == 0
     assert args.adaptive_query is True
     assert args.train_fraction == 0.8
-    assert args.val_fraction == 0.25
+    assert args.val_fraction == 0.1
+    assert args.simulation_samples == 0
+    assert args.comparison_shots == [5, 10, 20]
+    assert args.comparison_aug_variants == 2
+    assert args.eval_episodes == 1000
+    assert args.seeds == [2026, 2027, 2028, 2029, 2030]
     fixed = launcher.parser().parse_args(
         ["--datasets", "sc", "--dry-run", "--no-adaptive-query"]
     )
     assert fixed.adaptive_query is False
+
+
+def test_plan_covers_paper_experiment_families_and_auxiliary_controls():
+    args = launcher.parser().parse_args(["--dry-run"])
+    cells = launcher.plan(args)
+    tables = {key[0] for key in cells}
+    assert set(launcher.TABLES) <= tables
+    assert sum(key[0] == "main" for key in cells) == 4 * 3 * 2
+    assert sum(key[0] == "vp_context" for key in cells) == 12
+    assert sum(key[0] == "seqlen" for key in cells) == 5
+    seqlen_runs = [
+        run for key, runs in cells.items() if key[0] == "seqlen" for run in runs
+    ]
+    assert {run.dataset for run in seqlen_runs} == {"safesurf2025"}
+    assert {run.t for run in seqlen_runs} == set(launcher.LENGTHS)
+    assert sum(key[0] == "efficiency" for key in cells) == 2
+    assert sum(key[0] == "auxiliary" for key in cells) == 1 + 3 * 6
+
+    for key, runs in cells.items():
+        if key[0] == "auxiliary":
+            for run in runs:
+                assert run.aug == "NoAug"
+                assert run.vp == "off"
+        if key[0] == "main":
+            for run in runs:
+                assert run.vp == "variable"
+                assert run.u == 0
+
+
+def test_collect_populates_baseline_main_and_efficiency_tables(tmp_path):
+    args = launcher.parser().parse_args(
+        [
+            "--datasets",
+            "sc",
+            "--tables",
+            "main",
+            "efficiency",
+            "--result-root",
+            str(tmp_path),
+        ]
+    )
+    metrics = {
+        "meta_model_params_m": 0.5,
+        "target_params_m": 0.6,
+        "gpu_hours": 1.0,
+        "adaptation_ms": 2.0,
+        "query_ms_per_episode": 3.0,
+        "eval_peak_memory_gb": 4.0,
+    }
+    for model in ("ProtoNet", "MAML", "MetaRockETC"):
+        for aug in ("no_aug", "aug"):
+            for index, seed in enumerate(args.seeds):
+                output = launcher.comparison_result_dir(
+                    args, model, "sc", 10, aug, seed
+                )
+                output.mkdir(parents=True, exist_ok=True)
+                result = {
+                    "dataset": "sc",
+                    "k_shot": 10,
+                    "accuracy_pct": 80.0 + index + (1.0 if aug == "aug" else 0.0),
+                    "train_tcp_aug": aug == "aug",
+                    "config": {"seed": seed},
+                    **metrics,
+                }
+                (output / "results.json").write_text(json.dumps(result))
+
+    launcher.collect(args, {}, {})
+    main_tex = (tmp_path / "main.tex").read_text()
+    efficiency_tex = (tmp_path / "efficiency.tex").read_text()
+
+    # Five seeds are averaged, and both augmentation columns are populated.
+    assert "82.00\\%" in main_tex
+    assert "83.00\\%" in main_tex
+    assert "N/A" in main_tex  # NetMamba has no compatible sequence augmentation.
+    assert "MAML & 0.5000 & 0.6000 & 1.0000 & 2.0000 & 3.0000 & 4.0000" in efficiency_tex
+    assert "MACs" not in efficiency_tex
+    assert "HyperTransformer" in efficiency_tex
+
+
+def test_baseline_commands_use_full_selected_augmentation_and_budget():
+    args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
+    commands = {
+        model: (env, command)
+        for _, model, env, command in launcher.comparison_commands(args, {})
+    }
+    for model in ("MAML", "ProtoNet", "MetaRockETC"):
+        command = commands[model][1]
+        assert command[command.index("--simulation-samples-perclass") + 1] == "0"
+        assert command[command.index("--simulation-views-per-flow") + 1] == "2"
+        assert {"--nagle", "--shift", "--loss"} <= set(command)
+    lexnet = commands["LEXNet"][1]
+    assert lexnet[lexnet.index("--aug-variants") + 1] == "2"
+    assert lexnet[lexnet.index("--val-fraction") + 1] == "0.1"
+    netmambaplus_env = commands["NetMambaPlus"][0]
+    assert netmambaplus_env["AUG_VARIANTS"] == "2"
+    assert netmambaplus_env["AUG_NAGLE"] == "1"
+    assert netmambaplus_env["AUG_PACKET_SHIFT"] == "1"
+    assert netmambaplus_env["AUG_PACKET_LOSS"] == "1"
+
+    ours_run = launcher.Run("sc", 5, args.seq_len, aug="SimAll", vp="off")
+    ours = launcher.base_flags(args, {}, ours_run)
+    assert "--simulation_views_per_flow=2" in ours
+
+
+def test_single_operation_augmentation_disables_default_nagle_for_loss():
+    args = launcher.parser().parse_args(
+        ["--datasets", "sc", "--full-aug", "SimLoss", "--dry-run"]
+    )
+    commands = {
+        model: (env, command)
+        for _, model, env, command in launcher.comparison_commands(args, {})
+    }
+    maml = commands["MAML"][1]
+    assert "--no-nagle" in maml
+    assert "--no-shift" in maml
+    assert "--loss" in maml
+    netmambaplus_env = commands["NetMambaPlus"][0]
+    assert netmambaplus_env["AUG_NAGLE"] == "0"
+    assert netmambaplus_env["AUG_PACKET_SHIFT"] == "0"
+    assert netmambaplus_env["AUG_PACKET_LOSS"] == "1"
 
 
 def test_comparison_commands_use_method_native_feature_heights():
@@ -234,6 +398,10 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
             "--datasets",
             "sc",
             "--adaptive-query",
+            "--comparison-shots",
+            "5",
+            "--seeds",
+            "2026",
             "--dry-run",
             "--result-root",
             str(tmp_path / "results"),

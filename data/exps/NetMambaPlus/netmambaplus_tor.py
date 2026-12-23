@@ -695,7 +695,7 @@ def main():
     p.add_argument(
         "--capacity-val-fraction",
         type=float,
-        default=0.25,
+        default=0.1,
         help="Fractional Train-capacity reserve used by the per-class adaptive K/Q planner; adaptation validation uses a separate Train cache.",
     )
     p.add_argument("--val-episodes", type=int, default=16)

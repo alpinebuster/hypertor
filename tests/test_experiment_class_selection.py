@@ -43,6 +43,14 @@ class ExperimentClassSelectionTests(unittest.TestCase):
         self.assertIn("--num_labels=7", sc_flags)
         self.assertIn("--num_labels=8", cic_flags)
 
+    def test_run_experiments_default_aug_budget_means_all_training_tcp_flows(self):
+        args = run_experiments.parser().parse_args(["--dry-run"])
+        flags = run_experiments.base_flags(
+            args, {}, run_experiments.Run("sc", 5, 32, aug="SimAll")
+        )
+        self.assertIn("--simulation_samples_perclass=0", flags)
+        self.assertIn("--simulate_packet_duplication=false", flags)
+
     def test_run_experiments_does_not_add_commands_file_generator(self):
         parser = run_experiments.parser()
         option_strings = {

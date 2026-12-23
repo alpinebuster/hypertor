@@ -454,6 +454,28 @@ def train(
     """Main function training the model."""
     logging.info(f"{util.get_ddp_msg()}Creating the dataset...")
 
+    if not 1 <= FLAGS.simulation_views_per_flow <= 4:
+        raise ValueError("--simulation_views_per_flow must be in [1, 4]")
+    tcp_augmentation_enabled = dataset_config.tcp_aug_config is not None and any(
+        getattr(dataset_config.tcp_aug_config, name)
+        for name in (
+            "simulate_nagle",
+            "simulate_packet_shift",
+            "simulate_packet_loss",
+            "simulate_packet_duplication",
+        )
+    )
+    if (
+        tcp_augmentation_enabled
+        and FLAGS.simulation_views_per_flow > 1
+        and not dataset_config.pcap_train_fraction
+    ):
+        raise ValueError(
+            "Multiple TCP augmentation views require a positive "
+            "--pcap_train_fraction so original Flow IDs can keep all views "
+            "together. Set --simulation_views_per_flow=1 for legacy caches."
+        )
+
     if FLAGS.pcap_adaptive_query and not dataset_config.pcap_train_fraction:
         raise ValueError("Adaptive K/Q requires a positive --pcap_train_fraction")
     if dataset_config.pcap_path:
@@ -472,7 +494,7 @@ def train(
             logging.warning(
                 "[PCAP SPLIT] pcap_train_fraction=0: no flow-disjoint "
                 "Train/Validation/Test split is active; use "
-                "--pcap_train_fraction=0.8 --pcap_val_fraction=0.25 for "
+                "--pcap_train_fraction=0.8 --pcap_val_fraction=0.1 for "
                 "held-out evaluation"
             )
 
@@ -496,6 +518,22 @@ def train(
         numpy_arr, aug_ids = load_pcap_dataset(
             dataset_config, model_config.flows_shape, return_flow_ids=True
         )
+        augmented_view_arrays = [numpy_arr]
+        if tcp_augmentation_enabled:
+            for view_index in range(1, FLAGS.simulation_views_per_flow):
+                view_data, view_ids = load_pcap_dataset(
+                    dataset_config,
+                    model_config.flows_shape,
+                    return_flow_ids=True,
+                    augmentation_view_index=view_index,
+                )
+                for label in numpy_arr:
+                    if not np.array_equal(aug_ids[label], view_ids[label]):
+                        raise RuntimeError(
+                            "TCP augmentation variants do not share the same "
+                            f"original Flow IDs for class {label}"
+                        )
+                augmented_view_arrays.append(view_data)
         if (
             not 0 <= FLAGS.pcap_val_fraction < 1
             or min(FLAGS.pcap_val_every, FLAGS.pcap_val_episodes) < 1
@@ -546,6 +584,7 @@ def train(
                 clean_cfg, model_config.flows_shape, return_flow_ids=True
             )
         fit, clean_fit, val = {}, {}, {}
+        fit_augmented_views = {} if tcp_augmentation_enabled else None
         n = model_config.num_labels
         if episode_plan is not None:
             required = {
@@ -575,6 +614,11 @@ def train(
                 clean_ids[label], aug_ids[label]
             ):
                 raise RuntimeError("Clean/augmented Flow views are not aligned")
+            for view_data in augmented_view_arrays:
+                if view_data[label].shape != clean[label].shape:
+                    raise RuntimeError(
+                        f"Augmentation view shape mismatch for class {label}"
+                    )
             # Canonical ID order, shared with the episodic baseline partition.
             order = np.argsort(clean_ids[label])
             a, b = validation_indices(
@@ -585,14 +629,23 @@ def train(
                 required,
             )
             a, b = order[a], order[b]
-            for array in (clean_ids[label], clean[label], numpy_arr[label], a, b):
+            for array in (clean_ids[label], clean[label], a, b):
                 signature.update(str(array.shape).encode())
                 signature.update(array.tobytes())
             fit[label], clean_fit[label], val[label] = (
-                numpy_arr[label][a],
+                augmented_view_arrays[0][label][a],
                 clean[label][a],
                 clean[label][b],
             )
+            for view_index, view_data in enumerate(augmented_view_arrays):
+                signature.update(f"augmentation-view-{view_index}".encode())
+                signature.update(str(view_data[label][a].shape).encode())
+                signature.update(view_data[label][a].tobytes())
+            if fit_augmented_views is not None:
+                fit_augmented_views[label] = np.stack(
+                    [view_data[label][a] for view_data in augmented_view_arrays],
+                    axis=1,
+                )
             logging.info("class=%s fit=%s validation=%s", label, len(a), len(b))
         run_signature = signature.hexdigest()
         prior = util.latest_checkpoint(FLAGS.train_log_dir)
@@ -605,7 +658,11 @@ def train(
                 "Checkpoint data/config differs from this run; use a fresh --train_log_dir"
             )
         numpy_arr = fit
-        dataset_config = dataclasses.replace(dataset_config, clean_views=clean_fit)
+        dataset_config = dataclasses.replace(
+            dataset_config,
+            clean_views=clean_fit,
+            augmented_views=fit_augmented_views,
+        )
         # Do not even load outer Test during optimization. Validation uses the
         # outer Train's clean rows and the train-side auxiliary capture, if needed.
         test_numpy_arr = val if train_config.validation_every else fit

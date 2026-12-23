@@ -24,8 +24,9 @@ class's disjoint Fit/Validation/Test pools:
 
 Adaptive mode preserves the requested outer Train/Test ratio (default 80/20)
 instead of moving extra Eligible flows from Train to Test to satisfy the
-requested K. The default 25% validation split is then taken only from outer
-Train, yielding approximately 60% Fit/Train, 20% Validation, and 20% Test.
+requested K. The default 10% validation split is then taken only from outer
+Train, yielding 72% Fit/Train, 8% Validation, and 20% Test, matching the paper's
+72:8:20 partition.
 For small classes, the effective per-class K/Q may therefore be lower than the
 requested 5/10/20-shot setting; the requested K/Q, each class's effective K/Q,
 limiting pool, and per-class pool counts are written to the episode plan in the
@@ -48,6 +49,27 @@ flow-disjoint Fit/Validation/Test partition assigns all Eligible original
 flows to one of those pools, while each episode draws its class-wise K/Q
 samples from the relevant pool. It does not put validation or Test flows into
 gradient updates.
+
+## TCP sequence augmentation budget
+
+For TCP sequence augmentation, `simulation_samples_perclass=0` means every
+eligible TCP source Flow in the outer Train pool is augmented. The independent
+`simulation_views_per_flow` setting controls the number of deterministic views
+per selected source Flow. The experiment launcher sets it to
+`--comparison-aug-variants` (2 by default), so HyperTor, MAML, ProtoNet and
+MetaRockETC use two variants per TCP source Flow. The original clean view is
+retained; HyperTor samples clean/augmented views 1:1, while episodic baselines
+sample one row per source Flow (clean with probability 0.5, otherwise one of
+the augmented variants uniformly). Thus, additional variants increase view
+diversity without increasing a source Flow's episode-sampling weight. UDP,
+Validation and Test flows remain unaugmented. Set a positive
+`simulation_samples_perclass` only when an intentional per-class source-Flow
+cap is required. The
+`SimAll` setting combines Nagle coalescence/segmentation, packet shift, and
+packet loss; the three individual settings isolate the corresponding Nagle,
+shift, or loss operation. Nagle's packet coalescence/segmentation changes the
+observed packet count and packet lengths; the separate retransmission-style
+duplication operator remains disabled in this experiment matrix.
 
 ## HyperTor BatchNorm
 

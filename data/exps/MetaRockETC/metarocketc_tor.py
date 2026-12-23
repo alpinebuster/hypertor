@@ -369,6 +369,7 @@ def load_split_data(args):
             "split_seed": args.split_seed,
             "minimum_test_flows": min_test_flows,
         },
+        "simulation_views_per_flow": int(args.simulation_views_per_flow),
         "train_augmentation": dataclasses.asdict(train_aug),
         "test_augmentation": dataclasses.asdict(test_aug),
         "shape": [args.height, args.seq_len],
@@ -397,7 +398,12 @@ def load_split_data(args):
                 logging.info("[METAROCKETC SPLIT CACHE MISS] %s", split_cache)
                 train_arrays, train_provenance, train_aug_counts = (
                     validation.build_training_views(
-                        pc, train_selected, train_aug, test_aug, TCPSequenceSimulator
+                        pc,
+                        train_selected,
+                        train_aug,
+                        test_aug,
+                        TCPSequenceSimulator,
+                        views_per_flow=args.simulation_views_per_flow,
                     )
                 )
                 test_arrays, test_provenance, test_aug_counts = pc._build_arrays(
@@ -449,6 +455,12 @@ def load_split_data(args):
                     row["test_array_samples"] = int(len(test_data[label]))
                     row["train_augmented_samples"] = int(
                         train_aug_counts[str(label)]["augmented"]
+                    )
+                    row["train_augmented_views"] = int(
+                        train_aug_counts[str(label)].get("augmented_views", 0)
+                    )
+                    row["train_unique_augmented_sources"] = int(
+                        train_aug_counts[str(label)].get("unique_augmented_sources", 0)
                     )
                     row["test_augmented_samples"] = int(
                         test_aug_counts[str(label)]["augmented"]
@@ -982,7 +994,14 @@ def parser():
         default=[2026, 2026],
         help="Inclusive TCP augmentation seed range; default creates one view per selected TCP Flow.",
     )
-    p.add_argument("--simulation-samples-perclass", type=int, default=20)
+    p.add_argument("--simulation-samples-perclass", type=int, default=0, help="0 augments every eligible training TCP Flow")
+    p.add_argument(
+        "--simulation-views-per-flow",
+        type=int,
+        choices=range(1, 5),
+        default=2,
+        help="Number of deterministic augmented views per selected TCP Flow (1..4).",
+    )
     p.add_argument("--tcp-config-json")
     p.add_argument("--n-way", type=int, default=None)
     p.add_argument("--k-shot", type=int, choices=[5, 10, 20], default=10)
@@ -1216,6 +1235,8 @@ def main():
         or args.warmup < 0
     ):
         raise ValueError("Positive sizes/steps and nonnegative warmup required")
+    if not 1 <= args.simulation_views_per_flow <= 4:
+        raise ValueError("--simulation-views-per-flow must be in [1, 4]")
     if args.tcp_aug and not any([args.nagle, args.shift, args.loss, args.duplication]):
         raise ValueError("--tcp-aug requires at least one simulator flag")
     if not 0.0 < args.train_fraction < 1.0:

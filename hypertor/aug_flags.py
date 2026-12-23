@@ -48,6 +48,11 @@ flags.DEFINE_list(
 )
 flags.DEFINE_integer(
     "simulation_samples_perclass",
-    20,
-    "Total number of distinct TCP source Flows to augment per class across all seeds.",
+    0,
+    "Distinct TCP source Flows to augment per class across all seeds; 0 means all eligible training TCP Flows.",
+)
+flags.DEFINE_integer(
+    "simulation_views_per_flow",
+    1,
+    "Number of deterministic augmented views generated per selected TCP source Flow (1..4).",
 )

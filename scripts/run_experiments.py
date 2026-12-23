@@ -18,7 +18,17 @@ from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASETS = ("cicdarknet", "tcub", "safesurf2025", "sc")
-TABLES = ("tcpaug", "vp", "component", "cost", "auxiliary")
+TABLES = (
+    "main",
+    "tcpaug",
+    "vp",
+    "vp_context",
+    "seqlen",
+    "component",
+    "cost",
+    "efficiency",
+    "auxiliary",
+)
 DATA_PATHS = {
     "cicdarknet": "ISCX-Tor-NonTor-2017/Tor",
     "tcub": "darknet-dataset-2020/tor",
@@ -42,10 +52,23 @@ DISPLAY = (
 )
 AUGS = ("NoAug", "SimAll", "SimLoss", "SimNagle", "SimShift")
 AUX = ("random_selection", "shuffled_fp_guided_selection", "fp_guided_selection")
+COMPARISON_UNAVAILABLE = {
+    "HyperTransformer": (
+        "The checkout contains only data/exps/HyperTransformer/README.md; "
+        "there is no runnable adapter or launcher."
+    )
+}
+AUGMENTATION_FLAGS = {
+    "SimAll": ("--nagle", "--shift", "--loss"),
+    "SimLoss": ("--no-nagle", "--no-shift", "--loss"),
+    "SimNagle": ("--nagle", "--no-shift", "--no-loss"),
+    "SimShift": ("--no-nagle", "--shift", "--no-loss"),
+}
 MAX_PROB_REMOVE_UNLABELED = 0.7
 US = (1, 2, 3, 4, 6, 9)
 SHOTS = (5, 10, 20)
 LENGTHS = (16, 32, 64, 128, 256)
+EFFICIENCY_SHOT = 10
 COMPONENTS = (
     (0, 0, 0),
     (1, 0, 0),
@@ -213,7 +236,9 @@ def comparison_commands(args, cfg):
                 "CLASS_LABELS": labels,
                 "LABEL_MAP": label_map,
                 "LABEL_MAP_ROOT": "",
-                "SHOTS": " ".join(map(str, args.comparison_shots or [args.k])),
+                "SHOTS": " ".join(
+                    map(str, args.comparison_shots or list(SHOTS))
+                ),
                 "SEEDS": " ".join(map(str, args.seeds)),
                 "AUGS": "no_aug" if model == "NetMamba" else "no_aug aug",
                 "CUDA_VISIBLE_DEVICES": args.gpu if args.gpu != "-1" else "",
@@ -268,11 +293,16 @@ def comparison_commands(args, cfg):
                 ]
                 if model == "NetMambaPlus":
                     netmambaplus_python = pyenv_python("netmambaplus")
+                    aug_flags = set(AUGMENTATION_FLAGS[args.full_aug])
                     env.update(
                         PYTHON=netmambaplus_python,
                         HYPERTOR_PYTHON=netmambaplus_python,
                         NETMAMBA_PYTHON=netmambaplus_python,
                         PACKET_LIMIT="256",
+                        AUG_VARIANTS=str(args.comparison_aug_variants),
+                        AUG_NAGLE=str(int("--nagle" in aug_flags)),
+                        AUG_PACKET_SHIFT=str(int("--shift" in aug_flags)),
+                        AUG_PACKET_LOSS=str(int("--loss" in aug_flags)),
                     )
                 else:
                     env["PYTHON"] = pyenv_python("netmamba")
@@ -304,6 +334,24 @@ def comparison_commands(args, cfg):
                         env["EASYFSL_ROOT"] = str(model_root)
                     elif model == "MetaRockETC":
                         env["METAROCKETC_ROOT"] = str(model_root)
+
+            # Use the same selected TCP transformation and source-Flow budget
+            # for compatible packet-sequence baselines. NoAug remains clean
+            # because each adapter gates these flags behind --tcp-aug.
+            if model in ("MAML", "ProtoNet", "MetaRockETC"):
+                flags += [
+                    "--simulation-samples-perclass",
+                    str(args.simulation_samples),
+                    "--simulation-views-per-flow",
+                    str(args.comparison_aug_variants),
+                    *AUGMENTATION_FLAGS[args.full_aug],
+                ]
+            elif model == "LEXNet":
+                flags += [
+                    "--aug-variants",
+                    str(args.comparison_aug_variants),
+                    *AUGMENTATION_FLAGS[args.full_aug],
+                ]
 
             command = ["bash", str(model_root / launcher), *flags]
             yield scope, model, env, command
@@ -343,6 +391,134 @@ def _dataset_command_file(path, dataset):
     suffix = ".commands.txt"
     stem = path.name[: -len(suffix)] if path.name.endswith(suffix) else path.stem
     return path.with_name(f"{stem}_{dataset}{suffix}")
+
+
+def comparison_split_tag(args, model):
+    """Reconstruct the split-directory tag used by each baseline launcher."""
+    train = str(args.train_fraction).replace(".", "p")
+    idle = str(args.idle_timeout).replace(".", "p")
+    if model == "NetMamba":
+        protocol_suffix = "heldout_val_v6"
+    elif model == "NetMambaPlus":
+        protocol_suffix = "flow_disjoint_support_query_val_v6"
+    else:
+        protocol_suffix = "clean_support_query_val_v6"
+
+    tag = (
+        f"samples{args.samples_per_label}_train{train}_split{args.split_seed}"
+        f"_flowcicflowmeter_idle{idle}_udp{int(args.include_udp)}"
+        f"_dedup1_{protocol_suffix}"
+    )
+    if args.q != 15:
+        tag += f"_q{args.q}"
+    if args.adaptive_query:
+        tag += f"_adaptivekq{args.q}_samples{args.samples_per_label}"
+    return tag
+
+
+def comparison_result_dir(args, model, dataset, shot, aug, seed):
+    """Return the exact result directory emitted by a comparison launcher."""
+    aug_dir = "no_aug" if model == "NetMamba" else aug
+    return (
+        args.result_root
+        / "comparisons"
+        / model
+        / dataset
+        / f"{shot}shot"
+        / aug_dir
+        / comparison_split_tag(args, model)
+        / f"seed{seed}"
+    )
+
+
+def read_comparison_result(path, model, dataset, shot, aug, seed):
+    """Read and validate one completed baseline result."""
+    try:
+        result = json.loads((Path(path) / "results.json").read_text(encoding="utf-8"))
+        if result.get("dataset") != dataset or int(result.get("k_shot", -1)) != shot:
+            return None
+        config = result.get("config") or {}
+        recorded_seed = config.get("seed")
+        if recorded_seed is not None and int(recorded_seed) != seed:
+            return None
+
+        if model != "NetMamba":
+            aug_flag = result.get("train_tcp_aug")
+            if aug_flag is None:
+                aug_flag = result.get("tcp_aug")
+            if aug_flag is not None and bool(aug_flag) != (aug == "aug"):
+                return None
+
+        accuracy = float(result["accuracy_pct"])
+        if not math.isfinite(accuracy) or not 0.0 <= accuracy <= 100.0:
+            return None
+        return result
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def collect_comparison_results(args):
+    """Collect baseline JSON results and average only complete seed groups."""
+    values, rows = {}, []
+    shots = args.comparison_shots or list(SHOTS)
+    metrics = (
+        "accuracy_pct",
+        "meta_model_params_m",
+        "target_params_m",
+        "gpu_hours",
+        "adaptation_ms",
+        "query_ms_per_episode",
+        "eval_peak_memory_gb",
+    )
+
+    for dataset in args.datasets:
+        for model in COMPARISON_LAUNCHERS:
+            augments = ("no_aug",) if model == "NetMamba" else ("no_aug", "aug")
+            for shot in shots:
+                for aug in augments:
+                    group = []
+                    for seed in args.seeds:
+                        run_dir = comparison_result_dir(
+                            args, model, dataset, shot, aug, seed
+                        )
+                        result = read_comparison_result(
+                            run_dir, model, dataset, shot, aug, seed
+                        )
+                        group.append(result)
+                        row = {
+                            "kind": "baseline",
+                            "table": "main",
+                            "row": f"{shot}-{aug}",
+                            "column": dataset,
+                            "dataset": dataset,
+                            "model": model,
+                            "k": shot,
+                            "aug": aug,
+                            "vp": "native",
+                            "seed": seed,
+                            "status": "complete" if result is not None else "missing",
+                            "run_dir": str(run_dir),
+                        }
+                        for metric in metrics:
+                            row[metric] = (
+                                result.get(metric) if result is not None else None
+                            )
+                        rows.append(row)
+
+                    if all(result is not None for result in group):
+                        summary = {}
+                        for metric in metrics:
+                            numbers = [result.get(metric) for result in group]
+                            if all(
+                                isinstance(value, (int, float))
+                                and math.isfinite(value)
+                                for value in numbers
+                            ):
+                                summary[metric] = sum(numbers) / len(numbers)
+                            else:
+                                summary[metric] = None
+                        values[model, dataset, shot, aug] = summary
+    return values, rows
 
 
 def _append_background_job(lines, label, command):
@@ -415,6 +591,14 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
                 continue
             _append_background_job(lines, model, env_command)
 
+        lines.extend(
+            [
+                "# BLOCKED baseline (recorded in experiment_matrix.json):",
+                "# HyperTransformer has no runnable adapter/launcher in this checkout.",
+                "",
+            ]
+        )
+
         dataset_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         generated_paths.append(dataset_path)
 
@@ -430,6 +614,206 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
     manifest.extend(str(item) for item in generated_paths)
     path.write_text("\n".join(manifest) + "\n", encoding="utf-8")
     return generated_paths
+
+
+def save_experiment_matrix(path, args, cells, jobs, command_files):
+    """Write an auditable per-run matrix for native, baseline and blocked jobs."""
+    command_by_dataset = dict(zip(args.datasets, command_files))
+    records = []
+
+    for (table, row, column), runs in cells.items():
+        for run in runs:
+            output = jobs[run][0]
+            records.append(
+                {
+                    "kind": "hypertor",
+                    "table": table,
+                    "row": row,
+                    "column": column,
+                    "dataset": run.dataset,
+                    "model": "Ours",
+                    "k": run.k,
+                    "seq_len": run.t,
+                    "aug": run.aug,
+                    "vp": run.vp,
+                    "aux": run.aux,
+                    "u": run.u,
+                    "profile": run.profile,
+                    "seed": run.seed,
+                    "status": "scheduled",
+                    "reason": "",
+                    "run_dir": str(output),
+                    "command_file": str(command_by_dataset.get(run.dataset, "")),
+                    "reuse_efficiency": False,
+                }
+            )
+
+    comparison_shots = args.comparison_shots or list(SHOTS)
+    for dataset in args.datasets:
+        command_file = str(command_by_dataset.get(dataset, ""))
+        for model in COMPARISON_LAUNCHERS:
+            augments = ("no_aug",) if model == "NetMamba" else ("no_aug", "aug")
+            for shot in comparison_shots:
+                for aug in augments:
+                    for seed in args.seeds:
+                        status, reason = "scheduled", ""
+                        if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
+                            status = "disabled"
+                            reason = "This baseline requires CUDA."
+                        records.append(
+                            {
+                                "kind": "baseline",
+                                "table": "main",
+                                "row": f"{shot}-{aug}",
+                                "column": dataset,
+                                "dataset": dataset,
+                                "model": model,
+                                "k": shot,
+                                "seq_len": args.seq_len,
+                                "aug": aug,
+                                "vp": "native",
+                                "aux": "",
+                                "u": 0,
+                                "profile": False,
+                                "seed": seed,
+                                "status": status,
+                                "reason": reason,
+                                "run_dir": str(
+                                    comparison_result_dir(
+                                        args, model, dataset, shot, aug, seed
+                                    )
+                                ),
+                                "command_file": command_file,
+                                "reuse_efficiency": (
+                                    model in ("ProtoNet", "MAML", "MetaRockETC")
+                                    and shot == EFFICIENCY_SHOT
+                                    and aug == "no_aug"
+                                ),
+                            }
+                        )
+
+        # HyperTransformer appears in the manuscript's comparison table, but
+        # this checkout contains no executable adapter. Record every missing
+        # cell explicitly instead of silently omitting it or inventing a run.
+        for shot in comparison_shots:
+            for aug in ("no_aug", "aug"):
+                records.append(
+                    {
+                        "kind": "baseline",
+                        "table": "main",
+                        "row": f"{shot}-{aug}",
+                        "column": dataset,
+                        "dataset": dataset,
+                        "model": "HyperTransformer",
+                        "k": shot,
+                        "seq_len": args.seq_len,
+                        "aug": aug,
+                        "vp": "native",
+                        "aux": "",
+                        "u": 0,
+                        "profile": False,
+                        "seed": "",
+                        "status": "blocked",
+                        "reason": COMPARISON_UNAVAILABLE["HyperTransformer"],
+                        "run_dir": "",
+                        "command_file": command_file,
+                        "reuse_efficiency": False,
+                    }
+                )
+
+    records.sort(
+        key=lambda item: (
+            item["kind"],
+            item["dataset"],
+            item["table"],
+            item["model"],
+            str(item["row"]),
+            str(item["seed"]),
+        )
+    )
+    stem = path.name.removesuffix(".commands.txt")
+    json_path = path.with_name(f"{stem}.experiment_matrix.json")
+    csv_path = path.with_name(f"{stem}.experiment_matrix.csv")
+    metadata = {
+        "protocol": {
+            "train_fraction": args.train_fraction,
+            "validation_fraction_of_outer_train": args.val_fraction,
+            "effective_split": [
+                round(args.train_fraction * (1 - args.val_fraction), 4),
+                round(args.train_fraction * args.val_fraction, 4),
+                round(1 - args.train_fraction, 4),
+            ],
+            "comparison_shots": comparison_shots,
+            "training_seeds": args.seeds,
+            "evaluation_episodes_per_seed": args.eval_episodes,
+            "augmented_tcp_flows_per_class": args.simulation_samples,
+            "zero_aug_budget_means_all_tcp_flows": args.simulation_samples == 0,
+            "augmentation_policy": {
+                "scope": "outer_training_partition_only",
+                "protocols": ["TCP"],
+                "views_per_selected_source_flow": 1,
+                "source_flow_rows_are_duplicated": False,
+                "clean_vs_augmented_sampling_probability": 0.5,
+                "validation_and_test_augmented": False,
+                "budget": (
+                    "all_eligible_training_tcp_flows"
+                    if args.simulation_samples == 0
+                    else args.simulation_samples
+                ),
+            },
+            "comparison_aug_variants": args.comparison_aug_variants,
+            "selected_augmentation": args.full_aug,
+        },
+        "counts": {
+            "records": len(records),
+            "scheduled_records": sum(
+                r["status"] == "scheduled" for r in records
+            ),
+            "blocked_records": sum(r["status"] == "blocked" for r in records),
+            "disabled_records": sum(
+                r["status"] == "disabled" for r in records
+            ),
+            "unique_hypertor_runs": len(jobs),
+            "unique_baseline_runs": len(
+                {
+                    (r["model"], r["dataset"], r["k"], r["aug"], r["seed"])
+                    for r in records
+                    if r["kind"] == "baseline" and r["status"] == "scheduled"
+                }
+            ),
+        },
+        "records": records,
+    }
+    json_path.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    fields = [
+        "kind",
+        "table",
+        "row",
+        "column",
+        "dataset",
+        "model",
+        "k",
+        "seq_len",
+        "aug",
+        "vp",
+        "aux",
+        "u",
+        "profile",
+        "seed",
+        "status",
+        "reason",
+        "run_dir",
+        "command_file",
+        "reuse_efficiency",
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(records)
+    return json_path, csv_path, metadata["counts"]
 
 
 def write_run_commands(out, train, evaluate, env):
@@ -562,6 +946,70 @@ def plan(args):
             add("tcpaug", aug, d, d, args.k, args.seq_len, aug=aug)
         for vp in (*[f"fixed{i}" for i in range(1, 6)], "variable"):
             add("vp", vp, d, d, args.k, args.seq_len, aug=args.full_aug, vp=vp)
+
+    # Main Table: the proposed model is evaluated at every requested shot on
+    # all four datasets, with and without the selected sequence augmentation.
+    for d in DATASETS:
+        for k in SHOTS:
+            for aug in ("NoAug", args.full_aug):
+                add(
+                    "main",
+                    f"{k}-{aug}",
+                    d,
+                    d,
+                    k,
+                    args.seq_len,
+                    aug=aug,
+                    vp="variable",
+                )
+
+    # VP training-curve panels: the first three datasets use the clean
+    # single-flow setting; SC additionally isolates SimNagle and SimNagle+U=3.
+    for d in DATASETS[:3]:
+        for vp in ("off", "variable"):
+            add(
+                "vp_context",
+                f"NoAug:{vp}",
+                d,
+                d,
+                args.k,
+                args.seq_len,
+                aug="NoAug",
+                vp=vp,
+            )
+    for context, aug, u in (
+        ("NoAug", "NoAug", 0),
+        ("SimNagle", "SimNagle", 0),
+        (f"SimNagle+U{args.full_u}", "SimNagle", args.full_u),
+    ):
+        for vp in ("off", "variable"):
+            add(
+                "vp_context",
+                f"{context}:{vp}",
+                "sc",
+                "sc",
+                args.k,
+                args.seq_len,
+                aug=aug,
+                vp=vp,
+                aux=AUX[2] if u else "",
+                u=u,
+            )
+
+    # Accuracy-vs-sequence-length follows the manuscript's SafeSurf2025
+    # experiment. The separate computational-cost sweep remains on SC below.
+    for t in LENGTHS:
+        add(
+            "seqlen",
+            str(t),
+            "safesurf2025",
+            "safesurf2025",
+            args.k,
+            t,
+            aug=args.full_aug,
+            vp="variable",
+        )
+
     for a, v, g in COMPONENTS:
         for k in SHOTS:
             add(
@@ -597,8 +1045,8 @@ def plan(args):
         "sc",
         args.k,
         args.seq_len,
-        aug=args.full_aug,
-        vp="variable",
+        aug="NoAug",
+        vp="off",
     )
     for aux in AUX:
         for u in US:
@@ -609,11 +1057,32 @@ def plan(args):
                 "sc",
                 args.k,
                 args.seq_len,
-                aug=args.full_aug,
-                vp="variable",
+                aug="NoAug",
+                vp="off",
                 aux=aux,
                 u=u,
             )
+
+    # The efficiency table compares the same 10-shot, T=32 target model with
+    # auxiliary context disabled/enabled. Baseline 10-shot NoAug jobs are
+    # reused from the main comparison launchers.
+    for row, aux, u in (
+        ("Supervised", "", 0),
+        ("FGUC", AUX[2], args.full_u),
+    ):
+        add(
+            "efficiency",
+            row,
+            "sc",
+            "sc",
+            EFFICIENCY_SHOT,
+            args.seq_len,
+            aug=args.full_aug,
+            vp="variable",
+            aux=aux,
+            u=u,
+            profile=True,
+        )
     return cells
 
 
@@ -794,6 +1263,7 @@ def base_flags(args, config, run):
         "--simulate_packet_duplication=false",
         f"--simulation_seeds={args.simulation_seeds}",
         f"--simulation_samples_perclass={args.simulation_samples}",
+        f"--simulation_views_per_flow={args.comparison_aug_variants}",
         boolean("use_variable_proto", run.vp != "off"),
         boolean("adaptive_proto_allocation", run.vp == "variable"),
         f"--prototypes={int(run.vp[5:]) if run.vp.startswith('fixed') else 1}",
@@ -952,6 +1422,7 @@ def collect(args, cells, jobs):
             result = read_result(out, manifest)
             rows.append(
                 {
+                    "kind": "hypertor",
                     "table": key[0],
                     "row": key[1],
                     "column": key[2],
@@ -962,7 +1433,7 @@ def collect(args, cells, jobs):
                 }
             )
             results.append(result)
-        if all(r is not None for r in results):
+        if results and all(r is not None for r in results):
             keys = set.intersection(*(set(r) for r in results))
             values[key] = {
                 k: sum(r[k] for r in results) / len(results)
@@ -972,6 +1443,9 @@ def collect(args, cells, jobs):
                     for r in results
                 )
             }
+
+    comparison_values, comparison_rows = collect_comparison_results(args)
+    rows.extend(comparison_rows)
     fields = list(dict.fromkeys(k for row in rows for k in row))
     with (args.result_root / "results.csv").open(
         "w", newline="", encoding="utf-8"
@@ -986,13 +1460,24 @@ def collect(args, cells, jobs):
             return "--"
         return f"{100 * x:.2f}\\%" if pct else f"{x:.4f}"
 
+    def baseline_val(method, dataset, shot, aug):
+        model = "NetMambaPlus" if method == "NetMamba+" else method
+        if method == "HyperTransformer":
+            return "--"
+        if method == "NetMamba" and aug == "aug":
+            return "N/A"
+        x = comparison_values.get((model, dataset, shot, aug), {}).get(
+            "accuracy_pct"
+        )
+        return "--" if x is None else f"{x:.2f}\\%"
+
     def tex_table(header, lines, align):
         return (
             "\n".join(
                 [
                     r"\begin{tabular}{" + align + "}",
                     r"\toprule",
-                    header + r" \\",
+                    header + " \\\\",
                     r"\midrule",
                     *lines,
                     r"\bottomrule",
@@ -1003,10 +1488,50 @@ def collect(args, cells, jobs):
         )
 
     def line(items):
-        return " & ".join(items) + r" \\"
+        return " & ".join(items) + " \\\\"
 
     tex = {}
     header = "Configuration & " + " & ".join(DISPLAY)
+    main_methods = (
+        ("ML", "ProtoNet"),
+        ("ML", "MAML"),
+        ("ML", "HyperTransformer"),
+        ("ML", "MetaRockETC"),
+        ("FT", "LEXNet"),
+        ("FT", "NetMamba"),
+        ("FT", "NetMamba+"),
+        ("ML", "Ours"),
+    )
+    main_lines = []
+    for k in SHOTS:
+        for paradigm, method in main_methods:
+            metrics = []
+            for d in DATASETS:
+                if method == "Ours":
+                    metrics.extend(
+                        [
+                            val("main", f"{k}-NoAug", d),
+                            val("main", f"{k}-{args.full_aug}", d),
+                        ]
+                    )
+                else:
+                    metrics.extend(
+                        [
+                            baseline_val(method, d, k, "no_aug"),
+                            baseline_val(method, d, k, "aug"),
+                        ]
+                    )
+            main_lines.append(line([str(k), paradigm, method, *metrics]))
+    tex["main"] = tex_table(
+        "Shot & Paradigm & Method & "
+        + " & ".join(
+            f"{dataset} {aug}"
+            for dataset in DISPLAY
+            for aug in ("w/o Aug.", "w/ Aug.")
+        ),
+        main_lines,
+        "cclcccccccc",
+    )
     tex["tcpaug"] = tex_table(
         header,
         [
@@ -1031,6 +1556,34 @@ def collect(args, cells, jobs):
             for v, name in zip(vps, vp_names)
         ],
         "lcccc",
+    )
+    vp_context_rows = [(d, "NoAug") for d in DATASETS[:3]] + [
+        ("sc", "NoAug"),
+        ("sc", "SimNagle"),
+        ("sc", f"SimNagle+U{args.full_u}"),
+    ]
+    tex["vp_context"] = tex_table(
+        "Dataset & Context & VP off & Variable-$P$",
+        [
+            line(
+                [
+                    DISPLAY[DATASETS.index(d)],
+                    context,
+                    val("vp_context", f"{context}:off", d),
+                    val("vp_context", f"{context}:variable", d),
+                ]
+            )
+            for d, context in vp_context_rows
+        ],
+        "llcc",
+    )
+    tex["seqlen"] = tex_table(
+        "Sequence length $T$ & SafeSurf2025 accuracy",
+        [
+            line([str(t), val("seqlen", str(t), "safesurf2025")])
+            for t in LENGTHS
+        ],
+        "lc",
     )
     tex["component"] = tex_table(
         "TCP-Aug & VP & FGUC & 5-shot & 10-shot & 20-shot",
@@ -1059,14 +1612,65 @@ def collect(args, cells, jobs):
                 [f"$T={t}$"]
                 + [
                     val("cost", str(t), "cost", key, False)
-                    if not (key == "training_gpu_hours" and args.gpu == "-1")
-                    else "--"
                     for key in cost_keys
                 ]
             )
             for t in LENGTHS
         ],
         "lccccccc",
+    )
+
+    baseline_efficiency_keys = {
+        "generator_params_M": "meta_model_params_m",
+        "cnn_params_M": "target_params_m",
+        "training_gpu_hours": "gpu_hours",
+        "weight_gen_ms": "adaptation_ms",
+        "cnn_infer_ms": "query_ms_per_episode",
+        "peak_eval_gpu_memory_GB": "eval_peak_memory_gb",
+    }
+
+    def efficiency_value(model, row, key):
+        if row in ("Supervised", "FGUC"):
+            ours_key = {
+                "generator_params_M": "generator_params_M",
+                "cnn_params_M": "cnn_params_M",
+                "training_gpu_hours": "training_gpu_hours",
+                "weight_gen_ms": "weight_gen_ms",
+                "cnn_infer_ms": "cnn_infer_ms",
+                "peak_eval_gpu_memory_GB": "peak_eval_gpu_memory_GB",
+            }[key]
+            return val("efficiency", row, "sc", ours_key, False)
+        if model == "HyperTransformer":
+            return "--"
+        result = comparison_values.get(
+            (model, "sc", EFFICIENCY_SHOT, "no_aug"), {}
+        )
+        metric = baseline_efficiency_keys[key]
+        value = result.get(metric)
+        return "--" if value is None else f"{value:.4f}"
+
+    efficiency_rows = []
+    for label, model, row in (
+        ("ProtoNet", "ProtoNet", ""),
+        ("MAML", "MAML", ""),
+        ("HyperTransformer", "HyperTransformer", ""),
+        ("MetaRockETC", "MetaRockETC", ""),
+        ("Ours (Supervised)", "Ours", "Supervised"),
+        ("Ours (FGUC)", "Ours", "FGUC"),
+    ):
+        efficiency_rows.append(
+            line(
+                [label]
+                + [
+                    efficiency_value(model, row, key)
+                    for key in baseline_efficiency_keys
+                ]
+            )
+        )
+    tex["efficiency"] = tex_table(
+        "Method & Meta-model Params (M) & Target Params (M) & GPU-h & Adaptation (ms) & Query (ms/episode) & Peak Memory (GB)",
+        efficiency_rows,
+        "lcccccc",
     )
     names = ("Random selection", "Shuffled fingerprint-guided", "Fingerprint-guided")
     # A labeled-only baseline has no U dimension; display its actual result in one merged cell.
@@ -1082,8 +1686,11 @@ def collect(args, cells, jobs):
     )
     for name in args.tables:
         (args.result_root / f"{name}.tex").write_text(tex[name], encoding="utf-8")
+    baseline_complete = sum(row["status"] == "complete" for row in comparison_rows)
     print(
-        f"[COLLECT] {len(values)}/{len(cells)} complete table cells: {args.result_root}",
+        f"[COLLECT] {len(values)}/{len(cells)} HyperTor table cells complete; "
+        f"{baseline_complete}/{len(comparison_rows)} baseline runs collected: "
+        f"{args.result_root}",
         flush=True,
     )
 
@@ -1117,7 +1724,9 @@ def parser():
         "--comparison-shots",
         type=int,
         nargs="+",
-        help="Shots for comparison commands in --dry-run (default: --k)",
+        choices=SHOTS,
+        default=list(SHOTS),
+        help="Shots for baseline comparison commands (default: 5 10 20)",
     )
     p.add_argument(
         "--adaptive-query",
@@ -1144,7 +1753,7 @@ def parser():
     p.add_argument("--push-freq", type=int, default=1000)
     p.add_argument("--push-warmup", type=int, default=3000)
     p.add_argument("--push-last-steps", type=int, default=2000)
-    p.add_argument("--eval-episodes", type=int, default=1024)
+    p.add_argument("--eval-episodes", type=int, default=1000)
     p.add_argument("--profile-episodes", type=int, default=100)
     p.add_argument("--profile-warmup", type=int, default=20)
     p.add_argument(
@@ -1155,9 +1764,28 @@ def parser():
     )
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--simulation-seeds", default="2026,2026")
-    p.add_argument("--simulation-samples", type=int, default=6)
+    p.add_argument(
+        "--simulation-samples",
+        type=int,
+        default=0,
+        help="Augmented TCP source Flows per class; 0 augments every eligible training TCP Flow.",
+    )
+    p.add_argument(
+        "--comparison-aug-variants",
+        type=int,
+        default=2,
+        help=(
+            "Augmented sequence views per original TCP Flow for HyperTor and "
+            "all compatible packet-sequence baselines (1..4)."
+        ),
+    )
     p.add_argument("--train-fraction", type=float, default=0.8)
-    p.add_argument("--val-fraction", type=float, default=0.25)
+    p.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.1,
+        help="Fraction of outer Train reserved for clean validation; 0.1 gives 72:8:20 with train-fraction=0.8.",
+    )
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-episodes", type=int, default=64)
     p.add_argument(
@@ -1165,7 +1793,7 @@ def parser():
     )
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--sampling-seed", type=int, default=2026)
-    p.add_argument("--seeds", nargs="+", type=int, default=[2026])
+    p.add_argument("--seeds", nargs="+", type=int, default=list(range(2026, 2031)))
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
@@ -1199,14 +1827,17 @@ def main():
             args.save_every,
         )
         <= 0
-        or not 0 <= args.val_fraction < 1
         or min(args.val_every, args.val_episodes) < 1
         or not 0 < args.train_fraction < 1
+        or not 0 <= args.val_fraction < 1
         or not 2 <= args.seq_len <= 256
         or not 2 <= args.drop_seq_len <= 256
         or (args.n_way is not None and args.n_way < 2)
         or args.samples_per_label < 0
-        or (args.comparison_shots and min(args.comparison_shots) < 1)
+        or args.simulation_samples < 0
+        or not 1 <= args.comparison_aug_variants <= 4
+        or not args.comparison_shots
+        or len(set(args.comparison_shots)) != len(args.comparison_shots)
     ):
         p.error("Invalid experiment sizes or train fraction")
     if min(args.seeds) < 0 or len(set(args.seeds)) != len(args.seeds):
@@ -1234,7 +1865,19 @@ def main():
             command_files = save_dry_run_commands(
                 log_context[3], args, cfg, jobs, sys.argv[1:]
             )
+            matrix_json, matrix_csv, matrix_counts = save_experiment_matrix(
+                log_context[3], args, cells, jobs, command_files
+            )
             print(f"[DRY-RUN] command manifest: {log_context[3]}", flush=True)
+            print(
+                "[DRY-RUN] experiment matrix: "
+                f"{matrix_json} / {matrix_csv} "
+                f"(unique HyperTor={matrix_counts['unique_hypertor_runs']}, "
+                f"unique baselines={matrix_counts['unique_baseline_runs']}, "
+                f"blocked={matrix_counts['blocked_records']}, "
+                f"disabled={matrix_counts['disabled_records']})",
+                flush=True,
+            )
             for command_file in command_files:
                 print(f"[DRY-RUN] dataset commands: {command_file}", flush=True)
             return
@@ -1251,7 +1894,7 @@ def main():
 
 if __name__ == "__main__":
     """python scripts/run_experiments.py \
-        --tables tcpaug vp component cost auxiliary \
+        --tables main tcpaug vp vp_context seqlen component cost efficiency auxiliary \
         --datasets cicdarknet tcub safesurf2025 sc \
         --comparison-shots 5 10 20 \
         --gpu 1 \

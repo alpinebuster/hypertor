@@ -206,6 +206,8 @@ def test_adapter_default_and_legacy_flags(relative):
     assert defaults.pcap_flow_mode == "cicflowmeter"
     assert defaults.idle_timeout == 240.0
     assert defaults.include_udp is True and defaults.deduplicate is True
+    if relative.startswith(("MAML/", "ProtoNet/", "MetaRockETC/")):
+        assert defaults.simulation_views_per_flow == 2
     old = parser.parse_args(
         required
         + [

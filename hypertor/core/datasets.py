@@ -214,11 +214,37 @@ class TaskGenerator:
             yield label, pick
 
     def _sample_views(self, label, indices):
-        rows = self.data[label][indices]
+        rows = self.data[label][indices].copy()
         clean = getattr(self.data_config, "clean_views", None)
+        augmented = getattr(self.data_config, "augmented_views", None)
         if clean is not None:
-            mask = np.random.random(len(indices)) < 0.5
-            rows[mask] = clean[label][indices[mask]]
+            clean_mask = np.random.random(len(indices)) < 0.5
+            rows[clean_mask] = clean[label][indices[clean_mask]]
+            if augmented is not None:
+                bank = np.asarray(augmented[label])
+                if (
+                    bank.ndim != rows.ndim + 1
+                    or bank.shape[0] != len(self.data[label])
+                    or bank.shape[1] < 1
+                    or bank.shape[2:] != rows.shape[1:]
+                ):
+                    raise ValueError(
+                        f"class {label}: invalid aligned augmented-view bank "
+                        f"{bank.shape}; expected [N,V,"
+                        f"{','.join(map(str, rows.shape[1:]))}]"
+                    )
+                augmented_mask = ~clean_mask
+                if np.any(augmented_mask):
+                    variants = np.random.randint(
+                        bank.shape[1], size=int(np.count_nonzero(augmented_mask))
+                    )
+                    rows[augmented_mask] = bank[
+                        indices[augmented_mask], variants
+                    ]
+        elif augmented is not None:
+            raise ValueError(
+                "augmented_views require aligned clean_views for 50:50 sampling"
+            )
         return rows
 
     def _samples_labels(

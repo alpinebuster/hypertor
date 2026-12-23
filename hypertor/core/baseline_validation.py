@@ -8,15 +8,25 @@ import numpy as np
 import torch
 
 
-def build_training_views(pc, selected, augmentation, clean_config, simulator):
-    """Keep the original row first, and append at most one simulated view per Flow.
+def build_training_views(
+    pc, selected, augmentation, clean_config, simulator, *, views_per_flow=1
+):
+    """Keep each clean row and append deterministic simulated views per Flow.
 
     The shared HyperTor builder intentionally replaces clean rows. Episodic
     baselines instead need both views; their sampler weights source IDs equally.
-    Do not change the main HyperTor cache contract.
+    All variants use the same selected source-Flow subset. ``view_index`` changes
+    only the simulator RNG, never the source selection or Support/Query identity.
     """
+    if (
+        isinstance(views_per_flow, bool)
+        or not isinstance(views_per_flow, (int, np.integer))
+        or not 1 <= views_per_flow <= 4
+    ):
+        raise ValueError("views_per_flow must be an integer in [1, 4]")
+
     clean, provenance, counts = pc._build_arrays(selected, clean_config, simulator)
-    if not any(
+    enabled = any(
         getattr(augmentation, flag)
         for flag in (
             "simulate_nagle",
@@ -24,23 +34,62 @@ def build_training_views(pc, selected, augmentation, clean_config, simulator):
             "simulate_packet_loss",
             "simulate_packet_duplication",
         )
-    ):
-        return clean, provenance, counts
-    augmented, aug_provenance, aug_counts = pc._build_arrays(
-        selected, augmentation, simulator
     )
+    if not enabled:
+        return clean, provenance, counts
+
+    augmented_views = [
+        pc._build_arrays(
+            selected,
+            augmentation,
+            simulator,
+            view_index=view_index,
+        )
+        for view_index in range(int(views_per_flow))
+    ]
+
     for label in clean:
         key = f"base_id_{label}"
-        if not np.array_equal(provenance[key], aug_provenance[key]):
-            raise RuntimeError("Clean and simulated Flow IDs differ")
-        mask = aug_provenance[f"seed_{label}"] >= 0
-        clean[label] = np.concatenate((clean[label], augmented[label][mask]))
-        for prefix in ("base_id", "source", "seed", "protocol"):
+        augmented_rows = []
+        augmented_provenance = {
+            prefix: [] for prefix in ("base_id", "source", "seed", "protocol")
+        }
+        selected_mask = None
+        latest_counts = None
+
+        for augmented, aug_provenance, aug_counts in augmented_views:
+            if not np.array_equal(provenance[key], aug_provenance[key]):
+                raise RuntimeError("Clean and simulated Flow IDs differ")
+            mask = aug_provenance[f"seed_{label}"] >= 0
+            if selected_mask is None:
+                selected_mask = mask
+            elif not np.array_equal(selected_mask, mask):
+                raise RuntimeError(
+                    "Augmentation variants selected different source Flows"
+                )
+            augmented_rows.append(augmented[label][mask])
+            for prefix in augmented_provenance:
+                augmented_provenance[prefix].append(
+                    aug_provenance[f"{prefix}_{label}"][mask]
+                )
+            latest_counts = aug_counts[str(label)]
+
+        # The clean row remains first for every source. The disjoint episode
+        # sampler then chooses clean with p=0.5, otherwise one variant uniformly.
+        clean[label] = np.concatenate((clean[label], *augmented_rows), axis=0)
+        for prefix, pieces in augmented_provenance.items():
             name = f"{prefix}_{label}"
-            provenance[name] = np.concatenate(
-                (provenance[name], aug_provenance[name][mask])
-            )
-        counts[str(label)] = dict(aug_counts[str(label)], total_rows=len(clean[label]))
+            provenance[name] = np.concatenate((provenance[name], *pieces), axis=0)
+
+        unique_sources = int(np.count_nonzero(selected_mask))
+        counts[str(label)] = dict(
+            latest_counts,
+            augmented=unique_sources,
+            unique_augmented_sources=unique_sources,
+            augmented_views=unique_sources * int(views_per_flow),
+            views_per_source=int(views_per_flow),
+            total_rows=len(clean[label]),
+        )
     return clean, provenance, counts
 
 
@@ -84,8 +133,11 @@ def add_validation_flags(parser):
     parser.add_argument(
         "--val-fraction",
         type=float,
-        default=0.25,
-        help="Fraction of outer Train reserved for clean validation; 0 disables.",
+        default=0.1,
+        help=(
+            "Fraction of outer Train reserved for clean validation; 0.1 gives "
+            "a 72:8:20 split when train_fraction=0.8; 0 disables."
+        ),
     )
     parser.add_argument("--val-every", type=int, default=250)
     parser.add_argument("--val-episodes", type=int, default=64)

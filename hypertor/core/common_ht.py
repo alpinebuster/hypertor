@@ -63,6 +63,9 @@ class DatasetConfig:
     pcap_query_per_class: Optional[dict[int, int]] = None
     # Optional aligned clean views; each row still denotes exactly one Flow.
     clean_views: Optional[dict] = None
+    # Optional aligned augmented views [flows, variants, C, H, W]. Each Flow
+    # remains one sampling unit; the episode sampler selects at most one view.
+    augmented_views: Optional[dict] = None
 
 
 @dataclasses.dataclass

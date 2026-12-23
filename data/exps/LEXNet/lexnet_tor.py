@@ -1221,7 +1221,7 @@ def parser():
         default=True,
         help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
     )
-    p.add_argument("--val-fraction", type=float, default=0.25)
+    p.add_argument("--val-fraction", type=float, default=0.1)
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-episodes", type=int, default=16)
     p.add_argument("--val-patience", type=int, default=8)

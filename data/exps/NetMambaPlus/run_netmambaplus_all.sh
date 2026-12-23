@@ -25,7 +25,10 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=signed_sizes}"
 : "${DEBIAS:=local-zero-ip-port}"
-: "${AUG_VARIANTS:=1}"
+: "${AUG_VARIANTS:=2}"
+: "${AUG_NAGLE:=1}"
+: "${AUG_PACKET_SHIFT:=1}"
+: "${AUG_PACKET_LOSS:=1}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
 : "${TRAIN_FRACTION:=0.8}"
@@ -87,9 +90,20 @@ for aug in $AUGS; do
     esac
 done
 prep_aug_variants=0
+prep_aug_args=()
 if [[ "$need_aug" == 1 ]]; then
     [[ "$AUG_VARIANTS" =~ ^[1-4]$ ]] || { echo "AUG_VARIANTS must be 1..4 when AUGS includes aug" >&2; exit 2; }
     prep_aug_variants="$AUG_VARIANTS"
+    for pair in "AUG_NAGLE:nagle" "AUG_PACKET_SHIFT:packet-shift" "AUG_PACKET_LOSS:packet-loss"; do
+        variable="${pair%%:*}"
+        flag="${pair#*:}"
+        value="${!variable}"
+        case "$value" in
+            1) prep_aug_args+=("--$flag");;
+            0) prep_aug_args+=("--no-$flag");;
+            *) echo "$variable must be 0 or 1" >&2; exit 2;;
+        esac
+    done
 fi
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
@@ -133,7 +147,7 @@ for dataset in $DATASETS; do
     # before preparing the paired cache. Reuse it across augmentation/seeds only.
     for shot in $SHOTS; do
         prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset/${shot}shot"
-        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED aug_variants=$prep_aug_variants python=$HYPERTOR_PYTHON"
+        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED aug_variants=$prep_aug_variants aug_flags=${prep_aug_args[*]:-none} python=$HYPERTOR_PYTHON"
         cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
             --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
             --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
@@ -143,7 +157,7 @@ for dataset in $DATASETS; do
             --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
             --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
             "${include_udp_args[@]}" \
-            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
+            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}" \
             --print-cache-path "${prep_extra[@]}")"
         validation_cache="$(run_logged_capture "${prep_log_dir}/validation" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
             --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
@@ -154,7 +168,7 @@ for dataset in $DATASETS; do
             --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
             --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
             "${include_udp_args[@]}" \
-            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" \
+            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}" \
             --pool train --print-cache-path "${prep_extra[@]}")"
         [[ -f "$cache" && "$cache" == *.npz ]] || { echo "Preparation did not return a valid .npz cache: $cache" >&2; exit 1; }
         echo "[PREPARE READY] dataset=$dataset shot=$shot cache=$cache"
