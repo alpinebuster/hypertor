@@ -18,6 +18,7 @@ from hypertor.core import common_ht
 from hypertor.core import layerwise
 from hypertor.core import train_lib
 from hypertor.core import util
+from hypertor.core.metrics import class_balanced_accuracy
 
 # In some evaluation scenarios we may want to run multiple "CNN batches"
 # for the same meta-training Transformer batch, which means that we have
@@ -237,9 +238,9 @@ def profile_dataset(
             weight_gen_times.append((t1 - t0) * 1000)
             cnn_infer_times.append((t2 - t1) * 1000)
             total_times.append((t2 - t0) * 1000)
-            accuracy = (
-                (predictions.argmax(dim=-1) == batch.cnn_labels).float().mean().item()
-            )
+            accuracy = class_balanced_accuracy(
+                predictions, batch.cnn_labels
+            ).item()
             accuracies.append(accuracy)
             if use_cuda:
                 peak_memories.append(peak_memory)
@@ -431,6 +432,6 @@ def apply_layerwise_model(
     )
 
     pred_labels = predictions.argmax(dim=-1)
-    accuracy = (pred_labels == cnn_labels).float().mean()
+    accuracy = class_balanced_accuracy(pred_labels, cnn_labels)
 
     return common.ModelOutputs(predictions=pred_labels, accuracy=accuracy)

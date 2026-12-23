@@ -31,6 +31,7 @@ from hypertor.core.episode_capacity import required_test_flows
 from hypertor.aug.tcp import tor
 from hypertor.aug.tcp.tor import TCPSequenceSimulator
 from hypertor.core import pcap_cache as pc
+from hypertor.core.metrics import class_balanced_accuracy, class_balanced_cross_entropy
 from hypertor.core.common_ht import DatasetConfig
 from hypertor.core.episode_capacity import rebalance_split_counts
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
@@ -622,10 +623,10 @@ def meta_step(net, optimizer, batch):
     for xs, ys, xq, yq in tasks:
         net.process_support_set(xs, ys)
         logits = net(xq)
-        l = F.cross_entropy(logits, yq)
+        l = class_balanced_cross_entropy(logits, yq)
         (l / len(tasks)).backward()
         loss = loss + l.detach() / len(tasks)
-        acc = acc + (logits.detach().argmax(-1) == yq).float().mean() / len(tasks)
+        acc = acc + class_balanced_accuracy(logits.detach(), yq) / len(tasks)
         clear_episode(net)
 
     optimizer.step()
@@ -635,7 +636,9 @@ def meta_step(net, optimizer, batch):
 def train(net, episodes, args, device, selector=None):
     net.train()
 
-    opt = torch.optim.Adam(net.parameters(), lr=args.meta_lr)
+    opt = torch.optim.AdamW(
+        net.parameters(), lr=args.meta_lr, weight_decay=args.weight_decay
+    )
     reset_peak(device)
     t0 = time.perf_counter()
     for step in range(1, args.train_steps + 1):
@@ -687,7 +690,7 @@ def evaluate(net, episodes, args, device):
         if measured:
             adapt_times.append((middle - start) * 1000.0)
             query_times.append((end - middle) * 1000.0)
-            accs.append((logits.argmax(-1) == yq).float().mean().item() * 100.0)
+            accs.append(class_balanced_accuracy(logits, yq).item() * 100.0)
 
         clear_episode(net)
 
@@ -786,6 +789,7 @@ def parser():
         "--norm", choices=["batch", "group", "running-batch"], default="batch"
     )
     p.add_argument("--meta-lr", type=float, default=0.001)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument(
         "--target-count",
         choices=["effective", "learned"],

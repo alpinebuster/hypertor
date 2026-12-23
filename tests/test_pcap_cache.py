@@ -58,7 +58,6 @@ def test_ambiguous_labels_require_override(filename):
     assert pc.infer_label(filename, {filename: None}) is None
 
 
-
 def test_hypertor_feature_view_is_named_and_keeps_raw_schema():
     assert len(pc.FEATURE_NAMES) == 15
     assert pc.HYPERTOR_FEATURE_NAMES == (
@@ -69,11 +68,67 @@ def test_hypertor_feature_view_is_named_and_keeps_raw_schema():
     source = np.arange(pc.LEN_FEATURES * 4, dtype=np.float32).reshape(
         pc.LEN_FEATURES, 4
     )
-    selected = pc.select_feature_axis(
-        source, pc.HYPERTOR_FEATURE_NAMES, axis=0
-    )
+    selected = pc.select_feature_axis(source, pc.HYPERTOR_FEATURE_NAMES, axis=0)
     assert selected.shape == (3, 4)
     np.testing.assert_array_equal(selected, source[:3])
+
+
+def test_pkt_usec_seq_is_cumulative_nonnegative_iat_in_microseconds():
+    flow = pc._Flow(
+        identity=0,
+        origin=("10.0.0.1", 1234),
+        first_ns=1_000_000_000,
+        last_ns=1_000_000_000,
+        syn_sequence=None,
+        protocol=6,
+    )
+
+    def packet(timestamp_ns):
+        return pc.PacketRecord(
+            time_ns=timestamp_ns,
+            version=4,
+            protocol=6,
+            src="10.0.0.1",
+            dst="10.0.0.2",
+            sport=1234,
+            dport=443,
+            length=100,
+            flags=0,
+            sequence=0,
+            window=4096,
+            ttl=64,
+        )
+
+    # 0 us, +100 us, then an out-of-order packet (-20 us -> 0 IAT),
+    # followed by +50 us. Cumulative IAT must remain monotonic.
+    timestamps = [
+        1_000_000_000,
+        1_000_100_000,
+        1_000_080_000,
+        1_000_130_000,
+    ]
+    elapsed = [pc._feature_row(flow, packet(t))[2] for t in timestamps]
+    assert elapsed == [0.0, 100.0, 100.0, 150.0]
+
+
+def test_fixed_scale_normalization_uses_microseconds_and_preserves_direction():
+    x = np.zeros((pc.LEN_FEATURES, 3), dtype=np.float32)
+    x[0] = [1.0, -1.0, 1.0]
+    x[1] = [1500.0, 750.0, 0.0]
+    x[2] = [0.0, 1_000_000.0, 2_000_000.0]
+
+    normalized = pc._normalize_features(x)
+    np.testing.assert_array_equal(normalized[0], x[0])
+    np.testing.assert_allclose(normalized[1], [1.0, 0.5, 0.0])
+    np.testing.assert_allclose(
+        normalized[2],
+        [
+            0.0,
+            1.0,
+            np.log1p(2_000_000.0) / np.log1p(1_000_000.0),
+        ],
+    )
+    assert np.all(np.diff(normalized[2]) >= 0)
 
 
 def records(nflows=5, npackets=8):
@@ -149,11 +204,7 @@ def test_hypertor_view_cache_stores_only_three_feature_planes(setup_data):
     )
     assert len(view_files) == 1
     with np.load(view_files[0], allow_pickle=False) as stored:
-        class_arrays = [
-            stored[key]
-            for key in stored.files
-            if key.startswith("class_")
-        ]
+        class_arrays = [stored[key] for key in stored.files if key.startswith("class_")]
     assert class_arrays
     assert all(array.shape[2] == 3 for array in class_arrays)
 

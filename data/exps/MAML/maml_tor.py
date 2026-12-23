@@ -34,6 +34,7 @@ from hypertor.core.flow_episodes import sample_disjoint_flow_episode
 from hypertor.aug.tcp import tor
 from hypertor.aug.tcp.tor import TCPSequenceSimulator, TCPAugmentationConfig
 from hypertor.core import pcap_cache as pc
+from hypertor.core.metrics import class_balanced_accuracy, class_balanced_cross_entropy
 from hypertor.core.common_ht import DatasetConfig
 
 
@@ -66,7 +67,8 @@ def build_model(n_way, channels=64, norm="batch"):
 
 
 def support_loss(net, params, buffers, x, y):
-    return F.cross_entropy(functional_call(net, (params, buffers), (x,)), y)
+    logits = functional_call(net, (params, buffers), (x,))
+    return class_balanced_cross_entropy(logits, y)
 
 
 def task_loss(net, params, buffers, xs, ys, xq, yq, steps, lr):
@@ -77,7 +79,9 @@ def task_loss(net, params, buffers, xs, ys, xq, yq, steps, lr):
         params = {k: p - lr * g[k] for k, p in params.items()}
 
     logits = functional_call(net, (params, buffers), (xq,))
-    return F.cross_entropy(logits, yq), (logits.argmax(-1) == yq).float().mean()
+    return class_balanced_cross_entropy(logits, yq), class_balanced_accuracy(
+        logits, yq
+    )
 
 
 def adapt_eval(net, xs, ys, steps, lr):
@@ -644,7 +648,9 @@ def meta_step(net, optimizer, batch, steps, lr):
 
 def train(net, episodes, args, device, selector=None):
     net.train()
-    opt = torch.optim.Adam(net.parameters(), lr=args.meta_lr)
+    opt = torch.optim.AdamW(
+        net.parameters(), lr=args.meta_lr, weight_decay=args.weight_decay
+    )
     reset_peak(device)
     t0 = time.perf_counter()
     for step in range(1, args.train_steps + 1):
@@ -696,7 +702,7 @@ def evaluate(net, episodes, args, device):
         if measured:
             adapt_times.append((middle - start) * 1000.0)
             query_times.append((end - middle) * 1000.0)
-            accs.append((logits.argmax(-1) == yq).float().mean().item() * 100.0)
+            accs.append(class_balanced_accuracy(logits, yq).item() * 100.0)
 
     for _ in range(args.warmup):
         one(False)
@@ -792,6 +798,7 @@ def parser():
     p.add_argument("--test-inner-steps", type=int, default=None)
     p.add_argument("--inner-lr", type=float, default=0.1)
     p.add_argument("--meta-lr", type=float, default=0.001)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--task-num", type=int, default=4)
     p.add_argument("--train-steps", type=int, default=10000)
     p.add_argument("--eval-episodes", type=int, default=1024)

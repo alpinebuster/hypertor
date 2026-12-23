@@ -22,6 +22,7 @@ import hypertor.core.layerwise as layerwise
 import hypertor.variable_proto.push as push
 from hypertor.variable_proto.util import list_of_distances
 from hypertor.core.evaluation_lib import apply_layerwise_model
+from hypertor.core.metrics import class_balanced_accuracy, class_balanced_cross_entropy
 
 if TYPE_CHECKING:
     from hypertor.core import common_ht
@@ -347,7 +348,7 @@ def _make_loss(
     losses: list[torch.Tensor] = []
 
     for head in heads + [predictions]:
-        head_loss = F.cross_entropy(
+        head_loss = class_balanced_cross_entropy(
             head,
             labels,
             label_smoothing=label_smoothing,
@@ -404,10 +405,14 @@ def _calculate_loss(
         accuracy = (pred == current_batch.cnn_labels).float().sum()
         return accuracy / current_batch.cnn_labels.numel()
 
-    accuracy = _acc(pred_labels)
+    # Per-class K/Q can differ when the PCAP pool is small. Report and optimize
+    # each class equally rather than allowing large-Q classes to dominate.
+    accuracy = class_balanced_accuracy(pred_labels, labels)
+    micro_accuracy = _acc(pred_labels)
     head_preds = [torch.argmax(head, dim=-1) for head in heads]
-    head_accs = [_acc(pred) for pred in head_preds]
+    head_accs = [class_balanced_accuracy(pred, labels) for pred in head_preds]
     state.small_summaries["accuracy/accuracy"] = accuracy
+    state.small_summaries["accuracy/micro_accuracy"] = micro_accuracy
 
     total_loss, _, warmup_weights = _make_loss(
         labels,
@@ -1022,7 +1027,9 @@ def train(
                     deterministic_inference=False,
                 )
             test_pred_labels = torch.argmax(test_predictions, dim=-1)
-            test_accuracy = (test_pred_labels == test_batch.cnn_labels).float().mean()
+            test_accuracy = class_balanced_accuracy(
+                test_pred_labels, test_batch.cnn_labels
+            )
             state.small_summaries["accuracy/test_accuracy"] = test_accuracy
 
         if (state.global_step - start_step) % 100 == 1 and (

@@ -34,8 +34,8 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 2
-VIEW_CACHE_VERSION = 4
+RAW_CACHE_VERSION = 3
+VIEW_CACHE_VERSION = 5
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -112,7 +112,7 @@ def select_feature_axis(array, feature_names, *, axis):
     indices = tuple(FEATURE_INDEX[name] for name in names)
     return np.take(values, indices, axis=axis)
 NORMALIZATION = {
-    "version": "fixed-scale-log-time",
+    "version": "fixed-scale-log-cumulative-iat",
     "packet_length_bytes": 1500.0,
     "elapsed_time_us": 1_000_000.0,
     "tcp_window_bytes": 65535.0,
@@ -189,6 +189,10 @@ class _Flow:
     last_ns: int
     syn_sequence: int | None
     protocol: int
+    # pkt_usec_seq is cumulative nonnegative inter-arrival time in microseconds.
+    # Keep its clock state independently of CICFlowMeter's max-timestamp state.
+    previous_packet_ns: int | None = None
+    elapsed_us: int = 0
     rows: list[list[float]] | None = dataclasses.field(default_factory=list)
     # These remain live after the feature prefix has been flushed
     full_n: int = 0
@@ -736,11 +740,21 @@ def _flow_duration_ns(flow: _Flow, options: PcapOptions) -> int:
 
 
 def _feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
-    """The exact raw SQLite feature row, also used to verify native replay."""
+    """Build the raw row; elapsed time is cumulative nonnegative IAT in us.
+
+    This matches the native NetMambaPlus replay convention:
+    iat[0] = 0; iat[i] = max(0, round(t[i] - t[i-1], 6 seconds));
+    pkt_usec_seq = cumsum(iat) * 1e6.
+    """
+    if flow.previous_packet_ns is not None:
+        delta_ns = max(0, packet.time_ns - flow.previous_packet_ns)
+        flow.elapsed_us += max(0, int(round(delta_ns / 1000.0)))
+    flow.previous_packet_ns = packet.time_ns
+
     return [
         1 if (packet.src, packet.sport) == flow.origin else -1,
         packet.length,
-        max(0, packet.time_ns - flow.first_ns) / 1000.0,
+        float(flow.elapsed_us),
         packet.window,
         *(int(bool(packet.flags & mask)) for mask in (1, 2, 4, 8, 16, 32, 128, 64)),
         packet.ttl,
