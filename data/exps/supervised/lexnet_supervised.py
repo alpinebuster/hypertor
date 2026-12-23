@@ -1,0 +1,421 @@
+"""Full supervised LEXNet training on flow-disjoint Train/Validation/Test sets.
+
+This deliberately does not create Support/Query episodes and does not perform
+test-time adaptation. It reuses the repository's native LEXNet model, objective,
+prototype push, and HyperTor raw-flow feature extraction.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import importlib.util
+import json
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    precision_recall_fscore_support,
+)
+
+from supervised_common import atomic_json, train_valid_indices
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--lexnet-root", required=True, help="Original LEXNet source root (utils/)"
+    )
+    p.add_argument(
+        "--lexnet-adapter-root",
+        required=True,
+        help="HyperTor adapter directory containing lexnet_tor.py",
+    )
+    p.add_argument("--hypertor-root", required=True)
+    p.add_argument("--data-pcap-dir", required=True)
+    p.add_argument("--cache-dir", required=True)
+    p.add_argument(
+        "--dataset", required=True, choices=["cicdarknet", "tcub", "safesurf2025", "sc"]
+    )
+    p.add_argument("--labels", default="")
+    p.add_argument("--label-map", default="")
+    p.add_argument("--output-dir", required=True)
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--pcap-flow-mode", choices=("cicflowmeter", "legacy"), default="cicflowmeter"
+    )
+    p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--packet-limit", type=int, default=256)
+    p.add_argument("--samples-per-label", type=int, default=0)
+    p.add_argument(
+        "--min-flow-packets", "--drop-seq-len", dest="drop_seq_len", type=int, default=5
+    )
+    p.add_argument("--data-seed", type=int, default=2026)
+    p.add_argument("--train-fraction", type=float, default=0.8)
+    p.add_argument(
+        "--val-fraction", type=float, default=0.1, help="fraction of all selected flows"
+    )
+    p.add_argument("--split-seed", type=int, default=2026)
+    p.add_argument("--seed", type=int, default=2026)
+
+    # LEXNet's native source-training hyperparameters.
+    p.add_argument("--train-steps", type=int, default=10000)
+    p.add_argument("--source-warm-steps", type=int, default=100)
+    p.add_argument("--push-every", type=int, default=200)
+    p.add_argument("--growth-until", type=int, default=1000)
+    p.add_argument("--source-head-steps", type=int, default=20)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--prototypes", type=int, default=1)
+    p.add_argument("--max-prototypes", type=int, default=5)
+    p.add_argument("--grow-source", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--source-lr", type=float, default=1e-3)
+    p.add_argument("--source-proto-lr", type=float, default=1e-1)
+    p.add_argument("--source-head-lr", type=float, default=1e-2)
+    p.add_argument(
+        "--aug-probability",
+        type=float,
+        default=0.0,
+        help="No augmented views are prepared by this baseline; kept for compatibility.",
+    )
+    p.add_argument("--val-every", type=int, default=250)
+    p.add_argument("--val-patience", type=int, default=8)
+    p.add_argument("--log-every", type=int, default=100)
+    return p.parse_args()
+
+
+def evaluate_split(lx, model, data, labels, device, batch_size):
+    b, _, y = lx.source_arrays(data, labels)
+    model.eval()
+    pred_all, target_all = [], []
+    loss_sum = 0.0
+    with torch.no_grad():
+        for start in range(0, len(y), batch_size):
+            xb = torch.as_tensor(
+                b[start : start + batch_size], dtype=torch.float32, device=device
+            )
+            yb = torch.as_tensor(
+                y[start : start + batch_size], dtype=torch.long, device=device
+            )
+            logits, _ = model(xb)
+            loss_sum += torch.nn.functional.cross_entropy(
+                logits, yb, reduction="sum"
+            ).item()
+            pred_all.extend(logits.argmax(dim=1).cpu().numpy().tolist())
+            target_all.extend(yb.cpu().numpy().tolist())
+    acc = float(accuracy_score(target_all, pred_all))
+    pre, rec, f1, support = precision_recall_fscore_support(
+        target_all,
+        pred_all,
+        labels=list(range(len(labels))),
+        average="weighted",
+        zero_division=0,
+    )
+    macro = precision_recall_fscore_support(
+        target_all,
+        pred_all,
+        labels=list(range(len(labels))),
+        average="macro",
+        zero_division=0,
+    )
+    per_class = precision_recall_fscore_support(
+        target_all,
+        pred_all,
+        labels=list(range(len(labels))),
+        average=None,
+        zero_division=0,
+    )
+    return {
+        "count": int(len(target_all)),
+        "loss": float(loss_sum / max(1, len(target_all))),
+        "accuracy": acc,
+        "weighted_precision": float(pre),
+        "weighted_recall": float(rec),
+        "weighted_f1": float(f1),
+        "macro_precision": float(macro[0]),
+        "macro_recall": float(macro[1]),
+        "macro_f1": float(macro[2]),
+        "confusion_matrix": confusion_matrix(
+            target_all, pred_all, labels=list(range(len(labels)))
+        ).tolist(),
+        "precision_per_class": per_class[0].tolist(),
+        "recall_per_class": per_class[1].tolist(),
+        "f1_per_class": per_class[2].tolist(),
+        "support_per_class": per_class[3].tolist(),
+    }
+
+
+def restore_model(lx, n, state, device):
+    model = lx.build_model(n, state["prototype_owners"], device)
+    model.features.load_state_dict(state["features"])
+    with torch.no_grad():
+        model.prototype_vectors.copy_(state["prototype_vectors"].to(device))
+    model.last_layer.load_state_dict(state["last_layer"])
+    return model
+
+
+def main():
+    args = parse_args()
+    if args.train_steps < 1 or args.batch_size < 1 or args.val_every < 1:
+        raise ValueError("train-steps, batch-size, and val-every must be positive")
+    if not 0.0 < args.val_fraction < args.train_fraction < 1.0:
+        raise ValueError("Require 0 < val-fraction < train-fraction < 1")
+    if args.push_every < 0:
+        raise ValueError("push-every must be >= 0")
+
+    os.environ["PYTHONHASHSEED"] = str(args.seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed % (2**32))
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    hypertor_root = str(Path(args.hypertor_root).resolve())
+    lexnet_root = str(Path(args.lexnet_root).resolve())
+    lexnet_adapter_root = str(Path(args.lexnet_adapter_root).resolve())
+    # The adapter is loaded from this checkout, while its `utils` imports come
+    # from the original LEXNet source tree when that tree is external.
+    sys.path.insert(0, lexnet_root)
+    sys.path.insert(0, hypertor_root)
+    adapter_file = Path(lexnet_adapter_root) / "lexnet_tor.py"
+    spec = importlib.util.spec_from_file_location("lexnet_tor", adapter_file)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load LEXNet adapter: {adapter_file}")
+    lx = importlib.util.module_from_spec(spec)
+    sys.modules["lexnet_tor"] = lx
+    spec.loader.exec_module(lx)
+
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but torch.cuda.is_available() is False")
+
+    # Required only by the shared raw-pool loader. This is not a few-shot run:
+    # these values merely reserve a small non-empty outer Test split.
+    args.k_shot = 1
+    args.q_query = 1
+    args.adaptive_query = True
+    args.aug_variants = 0
+    args.aug_seed = 2000
+    args.nagle = False
+    args.shift = False
+    args.loss = False
+
+    print("[LEXNet] loading native signed-size flow pool", flush=True)
+    all_data = lx.load_pool(args, augment=False)
+    labels = lx.parse_labels(args.labels, all_data)
+    all_data = {label: all_data[label] for label in labels}
+
+    outer_train, test_data, split_summary = lx.split_pool(
+        all_data, args.train_fraction, args.split_seed, min_test_flows=2
+    )
+    val_share_of_train = args.val_fraction / args.train_fraction
+    train_data, val_data = {}, {}
+    for label in labels:
+        base, views = outer_train[label]
+        tr_idx, va_idx = train_valid_indices(
+            len(base), label, args.split_seed, val_share_of_train
+        )
+        empty_views = np.empty((len(va_idx), 0, lx.T), dtype=np.float32)
+        train_data[label] = (base[tr_idx], views[tr_idx])
+        val_data[label] = (base[va_idx], empty_views)
+
+    # Fit LEXNet's original MinMax scalers on Train only; never fit on Val/Test.
+    scalers = lx.fit_scalers(train_data, labels)
+    train_data = lx.normalized_pool(train_data, scalers)
+    val_data = lx.normalized_pool(val_data, scalers)
+    test_data = lx.normalized_pool(test_data, scalers)
+
+    train_b, train_a, train_y = lx.source_arrays(train_data, labels)
+    n = len(labels)
+    initial_owners = [i for i in range(n) for _ in range(args.prototypes)]
+    model = lx.build_model(n, initial_owners, device)
+    opt = lx.optimizer(model, args.source_lr, args.source_proto_lr, args.source_head_lr)
+    rng = np.random.default_rng(args.seed + 17)
+
+    output_dir = Path(args.output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    history = []
+    best_state = None
+    best_val_acc = -1.0
+    best_val_f1 = -1.0
+    best_step = 0
+    bad_validations = 0
+    start_time = time.perf_counter()
+
+    print(
+        f"[LEXNet] classes={labels} train={len(train_y)} "
+        f"val={sum(len(val_data[c][0]) for c in labels)} "
+        f"test={sum(len(test_data[c][0]) for c in labels)}",
+        flush=True,
+    )
+
+    for step in range(1, args.train_steps + 1):
+        lx.stage(model, "warm" if step <= args.source_warm_steps else "joint")
+        ids = rng.choice(
+            len(train_b), min(args.batch_size, len(train_b)), replace=False
+        )
+        xb = lx.draw_views(train_b[ids], train_a[ids], args.aug_probability, rng)
+        loss = lx.update(
+            model,
+            opt,
+            torch.as_tensor(xb, dtype=torch.float32, device=device),
+            torch.as_tensor(train_y[ids], dtype=torch.long, device=device),
+        )
+
+        if args.push_every and (
+            step % args.push_every == 0 or step == args.train_steps
+        ):
+            model, changed = lx.push(
+                model,
+                torch.as_tensor(train_b),
+                torch.as_tensor(train_y),
+                device,
+                args.batch_size,
+                grow=args.grow_source and step <= args.growth_until,
+                cap=args.max_prototypes,
+            )
+            if changed:
+                opt = lx.optimizer(
+                    model, args.source_lr, args.source_proto_lr, args.source_head_lr
+                )
+            lx.stage(model, "head")
+            for _ in range(args.source_head_steps):
+                ids = rng.choice(
+                    len(train_b), min(args.batch_size, len(train_b)), replace=False
+                )
+                lx.update(
+                    model,
+                    opt,
+                    torch.as_tensor(train_b[ids], dtype=torch.float32, device=device),
+                    torch.as_tensor(train_y[ids], dtype=torch.long, device=device),
+                )
+
+        if step == 1 or step % args.log_every == 0 or step == args.train_steps:
+            print(
+                f"[LEXNet] step={step}/{args.train_steps} "
+                f"loss={loss:.5f} prototypes={len(lx.proto_owners(model))}",
+                flush=True,
+            )
+
+        if step == 1 or step % args.val_every == 0 or step == args.train_steps:
+            train_metrics = evaluate_split(
+                lx, model, train_data, labels, device, args.batch_size
+            )
+            val_metrics = evaluate_split(
+                lx, model, val_data, labels, device, args.batch_size
+            )
+            row = {
+                "step": step,
+                "train_accuracy": train_metrics["accuracy"],
+                "train_loss": train_metrics["loss"],
+                "val_accuracy": val_metrics["accuracy"],
+                "val_loss": val_metrics["loss"],
+                "val_weighted_f1": val_metrics["weighted_f1"],
+            }
+            history.append(row)
+            print(
+                f"[LEXNet] validation step={step} "
+                f"train_acc={train_metrics['accuracy']:.4f} "
+                f"val_acc={val_metrics['accuracy']:.4f} "
+                f"val_f1={val_metrics['weighted_f1']:.4f}",
+                flush=True,
+            )
+
+            improved = val_metrics["accuracy"] > best_val_acc or (
+                val_metrics["accuracy"] == best_val_acc
+                and val_metrics["weighted_f1"] > best_val_f1
+            )
+            if improved:
+                best_state = lx.source_snapshot(model, labels)
+                best_val_acc = val_metrics["accuracy"]
+                best_val_f1 = val_metrics["weighted_f1"]
+                best_step = step
+                bad_validations = 0
+            else:
+                bad_validations += 1
+
+            if args.val_patience > 0 and bad_validations >= args.val_patience:
+                print(f"[LEXNet] early stopping at step={step}", flush=True)
+                break
+
+    if best_state is None:
+        best_state = lx.source_snapshot(model, labels)
+        best_step = args.train_steps
+
+    model = restore_model(lx, n, best_state, device)
+    train_metrics = evaluate_split(
+        lx, model, train_data, labels, device, args.batch_size
+    )
+    val_metrics = evaluate_split(lx, model, val_data, labels, device, args.batch_size)
+    test_metrics = evaluate_split(lx, model, test_data, labels, device, args.batch_size)
+    elapsed = time.perf_counter() - start_time
+
+    torch.save(
+        {
+            "model": model.state_dict(),
+            "prototype_owners": best_state["prototype_owners"],
+            "global_labels": labels,
+            "scalers": scalers,
+            "best_step": best_step,
+            "seed": args.seed,
+        },
+        output_dir / "checkpoint-best.pth",
+    )
+    with (output_dir / "history.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(history[0]) if history else ["step"])
+        writer.writeheader()
+        writer.writerows(history)
+
+    result = {
+        "method": "LEXNet-native-supervised",
+        "few_shot": False,
+        "dataset": args.dataset,
+        "global_labels": labels,
+        "local_label_map": {str(g): i for i, g in enumerate(labels)},
+        "best_step": int(best_step),
+        "train": train_metrics,
+        "validation": val_metrics,
+        "test": test_metrics,
+        "split": {
+            "train_fraction_outer": args.train_fraction,
+            "validation_fraction_total": args.val_fraction,
+            "test_fraction_outer": 1.0 - args.train_fraction,
+            "split_seed": args.split_seed,
+            "per_class_outer_split": split_summary,
+            "train_counts": {str(c): len(train_data[c][0]) for c in labels},
+            "validation_counts": {str(c): len(val_data[c][0]) for c in labels},
+            "test_counts": {str(c): len(test_data[c][0]) for c in labels},
+        },
+        "training": {
+            "steps_completed": int(history[-1]["step"]) if history else 0,
+            "elapsed_seconds": elapsed,
+            "seed": args.seed,
+            "prototypes": int(len(best_state["prototype_owners"])),
+            "source_prototype_owners": best_state["prototype_owners"],
+        },
+    }
+    atomic_json(output_dir / "results.json", result)
+    atomic_json(output_dir / "train_eval_stats.json", train_metrics)
+    atomic_json(output_dir / "val_eval_stats.json", val_metrics)
+    atomic_json(output_dir / "test_eval_stats.json", test_metrics)
+    print(
+        "[LEXNet RESULT] "
+        f"train_acc={train_metrics['accuracy']:.4f} "
+        f"val_acc={val_metrics['accuracy']:.4f} "
+        f"test_acc={test_metrics['accuracy']:.4f} "
+        f"test_f1={test_metrics['weighted_f1']:.4f}",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

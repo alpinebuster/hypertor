@@ -239,7 +239,7 @@ def main(args):
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         pin_memory=args.pin_mem,
-        drop_last=True,
+        drop_last=False,
     )
 
     data_loader_val = torch.utils.data.DataLoader(
@@ -372,7 +372,7 @@ def main(args):
     max_accuracy = 0.0
     max_f1 = 0.0
 
-    best_acc = 0
+    best_acc = -1.0
     best_epoch = 0
     for epoch in range(args.start_epoch, args.epochs):
         if args.distributed:
@@ -440,6 +440,10 @@ def main(args):
             "weighted_rec": test_result["weighted_rec"],
             "weighted_f1": test_result["weighted_f1"],
             "cm": test_result["cm"],
+            "pre_per_class": test_result["pre_per_class"].tolist(),
+            "rec_per_class": test_result["rec_per_class"].tolist(),
+            "f1_per_class": test_result["f1_per_class"].tolist(),
+            "support_per_class": test_result["support_per_class"].tolist(),
         }, f, indent=2)
 
 if __name__ == '__main__':

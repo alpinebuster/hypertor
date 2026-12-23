@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+# Standard supervised baselines: no few-shot episodes and no test-time adaptation.
+set -euo pipefail
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
+
+: "${HYPERTOR_ROOT:=$PROJECT_ROOT}"
+: "${LEXNET_ADAPTER_ROOT:=$HYPERTOR_ROOT/data/exps/LEXNet}"
+: "${LEXNET_ROOT:=$LEXNET_ADAPTER_ROOT}"
+: "${NETMAMBA_ADAPTER_ROOT:=$HYPERTOR_ROOT/data/exps/NetMamba}"
+: "${NETMAMBA_ROOT:=$NETMAMBA_ADAPTER_ROOT}"
+: "${NETMAMBAPLUS_ADAPTER_ROOT:=$HYPERTOR_ROOT/data/exps/NetMambaPlus}"
+: "${NETMAMBAPLUS_ROOT:=$NETMAMBAPLUS_ADAPTER_ROOT}"
+: "${DATA_ROOT:=$HYPERTOR_ROOT/data}"
+: "${CACHE_ROOT:=$DATA_ROOT}"
+: "${RESULT_ROOT:=./results/supervised_baselines}"
+: "${METHODS:=lexnet netmamba netmambaplus}"
+: "${DATASETS:=sc}"
+: "${SEEDS:=2026}"
+: "${HYPERTOR_PYTHON:=python}"
+: "${LEXNET_PYTHON:=$HYPERTOR_PYTHON}"
+: "${NETMAMBA_PYTHON:=python}"
+: "${NETMAMBAPLUS_PYTHON:=python}"
+: "${CUDA_VISIBLE_DEVICES:=0}"
+
+: "${TRAIN_FRACTION:=0.8}"
+: "${VAL_FRACTION:=0.1}"
+: "${SPLIT_SEED:=2026}"
+: "${SAMPLES_PER_LABEL:=0}"
+: "${PCAP_SAMPLING_SEED:=2026}"
+: "${MIN_FLOW_PACKETS:=5}"
+: "${PACKET_LIMIT:=256}"
+: "${IDLE_TIMEOUT:=240}"
+: "${INCLUDE_UDP:=1}"
+: "${PCAP_FLOW_MODE:=cicflowmeter}"
+: "${PCAP_DEDUPLICATE:=1}"
+: "${RECURSIVE:=1}"
+: "${FINGERPRINT:=stat}"
+: "${LABEL_MAP_ROOT:=}"
+: "${SIZE_KEY:=signed_sizes}"
+: "${DEBIAS:=local-zero-ip-port}"
+: "${REBUILD_CACHE:=0}"
+
+: "${LEXNET_DEVICE:=cuda:0}"
+: "${LEXNET_TRAIN_STEPS:=10000}"
+: "${LEXNET_BATCH_SIZE:=64}"
+: "${LEXNET_VAL_EVERY:=250}"
+: "${LEXNET_VAL_PATIENCE:=8}"
+
+: "${NETMAMBA_CHECKPOINT:=}"
+: "${NETMAMBA_EPOCHS:=120}"
+: "${NETMAMBA_BATCH_SIZE:=128}"
+: "${NETMAMBA_BLR:=0.002}"
+
+: "${NETMAMBAPLUS_CHECKPOINT:=}"
+: "${NETMAMBAPLUS_EPOCHS:=120}"
+: "${NETMAMBAPLUS_BATCH_SIZE:=128}"
+: "${NETMAMBAPLUS_BLR:=0.002}"
+
+export CUDA_VISIBLE_DEVICES
+source "$HERE/../_class_policy.sh"
+source "$HERE/../_experiment_logging.sh"
+init_experiment_logging "$0" "$@"
+
+want_method() {
+  [[ " $METHODS " == *" $1 "* ]]
+}
+
+label_count() {
+  local spec="$1" token lo hi count=0
+  IFS=',' read -r -a tokens <<< "$spec"
+  for token in "${tokens[@]}"; do
+    if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      lo="${BASH_REMATCH[1]}"
+      hi="${BASH_REMATCH[2]}"
+      (( hi >= lo )) || return 2
+      count=$((count + hi - lo + 1))
+    elif [[ "$token" =~ ^[0-9]+$ ]]; then
+      count=$((count + 1))
+    else
+      echo "Invalid CLASS_LABELS token: $token" >&2
+      return 2
+    fi
+  done
+  printf '%s' "$count"
+}
+
+if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
+  read -r -a selected_datasets <<< "$DATASETS"
+  if (( ${#selected_datasets[@]} != 1 )); then
+    echo "DATA_PCAP_DIR and CLASS_LABELS require a single DATASETS entry" >&2
+    exit 2
+  fi
+fi
+
+case "$INCLUDE_UDP" in
+  0) include_udp_args=(--no-include-udp) ;;
+  1) include_udp_args=(--include-udp) ;;
+  *) echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$PCAP_DEDUPLICATE" in
+  0) dedup_args=(--no-deduplicate) ;;
+  1) dedup_args=(--deduplicate) ;;
+  *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$RECURSIVE" in
+  0) recursive_args=(--no-recursive) ;;
+  1) recursive_args=(--recursive) ;;
+  *) echo "RECURSIVE must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$PCAP_FLOW_MODE" in
+  cicflowmeter|legacy) ;;
+  *) echo "PCAP_FLOW_MODE must be cicflowmeter or legacy" >&2; exit 2 ;;
+esac
+
+if want_method netmamba; then
+  if [[ -z "$NETMAMBA_CHECKPOINT" ]]; then
+    if [[ -f "$NETMAMBA_ROOT/checkpoints/pre-train.pth" ]]; then
+      NETMAMBA_CHECKPOINT="$NETMAMBA_ROOT/checkpoints/pre-train.pth"
+    elif [[ -f "$NETMAMBA_ROOT/pre-train.pth" ]]; then
+      NETMAMBA_CHECKPOINT="$NETMAMBA_ROOT/pre-train.pth"
+    else
+      echo "NetMamba checkpoint not found; set NETMAMBA_CHECKPOINT." >&2
+      exit 1
+    fi
+  fi
+  [[ -f "$NETMAMBA_CHECKPOINT" ]] || { echo "Missing checkpoint: $NETMAMBA_CHECKPOINT" >&2; exit 1; }
+fi
+
+if want_method netmambaplus; then
+  if [[ -z "$NETMAMBAPLUS_CHECKPOINT" ]]; then
+    if [[ -f "$NETMAMBAPLUS_ROOT/fuse3_mamba_pretrain.pth" ]]; then
+      NETMAMBAPLUS_CHECKPOINT="$NETMAMBAPLUS_ROOT/fuse3_mamba_pretrain.pth"
+    elif [[ -f "$NETMAMBAPLUS_ROOT/checkpoints/fuse3_mamba_pretrain.pth" ]]; then
+      NETMAMBAPLUS_CHECKPOINT="$NETMAMBAPLUS_ROOT/checkpoints/fuse3_mamba_pretrain.pth"
+    else
+      echo "NetMamba+ checkpoint not found; set NETMAMBAPLUS_CHECKPOINT." >&2
+      exit 1
+    fi
+  fi
+  [[ -f "$NETMAMBAPLUS_CHECKPOINT" ]] || { echo "Missing checkpoint: $NETMAMBAPLUS_CHECKPOINT" >&2; exit 1; }
+fi
+
+[[ -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]] || {
+  echo "Not a HyperTor checkout: $HYPERTOR_ROOT" >&2; exit 1;
+}
+if want_method lexnet; then
+  [[ -f "$LEXNET_ADAPTER_ROOT/lexnet_tor.py" ]] || {
+    echo "LEXNet adapter missing: $LEXNET_ADAPTER_ROOT/lexnet_tor.py" >&2; exit 1;
+  }
+  [[ -f "$LEXNET_ROOT/utils/model_loading.py" ]] || {
+    echo "LEXNet source tree missing: $LEXNET_ROOT/utils/model_loading.py" >&2; exit 1;
+  }
+fi
+if want_method netmamba; then
+  [[ -f "$NETMAMBA_ADAPTER_ROOT/netmamba_byte_tor.py" ]] || {
+    echo "NetMamba HyperTor adapter missing: $NETMAMBA_ADAPTER_ROOT/netmamba_byte_tor.py" >&2; exit 1;
+  }
+  [[ -f "$NETMAMBA_ROOT/src/fine-tune.py" ]] || {
+    echo "NetMamba fine-tune.py missing: $NETMAMBA_ROOT/src/fine-tune.py" >&2; exit 1;
+  }
+  [[ -f "$NETMAMBA_ROOT/src/models_net_mamba.py" && -f "$NETMAMBA_ROOT/dataset/dataset_common.py" ]] || {
+    echo "NetMamba source tree is incomplete: $NETMAMBA_ROOT" >&2; exit 1;
+  }
+fi
+if want_method netmambaplus; then
+  [[ -f "$NETMAMBAPLUS_ADAPTER_ROOT/prepare_netmambaplus_tor.py" ]] || {
+    echo "NetMamba+ HyperTor adapter missing: $NETMAMBAPLUS_ADAPTER_ROOT/prepare_netmambaplus_tor.py" >&2; exit 1;
+  }
+  [[ -f "$NETMAMBAPLUS_ROOT/src/fine-tune.py" ]] || {
+    echo "NetMamba+ fine-tune.py missing: $NETMAMBAPLUS_ROOT/src/fine-tune.py" >&2; exit 1;
+  }
+  [[ -f "$NETMAMBAPLUS_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBAPLUS_ROOT/src/util/loader_model.py" ]] || {
+    echo "NetMamba+ source tree is incomplete: $NETMAMBAPLUS_ROOT" >&2; exit 1;
+  }
+fi
+
+for dataset in $DATASETS; do
+  case "$dataset" in
+    sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
+    safesurf2025) data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor" ;;
+    tcub) data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor" ;;
+    cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor" ;;
+    *) echo "Unsupported dataset: $dataset" >&2; exit 2 ;;
+  esac
+
+  class_labels="${CLASS_LABELS:-$(experiment_global_labels "$dataset")}"
+  data_pcap_dir="${DATA_PCAP_DIR:-$data_pcap_dir}"
+  [[ -d "$data_pcap_dir" ]] || {
+    echo "PCAP directory missing for $dataset: $data_pcap_dir" >&2
+    echo "Set DATA_ROOT or DATA_PCAP_DIR." >&2
+    exit 1
+  }
+  nb_classes="$(label_count "$class_labels")"
+
+  label_map="${LABEL_MAP:-}"
+  if [[ -z "$label_map" && -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
+    label_map="$LABEL_MAP_ROOT/$dataset.json"
+  fi
+  label_map_args=()
+  if [[ -n "$label_map" ]]; then label_map_args+=(--label-map "$label_map"); fi
+
+  class_tag="${class_labels//,/+}"
+  class_tag="${class_tag//-/_}"
+  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v1"
+
+  echo
+  echo "========== dataset=$dataset labels=$class_labels classes=$nb_classes =========="
+
+  if want_method lexnet; then
+    for seed in $SEEDS; do
+      out="$RESULT_ROOT/$dataset/lexnet/$split_tag/seed$seed"
+      run_logged "$out" env \
+        "PYTHONPATH=$LEXNET_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
+        "$LEXNET_PYTHON" "$HERE/lexnet_supervised.py" \
+        --lexnet-root "$LEXNET_ROOT" \
+        --lexnet-adapter-root "$LEXNET_ADAPTER_ROOT" \
+        --hypertor-root "$HYPERTOR_ROOT" \
+        --dataset "$dataset" \
+        --labels "$class_labels" \
+        --data-pcap-dir "$data_pcap_dir" \
+        --cache-dir "$CACHE_ROOT/$dataset/cache" \
+        --train-fraction "$TRAIN_FRACTION" \
+        --val-fraction "$VAL_FRACTION" \
+        --split-seed "$SPLIT_SEED" \
+        --samples-per-label "$SAMPLES_PER_LABEL" \
+        --min-flow-packets "$MIN_FLOW_PACKETS" \
+        --data-seed "$PCAP_SAMPLING_SEED" \
+        --packet-limit "$PACKET_LIMIT" \
+        --idle-timeout "$IDLE_TIMEOUT" \
+        --pcap-flow-mode "$PCAP_FLOW_MODE" \
+        "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
+        "${label_map_args[@]}" \
+        --train-steps "$LEXNET_TRAIN_STEPS" \
+        --batch-size "$LEXNET_BATCH_SIZE" \
+        --val-every "$LEXNET_VAL_EVERY" \
+        --val-patience "$LEXNET_VAL_PATIENCE" \
+        --seed "$seed" \
+        --device "$LEXNET_DEVICE" \
+        --output-dir "$out"
+    done
+  fi
+
+  if want_method netmamba; then
+    data_dir="$RESULT_ROOT/_data/netmamba/$dataset/$split_tag"
+    prep_log="$RESULT_ROOT/_logs/prepare/netmamba/$dataset/$split_tag"
+    rebuild_args=()
+    if [[ "$REBUILD_CACHE" == 1 ]]; then rebuild_args+=(--rebuild-cache); fi
+    run_logged "$prep_log" env \
+      "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
+      "$NETMAMBA_PYTHON" "$HERE/prepare_netmamba_supervised.py" \
+      --netmamba-root "$NETMAMBA_ROOT" \
+      --netmamba-adapter-root "$NETMAMBA_ADAPTER_ROOT" \
+      --hypertor-root "$HYPERTOR_ROOT" \
+      --dataset "$dataset" \
+      --labels "$class_labels" \
+      --data-pcap-dir "$data_pcap_dir" \
+      --cache-dir "$CACHE_ROOT/$dataset/cache" \
+      --output-dir "$data_dir" \
+      --train-fraction "$TRAIN_FRACTION" \
+      --val-fraction "$VAL_FRACTION" \
+      --split-seed "$SPLIT_SEED" \
+      --samples-per-label "$SAMPLES_PER_LABEL" \
+      --min-flow-packets "$MIN_FLOW_PACKETS" \
+      --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+      --packet-limit "$PACKET_LIMIT" \
+      --idle-timeout "$IDLE_TIMEOUT" \
+      --pcap-flow-mode "$PCAP_FLOW_MODE" \
+      --fingerprint "$FINGERPRINT" \
+      "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
+      "${label_map_args[@]}" "${rebuild_args[@]}"
+
+    for seed in $SEEDS; do
+      out="$RESULT_ROOT/$dataset/netmamba/$split_tag/seed$seed"
+      run_logged "$out" env \
+        "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
+        "$NETMAMBA_PYTHON" "$NETMAMBA_ROOT/src/fine-tune.py" \
+        --model net_mamba_classifier \
+        --input_size 40 \
+        --byte_length 1600 \
+        --nb_classes "$nb_classes" \
+        --finetune "$NETMAMBA_CHECKPOINT" \
+        --data_path "$data_dir" \
+        --output_dir "$out" \
+        --log_dir "$out" \
+        --batch_size "$NETMAMBA_BATCH_SIZE" \
+        --epochs "$NETMAMBA_EPOCHS" \
+        --blr "$NETMAMBA_BLR" \
+        --layer_decay 0.75 \
+        --weight_decay 0.05 \
+        --warmup_epochs 20 \
+        --smoothing 0.1 \
+        --num_workers 8 \
+        --seed "$seed" \
+        --device cuda \
+        --no_amp
+      run_logged "$out/eval" env \
+        "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
+        "$NETMAMBA_PYTHON" "$HERE/eval_netmamba_supervised.py" \
+        --netmamba-root "$NETMAMBA_ROOT" \
+        --data-dir "$data_dir" \
+        --output-dir "$out" \
+        --nb-classes "$nb_classes" \
+        --batch-size "$NETMAMBA_BATCH_SIZE" \
+        --device cuda
+    done
+  fi
+
+  if want_method netmambaplus; then
+    data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$split_tag"
+    prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$split_tag"
+    rebuild_args=()
+    if [[ "$REBUILD_CACHE" == 1 ]]; then rebuild_args+=(--rebuild-cache); fi
+    run_logged "$prep_log" env \
+      "PYTHONPATH=$HYPERTOR_ROOT:$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:${PYTHONPATH:-}" \
+      "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_supervised.py" \
+      --netmambaplus-root "$NETMAMBAPLUS_ROOT" \
+      --netmambaplus-adapter-root "$NETMAMBAPLUS_ADAPTER_ROOT" \
+      --hypertor-root "$HYPERTOR_ROOT" \
+      --dataset "$dataset" \
+      --labels "$class_labels" \
+      --data-pcap-dir "$data_pcap_dir" \
+      --cache-dir "$CACHE_ROOT/$dataset/cache" \
+      --output-dir "$data_dir" \
+      --train-fraction "$TRAIN_FRACTION" \
+      --val-fraction "$VAL_FRACTION" \
+      --split-seed "$SPLIT_SEED" \
+      --samples-per-label "$SAMPLES_PER_LABEL" \
+      --min-flow-packets "$MIN_FLOW_PACKETS" \
+      --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+      --packet-limit "$PACKET_LIMIT" \
+      --idle-timeout "$IDLE_TIMEOUT" \
+      --pcap-flow-mode "$PCAP_FLOW_MODE" \
+      --fingerprint "$FINGERPRINT" \
+      --size-key "$SIZE_KEY" \
+      --debias "$DEBIAS" \
+      "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
+      "${label_map_args[@]}" "${rebuild_args[@]}"
+
+    for seed in $SEEDS; do
+      out="$RESULT_ROOT/$dataset/netmambaplus/$split_tag/seed$seed"
+      run_logged "$out" env \
+        "PYTHONPATH=$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
+        "$NETMAMBAPLUS_PYTHON" "$NETMAMBAPLUS_ROOT/src/fine-tune.py" \
+        --model fuse3_mamba_classifier \
+        --dataset_type byte_size_interval \
+        --num_packet 5 \
+        --num_packet_byte 320 \
+        --stride_size 4 \
+        --seq_len 20 \
+        --size_key "$SIZE_KEY" \
+        --nb_classes "$nb_classes" \
+        --finetune "$NETMAMBAPLUS_CHECKPOINT" \
+        --data_path "$data_dir" \
+        --output_dir "$out" \
+        --ckpt_dir "$out" \
+        --log_dir "$out" \
+        --batch_size "$NETMAMBAPLUS_BATCH_SIZE" \
+        --epochs "$NETMAMBAPLUS_EPOCHS" \
+        --blr "$NETMAMBAPLUS_BLR" \
+        --layer_decay 0.75 \
+        --weight_decay 0.05 \
+        --warmup_epochs 20 \
+        --smoothing 0.1 \
+        --num_workers 8 \
+        --seed "$seed" \
+        --device cuda \
+        --no_amp
+      run_logged "$out/eval" env \
+        "PYTHONPATH=$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
+        "$NETMAMBAPLUS_PYTHON" "$HERE/eval_netmambaplus_supervised.py" \
+        --netmambaplus-root "$NETMAMBAPLUS_ROOT" \
+        --data-dir "$data_dir" \
+        --output-dir "$out" \
+        --nb-classes "$nb_classes" \
+        --batch-size "$NETMAMBAPLUS_BATCH_SIZE" \
+        --size-key "$SIZE_KEY" \
+        --device cuda
+    done
+  fi
+done
+
+echo
+echo "[DONE] supervised baseline runs completed."

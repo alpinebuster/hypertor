@@ -85,6 +85,8 @@ def main(args):
     ))
 
     if args.eval:
+        data_loader_test, idx2label = get_data_loader(
+            args, os.path.join(args.data_path, "data-test.json"),)
         best_checkpoint = torch.load(os.path.join(args.ckpt_dir, "checkpoint-best.pth"), map_location='cpu')
         msg = model.load_state_dict(best_checkpoint['model'], strict=False)
         print(msg)
@@ -165,7 +167,7 @@ def main(args):
     start_time = time.time()
     max_accuracy = 0.0
     max_f1 = 0.0
-    best_acc = 0
+    best_acc = -1.0
     best_epoch = 0
     total_epoch = 0
     for epoch in range(args.start_epoch, args.epochs):
@@ -241,6 +243,10 @@ def main(args):
             "weighted_rec": test_result["weighted_rec"],
             "weighted_f1": test_result["weighted_f1"],
             "cm": test_result["cm"],
+            "pre_per_class": test_result["pre_per_class"].tolist(),
+            "rec_per_class": test_result["rec_per_class"].tolist(),
+            "f1_per_class": test_result["f1_per_class"].tolist(),
+            "support_per_class": test_result["support_per_class"].tolist(),
         }, f, indent=2)
     draw_confusion_matrix(test_result['cm'], idx2label,
                           save_path=os.path.join(args.output_dir, "confusion_matrix.pdf"))

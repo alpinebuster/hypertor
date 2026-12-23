@@ -207,7 +207,7 @@ def evaluate(data_loader, model, device, if_stat=False):
         pred_all.extend(pred[0].cpu())
         target_all.extend(target.cpu())
 
-        acc1, acc5 = accuracy(output, target, topk=(1, 5))
+        acc1, acc5 = accuracy(output, target, topk=(1, min(5, output.shape[1])))
 
         batch_size = images.shape[0]
         metric_logger.update(loss=loss.item())
