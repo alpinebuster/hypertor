@@ -38,7 +38,27 @@ Set `ADAPTIVE_QUERY=0` when invoking a `run_*_all.sh` script, or pass
 (some small classes may then fail capacity checks). Adaptive K/Q is the default
 for both launchers and direct adapter invocations. In all launchers,
 `SAMPLES_PER_LABEL=0` is the default; set a positive value only when an
-intentional per-class cap is desired.
+intentional per-class cap is desired. Recursive PCAP inventory is also enabled
+by default in all six launchers and direct adapters, so captures stored in
+nested directories are not silently omitted (`--no-recursive` remains
+available as an explicit opt-out).
+
+The zero cap applies to the *candidate pool*, not to one episode: the
+flow-disjoint Fit/Validation/Test partition assigns all Eligible original
+flows to one of those pools, while each episode draws its class-wise K/Q
+samples from the relevant pool. It does not put validation or Test flows into
+gradient updates.
+
+## HyperTor BatchNorm
+
+The `3-layer-bn` shared feature extractor is evaluated on each episode's
+Support set. With `support_conditioned_bn=true` (the experiment default), its
+BatchNorm layers now use the current Support batch statistics in both
+`train()` and `eval()` modes, rather than using running statistics accumulated
+from meta-training classes at validation/Test time. This keeps shared-feature
+normalization task-conditioned, consistent with the generated CNN's existing
+Support-conditioned BatchNorm. Re-train after this patch; old checkpoints are
+intentionally rejected by the PCAP run signature.
 
 ## Global and model-local class IDs
 
@@ -71,3 +91,28 @@ Set `LOG_ROOT=/path/to/logs` to move batch-level logs elsewhere. Per-run
 `run.log` and `command.sh` remain in each run's output directory. The
 NetMamba+ preparation stage is separately recorded under
 `${RESULT_ROOT}/_logs/prepare/<dataset>/`.
+
+## Method-specific input feature policy
+
+The shared PCAP raw-flow cache retains its full 15-field extraction schema. This
+is an extraction/cache schema, **not** a requirement that every model consume
+all 15 fields. Each adapter builds its own model input; HyperTor's three-feature
+restriction must not be applied globally to the baselines.
+
+| Method | Model input used by this repository | Raw-field source / construction |
+|---|---|---|
+| HyperTor | Exactly `pkt_dir_seq`, `pkt_len_seq`, `pkt_usec_seq` | Three normalized packet-sequence planes; other raw fields are excluded from the model tensor. |
+| MAML | `pkt_dir_seq`, `pkt_len_seq`, `pkt_usec_seq` | Existing three-plane flow-image input retained. |
+| ProtoNet | `pkt_dir_seq`, `pkt_len_seq`, `pkt_usec_seq` | Existing three-plane flow-image input retained. |
+| MeTaRockETC | Signed packet-size sequence + packet inter-arrival-time sequence (seconds) | `pkt_dir_seq * pkt_len_seq`; first differences of `pkt_usec_seq`. This matches the upstream two-series packet/time input rather than feeding the three raw planes. |
+| LEXNet | Absolute packet-size + direction channels | Original LEXNet representation derived from `pkt_dir_seq` and `pkt_len_seq`, with its original train-fitted scalers. |
+| NetMamba | Native packet-byte representation | Upstream NetMamba packet-prefix byte encoder; no normalized 15-field tensor is fed to the model. |
+| NetMamba+ | Native packet bytes + size sequence + IAT sequence | Upstream byte representation plus its default `signed_sizes` sequence and inter-arrival-time sequence. The sequence sources are `pkt_dir_seq`, `pkt_len_seq`, and `pkt_usec_seq`. |
+
+The 15-field `FEATURE_NAMES` tuple therefore remains available to the raw cache
+and method-specific preprocessing. HyperTor's model-facing feature list is
+separately declared as `HYPERTOR_FEATURE_NAMES`; its `--flows_shape` height is
+fixed at 3. MAML/ProtoNet keep their existing three-plane adapter input, while
+MeTaRockETC uses its original two-series representation. These choices are
+written into each adapter's cache signature/result metadata so stale arrays
+cannot be silently reused after a feature-view change.

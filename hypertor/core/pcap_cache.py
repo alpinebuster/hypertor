@@ -54,6 +54,9 @@ CLASS_NAMES = (
     "Video",
     "VoIP",
 )
+# Full raw PCAP extraction schema; HyperTor projects its model view to three fields.
+# Do not shrink this tuple: LEXNet, MAML/ProtoNet/MeTaRockETC, and the native-byte
+# adapters use their own feature representations from the same raw-flow records.
 FEATURE_NAMES = (
     "pkt_dir_seq",
     "pkt_len_seq",
@@ -72,6 +75,42 @@ FEATURE_NAMES = (
     "ip_mf_seq",
 )
 LEN_FEATURES = len(FEATURE_NAMES)
+FEATURE_INDEX = {name: index for index, name in enumerate(FEATURE_NAMES)}
+
+# HyperTor's model input is intentionally restricted to the three packet
+# sequence features used in its original flow representation. The remaining
+# raw fields stay in the shared cache for baseline-specific preprocessing only.
+HYPERTOR_FEATURE_NAMES = (
+    "pkt_dir_seq",
+    "pkt_len_seq",
+    "pkt_usec_seq",
+)
+HYPERTOR_FEATURE_INDICES = tuple(
+    FEATURE_INDEX[name] for name in HYPERTOR_FEATURE_NAMES
+)
+
+
+def select_feature_axis(array, feature_names, *, axis):
+    """Select named rows from the full raw-flow feature schema along ``axis``."""
+    values = np.asarray(array)
+    names = tuple(feature_names)
+    if not names or len(set(names)) != len(names):
+        raise ValueError("feature_names must be a non-empty sequence of unique names")
+    unknown = [name for name in names if name not in FEATURE_INDEX]
+    if unknown:
+        raise ValueError(f"Unknown raw-flow feature names: {unknown}")
+    axis = int(axis)
+    if axis < 0:
+        axis += values.ndim
+    if axis < 0 or axis >= values.ndim:
+        raise ValueError(f"Invalid feature axis {axis} for shape {values.shape}")
+    if values.shape[axis] != LEN_FEATURES:
+        raise ValueError(
+            f"Expected {LEN_FEATURES} raw feature rows on axis {axis}, "
+            f"got shape {values.shape}"
+        )
+    indices = tuple(FEATURE_INDEX[name] for name in names)
+    return np.take(values, indices, axis=axis)
 NORMALIZATION = {
     "version": "fixed-scale-log-time",
     "packet_length_bytes": 1500.0,
@@ -1075,6 +1114,23 @@ def _select_flows(raw_sources, limit: int, minimum: int, seed: int):
                     position = int(rngs[label].integers(counts[label]))
                     if position < limit:
                         group[position] = reference
+    if limit == 0:
+        mismatched = {
+            label: (len(selected.get(label, ())), count)
+            for label, count in counts.items()
+            if len(selected.get(label, ())) != count
+        }
+        if mismatched:
+            raise RuntimeError(
+                "All-Eligible selection invariant failed; retained/eligible "
+                f"counts differ by class: {mismatched}"
+            )
+        LOG.info(
+            "[FLOW SELECTION] samples_per_label=0; retained every Eligible "
+            "original flow by class: %s",
+            dict(sorted(counts.items())),
+        )
+
     return {
         label: sorted(group, key=lambda x: (x[2], x[1]))
         for label, group in sorted(selected.items())
@@ -1445,7 +1501,8 @@ def _load_view(path: Path, identity: str, target: int, *, unlabeled: bool = Fals
                 if (
                     label not in allowed
                     or array.ndim != 4
-                    or array.shape[1:] != (1, LEN_FEATURES, target)
+                    or array.shape[1:]
+                    != (1, len(HYPERTOR_FEATURE_NAMES), target)
                 ):
                     raise ValueError("cache tensor shape mismatch")
                 if (
@@ -1603,9 +1660,11 @@ def load_pcap_dataset(
         )
 
     height, width = map(int, flows_shape)
-    if not 1 <= height <= LEN_FEATURES or width != target:
+    if height != len(HYPERTOR_FEATURE_NAMES) or width != target:
         raise ValueError(
-            f"Use --flows_shape=H,{target} with 1<=H<=LEN_FEATURES; default to 15,{target}"
+            f"HyperTor uses exactly {len(HYPERTOR_FEATURE_NAMES)} input features "
+            f"{HYPERTOR_FEATURE_NAMES}; use --flows_shape=3,{target}. "
+            "The remaining raw fields are retained only for method-specific baselines."
         )
     root = Path(data_config.pcap_path).expanduser().resolve()
     if not root.is_dir():
@@ -1640,6 +1699,7 @@ def load_pcap_dataset(
         "sources": records,
         "classes": CLASS_NAMES,
         "features": FEATURE_NAMES,
+        "model_input_features": HYPERTOR_FEATURE_NAMES,
         "normalization": dict(NORMALIZATION),
         # Parsing options are represented separately from selection/view options.
         "raw_cache": {
@@ -1745,6 +1805,14 @@ def load_pcap_dataset(
                 output, provenance, counts = _build_arrays(
                     split_selected, augmentation, tor.TCPSequenceSimulator
                 )
+                # The shared raw-flow cache and simulator retain all 15 fields;
+                # the HyperTor-specific NPZ view stores only its three model inputs.
+                output = {
+                    label: select_feature_axis(
+                        array, HYPERTOR_FEATURE_NAMES, axis=2
+                    )
+                    for label, array in output.items()
+                }
                 if _inventory(root, options) != records:
                     raise RuntimeError(
                         "Source inventory changed during cache build; run again"
@@ -1792,8 +1860,8 @@ def load_pcap_dataset(
             if len(ids) != len(output[label]) or len(set(ids.tolist())) != len(ids):
                 raise RuntimeError(f"Invalid original Flow IDs for class {label}")
 
-    # Feature selection is a cheap returned view
-    output = {label: array[:, :, :height, :] for label, array in sorted(output.items())}
+    # _load_view validates that only the three named HyperTor features are cached.
+    output = {label: array for label, array in sorted(output.items())}
     seed = getattr(data_config, "shuffle_labels_seed", 0)
     if seed > 0:
         keys = sorted(output)

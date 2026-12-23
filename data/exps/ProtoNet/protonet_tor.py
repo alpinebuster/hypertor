@@ -36,6 +36,9 @@ from hypertor.core.episode_capacity import rebalance_split_counts
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
 
 
+PROTONET_INPUT_FEATURE_NAMES = ("pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq")
+
+
 def seed_all(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -394,6 +397,7 @@ def load_split_data(args):
         "train_augmentation": dataclasses.asdict(train_aug),
         "test_augmentation": dataclasses.asdict(test_aug),
         "shape": [args.height, args.seq_len],
+        "input_features": list(PROTONET_INPUT_FEATURE_NAMES),
         "numpy_version": np.__version__,
     }
     cache_key = pc._digest(signature)
@@ -433,13 +437,19 @@ def load_split_data(args):
                     )
                 train_data = {
                     int(label): np.asarray(
-                        array[:, :, : args.height, :], dtype=np.float32
+                        pc.select_feature_axis(
+                            array, PROTONET_INPUT_FEATURE_NAMES, axis=2
+                        ),
+                        dtype=np.float32,
                     )
                     for label, array in train_arrays.items()
                 }
                 test_data = {
                     int(label): np.asarray(
-                        array[:, :, : args.height, :], dtype=np.float32
+                        pc.select_feature_axis(
+                            array, PROTONET_INPUT_FEATURE_NAMES, axis=2
+                        ),
+                        dtype=np.float32,
                     )
                     for label, array in test_arrays.items()
                 }
@@ -720,7 +730,7 @@ def parser():
     p.add_argument("--label-map", default="")
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--output-dir", default="./protonet_results")
-    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
@@ -896,6 +906,11 @@ def main():
     if args.smoke_test:
         smoke_test()
         return
+    if args.height != len(PROTONET_INPUT_FEATURE_NAMES):
+        raise ValueError(
+            "ProtoNet adapter uses exactly these input features: "
+            + ", ".join(PROTONET_INPUT_FEATURE_NAMES)
+        )
     if (
         min(
             args.train_steps,
@@ -913,7 +928,6 @@ def main():
         or args.drop_seq_len < 1
         or args.drop_seq_len > args.packet_limit
         or args.packet_limit < args.seq_len
-        or args.height > 15
     ):
         raise ValueError(
             "Invalid sizes, packet limits, sequence lengths, or step counts"
@@ -1099,6 +1113,7 @@ def main():
     )
     result.update(
         method="ProtoNet",
+        input_features=list(PROTONET_INPUT_FEATURE_NAMES),
         dataset=args.dataset,
         data_pcap_dir=str(Path(args.data_pcap_dir).expanduser().resolve()),
         n_way=n,

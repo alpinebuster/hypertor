@@ -291,9 +291,10 @@ def comparison_commands(args, cfg):
                     env["LEXNET_ROOT"] = str(model_root)
                     flags += ["--data-seed", str(args.sampling_seed)]
                 else:
+                    baseline_height = 2 if model == "MetaRockETC" else 3
                     flags += [
                         "--height",
-                        str(args.height),
+                        str(baseline_height),
                         "--seq-len",
                         str(args.seq_len),
                         "--pcap-sampling-seed",
@@ -1127,7 +1128,12 @@ def parser():
             "capacities (default); use --no-adaptive-query for fixed K/Q."
         ),
     )
-    p.add_argument("--height", type=int, default=3)
+    p.add_argument(
+        "--height",
+        type=int,
+        default=3,
+        help="HyperTor feature height (fixed at 3: direction, length, elapsed time).",
+    )
     p.add_argument("--seq-len", type=int, default=32)
     p.add_argument("--full-aug", choices=AUGS[1:], default="SimAll")
     p.add_argument("--full-u", type=int, choices=US, default=3)
@@ -1176,6 +1182,11 @@ def main():
     args = p.parse_args()
     if args.gpu != "-1" and not args.gpu.isdigit():
         p.error("Use a single GPU index or -1")
+    if args.height != 3:
+        p.error(
+            "HyperTor input height is fixed at 3: "
+            "pkt_dir_seq, pkt_len_seq, pkt_usec_seq"
+        )
     if (
         min(
             args.k,
@@ -1190,7 +1201,6 @@ def main():
         or not 0 <= args.val_fraction < 1
         or min(args.val_every, args.val_episodes) < 1
         or not 0 < args.train_fraction < 1
-        or not 2 <= args.height <= 15
         or not 2 <= args.seq_len <= 256
         or not 2 <= args.drop_seq_len <= 256
         or (args.n_way is not None and args.n_way < 2)

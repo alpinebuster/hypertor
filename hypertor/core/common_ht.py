@@ -191,6 +191,8 @@ class LayerwiseModelConfig(ModelConfig):
     # between the CNN generating the weights and CNN computing the final
     # predictions.
     separate_bn_vars: bool = False
+    # Use each episode's Support statistics for generated CNN and shared-FE
+    # BatchNorm in both train and eval modes; no cross-task running statistics.
     support_conditioned_bn: bool = False
     train_heads: bool = False
     max_prob_remove_unlabeled: float = 0

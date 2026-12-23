@@ -36,7 +36,11 @@ flags.DEFINE_string(
 flags.DEFINE_integer("num_labels", 7, "Number of labels to pick for each task.")
 KERNEL_SIZE = flags.DEFINE_integer("kernel_size", 3, "Kernel size for the conv layers.")
 STRIDE = flags.DEFINE_integer("stride", 2, "Stride of the conv layers.")
-flags.DEFINE_list("flows_shape", ["15", "32"], "Flow size (h, w) or (h,).")
+flags.DEFINE_list(
+    "flows_shape",
+    ["3", "32"],
+    "HyperTor input size (h, w); h is fixed to pkt_dir_seq/pkt_len_seq/pkt_usec_seq.",
+)
 flags.DEFINE_integer(
     "steps_between_saves", 1000, "Number of steps between model saves."
 )
@@ -62,7 +66,12 @@ NUMBER_OF_TRAINED_CNN_LAYERS = flags.DEFINE_integer(
 )
 flags.DEFINE_float("dropout_rate", 0.0, "Transformer dropout rate.")
 flags.DEFINE_float("cnn_dropout_rate", 0.0, "CNN dropout rate.")
-flags.DEFINE_bool("support_conditioned_bn", True, "Use current Support statistics for generated CNN normalization in both training and evaluation.")
+flags.DEFINE_bool(
+    "support_conditioned_bn",
+    True,
+    "Use current episode Support statistics for generated CNN and "
+    "shared-feature-extractor BatchNorm in both training and evaluation.",
+)
 flags.DEFINE_float("label_smoothing", 0.0, "Cross-entropy label smoothing.")
 
 flags.DEFINE_float("smooth_probability", 0.5, "Probability of smoothing an sample.")

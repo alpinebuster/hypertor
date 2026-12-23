@@ -60,7 +60,16 @@ def load_data(path, pool="test"):
         )
 
     if (
-        meta.get("schema") != 6
+        meta.get("schema") != 7
+        or meta.get("input_features") != [
+            "native_packet_bytes",
+            "signed_packet_size_sequence"
+            if meta.get("size_key") == "signed_sizes"
+            else "packet_size_sequence",
+            "packet_inter_arrival_time_sequence",
+        ]
+        or meta.get("sequence_source_features")
+        != ["pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq"]
         or not isinstance(meta.get("aug_variants"), int)
         or meta.get("aug_variants", -1) < 0
         or meta.get("test_augmented_samples") != 0
@@ -101,7 +110,16 @@ def load_data(path, pool="test"):
 
     m = len(y)
     if (
-        meta.get("schema") != 6
+        meta.get("schema") != 7
+        or meta.get("input_features") != [
+            "native_packet_bytes",
+            "signed_packet_size_sequence"
+            if meta.get("size_key") == "signed_sizes"
+            else "packet_size_sequence",
+            "packet_inter_arrival_time_sequence",
+        ]
+        or meta.get("sequence_source_features")
+        != ["pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq"]
         or sa.shape[1] != meta.get("aug_variants")
         or meta.get("test_augmented_samples") != 0
         or meta["seq_len"] != 20
@@ -526,6 +544,10 @@ def evaluate(data, args, model, groups, device):
     head = sum(p.numel() for p in model.head.parameters())
     results = dict(
         method="NetMamba+",
+        input_features=list(data["meta"].get("input_features", [])),
+        sequence_source_features=list(
+            data["meta"].get("sequence_source_features", [])
+        ),
         dataset=args.dataset,
         n_way=n,
         k_shot=args.k_shot,

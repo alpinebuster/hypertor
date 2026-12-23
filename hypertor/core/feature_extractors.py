@@ -17,6 +17,32 @@ from hypertor.core import util
 FLAGS = flags.FLAGS
 
 
+def _apply_support_conditioned_batch_norm(
+    bn: nn.Module, tensor: torch.Tensor, enabled: bool
+) -> torch.Tensor:
+    """Normalize a support episode with its own statistics in train and eval.
+
+    Shared feature extractors are applied to the Support set when a task's
+    generated CNN weights are constructed. Using BatchNorm running statistics
+    here makes evaluation depend on the meta-training classes, even though
+    few-shot evaluation is meant to adapt to the current task's Support set.
+    Passing no running buffers makes the same episode statistics be used in
+    both ``model.train()`` and ``model.eval()`` without updating global state.
+    """
+    if enabled and isinstance(bn, (nn.BatchNorm1d, nn.BatchNorm2d)):
+        return F.batch_norm(
+            tensor,
+            running_mean=None,
+            running_var=None,
+            weight=bn.weight,
+            bias=bn.bias,
+            training=True,
+            momentum=0.0,
+            eps=bn.eps,
+        )
+    return bn(tensor)
+
+
 class FeatureExtractor(nn.Module):
     """
     feature_extractor -> SimpleConvFeatureExtractor       -> Activation Feature Extractor (LogitsLayer)
@@ -173,6 +199,7 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
         kernel_size: int = 3,
         padding: str = "valid",
         use_bn: bool = False,
+        support_conditioned_bn: bool = False,
     ):
         super().__init__(name=name)
 
@@ -184,6 +211,7 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
         self.feature_dim = feature_dim
         self.kernel_size = kernel_size
         self.use_bn = use_bn
+        self.support_conditioned_bn = support_conditioned_bn
 
         self.convs = nn.ModuleList()
         self.bns = nn.ModuleList()
@@ -241,7 +269,9 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
                 bias=conv.bias,
                 stride=conv.stride,
             )
-            tensor = bn(tensor)
+            tensor = _apply_support_conditioned_batch_norm(
+                bn, tensor, self.support_conditioned_bn
+            )
         return self.gap(tensor).flatten(1)
 
 
@@ -314,6 +344,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         use_bn: bool = False,
         time_pool: str = "mean",  # "mean" or "max"
         flow_pool: str = "mean",  # "mean" or "max"
+        support_conditioned_bn: bool = False,
     ):
         super().__init__(name=name)
 
@@ -331,6 +362,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         self.padding = padding
         self.time_pool = time_pool
         self.flow_pool = flow_pool
+        self.support_conditioned_bn = support_conditioned_bn
 
         """
         ### Example: 
@@ -390,7 +422,9 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
             # Each layer: (B*F, C, T) → (B*F, K, T_i)
             tensor = conv(tensor)
             # (B*F, K, T_i) -> BN over dimension K (or [B*F, T_i])
-            tensor = bn(tensor)
+            tensor = _apply_support_conditioned_batch_norm(
+                bn, tensor, self.support_conditioned_bn
+            )
 
             # feature before / after nonlinearity
             feature = tensor
@@ -492,6 +526,7 @@ def fe_multi_layer(config: LayerwiseModelConfig, num_layers=2, use_bn=False):
             name="shared_darkflow_features",
             padding=config.shared_feature_extractor_padding,
             use_bn=use_bn,
+            support_conditioned_bn=config.support_conditioned_bn,
         )
     else:
         return SharedMultilayerFeatureExtractor(
@@ -501,6 +536,7 @@ def fe_multi_layer(config: LayerwiseModelConfig, num_layers=2, use_bn=False):
             name="shared_features",
             padding=config.shared_feature_extractor_padding,
             use_bn=use_bn,
+            support_conditioned_bn=config.support_conditioned_bn,
         )
 
 

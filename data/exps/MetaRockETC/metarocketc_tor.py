@@ -37,6 +37,11 @@ from hypertor.core import pcap_cache as pc
 from hypertor.core.common_ht import DatasetConfig
 from hypertor.core.episode_capacity import rebalance_split_counts
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
+from feature_views import (
+    METAROCKETC_INPUT_FEATURE_NAMES,
+    METAROCKETC_SOURCE_FEATURE_NAMES,
+    metarocketc_feature_view,
+)
 
 
 def seed_all(seed):
@@ -343,7 +348,7 @@ def load_split_data(args):
 
     signature = {
         "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
-        "schema": "metarocketc-flow-group-disjoint-episodes-paired-train-views-clean-test-v5",
+        "schema": "metarocketc-flow-group-disjoint-episodes-paired-train-views-clean-test-v6",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -367,6 +372,9 @@ def load_split_data(args):
         "train_augmentation": dataclasses.asdict(train_aug),
         "test_augmentation": dataclasses.asdict(test_aug),
         "shape": [args.height, args.seq_len],
+        "input_features": list(METAROCKETC_INPUT_FEATURE_NAMES),
+        "source_features": list(METAROCKETC_SOURCE_FEATURE_NAMES),
+        "feature_transform": "direction_times_packet_length_and_elapsed_time_difference_seconds",
         "numpy_version": np.__version__,
     }
     cache_key = pc._digest(signature)
@@ -406,13 +414,13 @@ def load_split_data(args):
                     )
                 train_data = {
                     int(label): np.asarray(
-                        array[:, :, : args.height, :], dtype=np.float32
+                        metarocketc_feature_view(array), dtype=np.float32
                     )
                     for label, array in train_arrays.items()
                 }
                 test_data = {
                     int(label): np.asarray(
-                        array[:, :, : args.height, :], dtype=np.float32
+                        metarocketc_feature_view(array), dtype=np.float32
                     )
                     for label, array in test_arrays.items()
                 }
@@ -923,7 +931,7 @@ def parser():
     p.add_argument("--label-map", default="")
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--output-dir", default="./metarocketc_results")
-    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
@@ -945,7 +953,12 @@ def parser():
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--shuffle-labels-seed", type=int, default=0)
-    p.add_argument("--height", type=int, default=3)
+    p.add_argument(
+        "--height",
+        type=int,
+        default=2,
+        help="Fixed MeTaRockETC input channels: signed packet size and packet IAT.",
+    )
     p.add_argument("--seq-len", type=int, default=32)
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
@@ -1033,7 +1046,7 @@ def smoke_test(args, reference=False):
     seed_all(7)
 
     args.inner_steps = args.test_inner_steps = 2
-    args.height, args.seq_len = 3, 32
+    args.height, args.seq_len = 2, 32
     args.num_features = 672
     args.channels = 8
     args.num_stages = 2
@@ -1061,9 +1074,9 @@ def smoke_test(args, reference=False):
 
         def episodes():
             return (
-                torch.randn(n * 2, 1, 3, 32),
+                torch.randn(n * 2, 1, 2, 32),
                 torch.arange(n).repeat(2),
-                torch.randn(n * 3, 1, 3, 32),
+                torch.randn(n * 3, 1, 2, 32),
                 torch.arange(n).repeat(3),
             )
 
@@ -1175,14 +1188,14 @@ def main():
     if args.test_inner_steps > args.inner_steps:
         raise ValueError("Test steps cannot exceed the number of learned inner steps")
     if (
-        args.height > 15
+        args.height != len(METAROCKETC_INPUT_FEATURE_NAMES)
         or args.seq_len < 10
         or args.num_features < 672
         or args.num_stages < 1
         or args.numba_threads < 1
     ):
         raise ValueError(
-            "Require H <= 15, T >= 10, num_features >= 672, stages and threads >= 1"
+            "Require H=2 (signed packet size and packet IAT), T >= 10, num_features >= 672, stages and threads >= 1"
         )
     if args.first_order_steps < 0 or args.multi_step_loss_steps < 0:
         raise ValueError("Schedule steps cannot be negative")
@@ -1345,6 +1358,8 @@ def main():
         n_way=n,
         height=args.height,
         seq_len=args.seq_len,
+        input_features=list(METAROCKETC_INPUT_FEATURE_NAMES),
+        source_features=list(METAROCKETC_SOURCE_FEATURE_NAMES),
         channels=args.channels,
         num_features=args.num_features,
         num_stages=args.num_stages,
@@ -1420,6 +1435,8 @@ def main():
     result.update(counts)
     result.update(
         method="MeTaRockETC",
+        input_features=list(METAROCKETC_INPUT_FEATURE_NAMES),
+        source_features=list(METAROCKETC_SOURCE_FEATURE_NAMES),
         dataset=args.dataset,
         data_pcap_dir=str(Path(args.data_pcap_dir).expanduser().resolve()),
         n_way=n,

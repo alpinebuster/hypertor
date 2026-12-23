@@ -10,8 +10,8 @@ if "data_pcap_dir" not in FLAGS:
     )
 flags.DEFINE_bool(
     "pcap_recursive",
-    False,
-    "Recursively scan PCAP directories; default is root files only.",
+    True,
+    "Recursively scan PCAP directories so nested Eligible captures are included.",
 )
 flags.DEFINE_integer(
     "pcap_packet_limit",

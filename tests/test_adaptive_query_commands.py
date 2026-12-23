@@ -186,13 +186,42 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     assert fixed.adaptive_query is False
 
 
-def test_all_comparison_launchers_default_to_adaptive_kq():
+def test_comparison_commands_use_method_native_feature_heights():
+    args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
+    commands = {
+        model: command
+        for _, model, _, command in launcher.comparison_commands(args, {})
+    }
+    assert commands["MAML"][commands["MAML"].index("--height") + 1] == "3"
+    assert commands["ProtoNet"][commands["ProtoNet"].index("--height") + 1] == "3"
+    assert commands["MetaRockETC"][commands["MetaRockETC"].index("--height") + 1] == "2"
+
+
+def test_all_comparison_launchers_default_to_adaptive_kq_and_recursive_inventory():
     for model, script in launcher.COMPARISON_LAUNCHERS.items():
         path = launcher.ROOT / "data" / "exps" / model / script
         source = path.read_text()
         assert ': "${ADAPTIVE_QUERY:=1}"' in source
         assert "adaptive_args+=(--adaptive-query)" in source
         assert "adaptive_args+=(--no-adaptive-query)" in source
+        assert ': "${RECURSIVE:=1}"' in source
+        assert "--no-recursive" in source
+
+
+def test_direct_comparison_adapters_default_to_recursive_inventory():
+    adapters = {
+        "MAML": "maml_tor.py",
+        "ProtoNet": "protonet_tor.py",
+        "MetaRockETC": "metarocketc_tor.py",
+        "LEXNet": "lexnet_tor.py",
+        "NetMamba": "netmamba_byte_tor.py",
+        "NetMambaPlus": "prepare_netmambaplus_tor.py",
+    }
+    for model, script in adapters.items():
+        source = (
+            launcher.ROOT / "data" / "exps" / model / script
+        ).read_text()
+        assert 'p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)' in source
 
 
 @pytest.mark.parametrize("model", list(launcher.COMPARISON_LAUNCHERS))

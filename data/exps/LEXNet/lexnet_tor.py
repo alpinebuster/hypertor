@@ -40,6 +40,7 @@ from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
 
 T = 20
 C = 32
+LEXNET_SOURCE_FEATURES = ("pkt_dir_seq", "pkt_len_seq")
 COEFS = dict(crs_ent=1.0, clst=0.8, sep=-0.08, reg_protos=1e-3, reg_last=1e-4)
 
 
@@ -63,14 +64,15 @@ def parse_labels(spec, data):
 
 
 def signed_sizes(raw):
-    """raw [15,L], first two rows direction and length; zero-pad to 20."""
+    """Build LEXNet's native signed-size sequence from direction and length."""
     raw = np.asarray(raw)
-    if raw.ndim != 2 or raw.shape[0] < 2 or not np.isfinite(raw).all():
+    if raw.ndim != 2 or not np.isfinite(raw).all():
         raise ValueError("Invalid packet sequence")
+    selected = pc.select_feature_axis(raw, LEXNET_SOURCE_FEATURES, axis=0)
 
     z = np.zeros(T, dtype=np.float32)
-    n = min(T, raw.shape[1])
-    z[:n] = raw[0, :n] * raw[1, :n]
+    n = min(T, selected.shape[1])
+    z[:n] = selected[0, :n] * selected[1, :n]
 
     return z
 
@@ -987,6 +989,7 @@ def signature(args, data, labels):
         json.dumps({k: getattr(args, k) for k in keys}, sort_keys=True).encode()
     )
     h.update(str(labels).encode())
+    h.update(json.dumps({"input_features": LEXNET_SOURCE_FEATURES, "input_representation": "absolute_size_plus_direction"}, sort_keys=True).encode())
     h.update(Path(__file__).read_bytes())
     device = torch.device(args.device)
     h.update(
@@ -1023,6 +1026,8 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
     qm = maxval("query_peak_memory_gb")
     res = dict(
         method="LEXNet",
+        input_features=list(LEXNET_SOURCE_FEATURES),
+        input_representation="absolute_packet_size_plus_direction",
         dataset=args.dataset,
         n_way=n,
         k_shot=args.k_shot,
@@ -1136,7 +1141,7 @@ def parser():
     p.add_argument("--lexnet-root", default=str(Path(__file__).resolve().parent))
     p.add_argument("--hypertor-root", default="")
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--include-udp",

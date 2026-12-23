@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from hypertor.core import pcap_cache as pc
+from hypertor.core.episode_capacity import rebalance_split_counts
+from hypertor.core.baseline_validation import add_validation_flags
 from test_cic_flow_partition import pkt
 
 
@@ -133,6 +135,8 @@ def load_functions(relative, names, **namespace):
         "np": np,
         "os": os,
         "OFFICIAL_SHA": "dummy",
+        "rebalance_split_counts": rebalance_split_counts,
+        "add_validation_flags": add_validation_flags,
         **namespace,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)

@@ -21,6 +21,14 @@ from hypertor.core.episode_capacity import rebalance_split_counts
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
 L = 20
 MTU = 1500
+DIRECTION_INDEX = pc.FEATURE_INDEX["pkt_dir_seq"]
+PACKET_LENGTH_INDEX = pc.FEATURE_INDEX["pkt_len_seq"]
+ELAPSED_TIME_INDEX = pc.FEATURE_INDEX["pkt_usec_seq"]
+NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
+    "pkt_dir_seq",
+    "pkt_len_seq",
+    "pkt_usec_seq",
+)
 
 
 def native_sequence(lengths, iat, size_key):
@@ -57,13 +65,21 @@ def augmented_sequence(raw, simulator, size_key, seed):
     if y.ndim != 2 or y.shape[0] != raw.shape[0] or not np.isfinite(y).all():
         raise ValueError("unexpected TCP simulator result")
     # Direction 0 is padding, not a real packet. Valid zero IATs must be retained.
-    y = y[:, y[0] != 0]
-    if not y.shape[1] or not np.isin(y[0], [-1, 1]).all() or (y[1] < 0).any():
+    y = y[:, y[DIRECTION_INDEX] != 0]
+    if (
+        not y.shape[1]
+        or not np.isin(y[DIRECTION_INDEX], [-1, 1]).all()
+        or (y[PACKET_LENGTH_INDEX] < 0).any()
+    ):
         raise ValueError("invalid augmented packet sequence")
     # Some synthetic timestamps can become non-monotonic; clamp without reordering packets.
-    elapsed = np.maximum.accumulate(np.maximum(y[2].astype(np.float64), 0))
+    elapsed = np.maximum.accumulate(
+        np.maximum(y[ELAPSED_TIME_INDEX].astype(np.float64), 0)
+    )
     iat = np.diff(elapsed, prepend=elapsed[0]) / 1e6
-    return native_sequence(y[0] * y[1], iat, size_key)
+    return native_sequence(
+        y[DIRECTION_INDEX] * y[PACKET_LENGTH_INDEX], iat, size_key
+    )
 
 
 def upstream_paths(root):
@@ -226,8 +242,10 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
             dtype=np.float64,
         )
         raw = expected.copy()
-        raw[1] = np.asarray(lengths, dtype=np.float64)
-        raw[2] = np.cumsum(iat) * 1e6
+        raw[pc.FEATURE_INDEX["pkt_len_seq"]] = np.asarray(
+            lengths, dtype=np.float64
+        )
+        raw[pc.FEATURE_INDEX["pkt_usec_seq"]] = np.cumsum(iat) * 1e6
         return encode(prefix), raw, iat, int(flow.protocol)
 
     return pc._replay_selected_flows(path, database, wanted_ids, paired)
@@ -253,7 +271,16 @@ def read_valid_cache(path, key, manifest, args):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 6
+                meta.get("schema") != 7
+                or meta.get("input_features") != [
+                    "native_packet_bytes",
+                    "signed_packet_size_sequence"
+                    if args.size_key == "signed_sizes"
+                    else "packet_size_sequence",
+                    "packet_inter_arrival_time_sequence",
+                ]
+                or meta.get("sequence_source_features")
+                != list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES)
                 or meta.get("aug_variants") != args.aug_variants
                 or meta.get("test_augmented_samples") != 0
                 or meta.get("support_augmented_samples", -1) < 0
@@ -383,7 +410,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-support-views-v3-min-test-rebalance",
+        "schema": "netmambaplus-hypertor-support-views-v4-method-native-features",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
@@ -406,6 +433,12 @@ def prepare(args):
             "adaptive_query": bool(args.adaptive_query),
             "manifest_sha256": digest,
         },
+        "input_features": [
+            "native_packet_bytes",
+            "signed_packet_size_sequence" if args.size_key == "signed_sizes" else "packet_size_sequence",
+            "packet_inter_arrival_time_sequence",
+        ],
+        "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
         "native_representation": {
             "flow_mode": "bi",
             "size_key": args.size_key,
@@ -456,7 +489,11 @@ def prepare(args):
             for db, identity, _ in refs:
                 fid = f"{Path(db).resolve()}:{int(identity)}"
                 b, raw, iat, protocol = paired[Path(db)][int(identity)]
-                s, t = native_sequence(raw[0] * raw[1], iat, args.size_key)
+                s, t = native_sequence(
+                    raw[DIRECTION_INDEX] * raw[PACKET_LENGTH_INDEX],
+                    iat,
+                    args.size_key,
+                )
                 aa, tt = [], []
                 for j in range(args.aug_variants):
                     if protocol == 6 and simulator is not None:
@@ -486,7 +523,7 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 6,
+            "schema": 7,
             "dataset": args.dataset,
             "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -508,6 +545,8 @@ def prepare(args):
             "duplicate_pcap_files": len(duplicates),
             "seq_len": L,
             "size_key": args.size_key,
+            "input_features": signature["input_features"],
+            "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
             "byte_length": 1600,
             "length_definition": "native len(packet)",
             "iat_unit": "seconds",
@@ -589,7 +628,7 @@ def main():
     )
     p.add_argument("--rebuild-cache", action="store_true")
     p.add_argument("--label-map", default="")
-    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,

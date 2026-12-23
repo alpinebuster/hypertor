@@ -56,7 +56,7 @@ fi
 : "${AUG_SEED:=2000}"
 : "${PACKET_LIMIT:=256}"
 : "${IDLE_TIMEOUT:=30}"
-: "${RECURSIVE:=0}"
+: "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
 : "${LABEL_MAP_ROOT:=}"
@@ -94,7 +94,11 @@ fi
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
-case "$RECURSIVE" in 0|1) ;; *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;; esac
+case "$RECURSIVE" in
+  0) include_udp_args+=(--no-recursive);;
+  1) include_udp_args+=(--recursive);;
+  *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
+esac
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
@@ -124,7 +128,6 @@ for dataset in $DATASETS; do
     elif [[ -n "$LABEL_MAP_ROOT" && -f "$LABEL_MAP_ROOT/$dataset.json" ]]; then
         prep_extra+=(--label-map "$LABEL_MAP_ROOT/$dataset.json")
     fi
-    if [[ "$RECURSIVE" == 1 ]]; then prep_extra+=(--recursive); fi
     if [[ "$REBUILD_CACHE" == 1 ]]; then prep_extra+=(--rebuild-cache); fi
     # A split is shot-dependent: reserve the smallest Test capacity for this K/Q
     # before preparing the paired cache. Reuse it across augmentation/seeds only.

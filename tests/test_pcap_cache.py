@@ -58,6 +58,24 @@ def test_ambiguous_labels_require_override(filename):
     assert pc.infer_label(filename, {filename: None}) is None
 
 
+
+def test_hypertor_feature_view_is_named_and_keeps_raw_schema():
+    assert len(pc.FEATURE_NAMES) == 15
+    assert pc.HYPERTOR_FEATURE_NAMES == (
+        "pkt_dir_seq",
+        "pkt_len_seq",
+        "pkt_usec_seq",
+    )
+    source = np.arange(pc.LEN_FEATURES * 4, dtype=np.float32).reshape(
+        pc.LEN_FEATURES, 4
+    )
+    selected = pc.select_feature_axis(
+        source, pc.HYPERTOR_FEATURE_NAMES, axis=0
+    )
+    assert selected.shape == (3, 4)
+    np.testing.assert_array_equal(selected, source[:3])
+
+
 def records(nflows=5, npackets=8):
     for flow in range(nflows):
         for index in range(npackets):
@@ -119,7 +137,25 @@ def setup_data(tmp_path, monkeypatch):
 
 
 def load(config):
-    return pc.load_pcap_dataset(config, (15, config.tcp_aug_config.target_seq_len))
+    return pc.load_pcap_dataset(config, (3, config.tcp_aug_config.target_seq_len))
+
+
+def test_hypertor_view_cache_stores_only_three_feature_planes(setup_data):
+    config, _ = setup_data
+    loaded = load(config)
+    assert all(array.shape[2] == 3 for array in loaded.values())
+    view_files = list(
+        (Path(config.cache_path) / "pcap" / config.dataset_name / "views").glob("*.npz")
+    )
+    assert len(view_files) == 1
+    with np.load(view_files[0], allow_pickle=False) as stored:
+        class_arrays = [
+            stored[key]
+            for key in stored.files
+            if key.startswith("class_")
+        ]
+    assert class_arrays
+    assert all(array.shape[2] == 3 for array in class_arrays)
 
 
 def test_first_parse_second_cache_hit(setup_data, monkeypatch):
@@ -127,7 +163,7 @@ def test_first_parse_second_cache_hit(setup_data, monkeypatch):
     first = load(config)
     assert len(calls) == 2
     assert set(first) == {1, 6}  # Missing classes do not renumber other labels.
-    assert first[1].shape == (4, 1, 15, 30)
+    assert first[1].shape == (4, 1, 3, 30)
     np.testing.assert_array_equal(first[1][0, 0, 0, :8], [1, -1, 1, -1, 1, -1, 1, -1])
     np.testing.assert_allclose(
         first[1][0, 0, 2, :8], np.log1p(np.arange(8) * 10) / np.log1p(1e6)
@@ -152,7 +188,7 @@ def test_aug_change_reuses_raw_and_preserves_source_flow_count(setup_data):
     config.tcp_aug_config.simulate_packet_loss = True
     output = load(config)
     assert len(calls) == 2
-    assert output[1].shape == (4, 1, 15, 30)
+    assert output[1].shape == (4, 1, 3, 30)
     assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
 
 
@@ -319,6 +355,11 @@ def test_sample_limit_and_provenance(setup_data):
     config.tcp_aug_config.simulation_samples_perclass = 0
     assert load(config)[1].shape[0] == 5
     file = next(Path(config.cache_path).rglob("*.npz"))
+    stats = json.loads(file.with_suffix(".stats.json").read_text())
+    assert all(
+        int(item["eligible"]) == int(item["retained"])
+        for item in stats["class_statistics"].values()
+    )
     with np.load(file, allow_pickle=False) as stored:
         assert len(set(stored["base_id_1"])) == 5
         assert len(stored["source_1"]) == 5
@@ -329,7 +370,11 @@ def test_sample_limit_and_provenance(setup_data):
 def test_shape_and_num_flows_fail_fast(setup_data):
     config, _ = setup_data
     with pytest.raises(ValueError, match="flows_shape"):
-        pc.load_pcap_dataset(config, (15, 31))
+        pc.load_pcap_dataset(config, (3, 31))
+    with pytest.raises(ValueError, match="exactly 3 input features"):
+        pc.load_pcap_dataset(config, (15, 30))
+    with pytest.raises(ValueError, match="exactly 3 input features"):
+        pc.load_pcap_dataset(config, (2, 30))
     config.tcp_aug_config.num_newold_flows = 2
     with pytest.raises(ValueError, match="newold_flows=1"):
         load(config)
@@ -384,7 +429,7 @@ def test_prefix_cap_does_not_create_extra_flow(setup_data, monkeypatch):
         "_iter_packet_records",
         lambda path, *args, **kwargs: records(nflows=1, npackets=100),
     )
-    assert load(config)[1].shape == (1, 1, 15, 30)
+    assert load(config)[1].shape == (1, 1, 3, 30)
 
 
 def test_episode_missing_class_and_insufficient_samples(setup_data):
@@ -447,7 +492,7 @@ def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
         shuffle_labels_seed=0,
     )
     result = load(config)[1]
-    assert result.shape == (2, 1, 15, 30)
+    assert result.shape == (2, 1, 3, 30)
     np.testing.assert_array_equal(result[0, 0, 0, :4], [1, -1, 1, -1])
     np.testing.assert_allclose(
         result[0, 0, 2, :4], np.log1p([0, 1000, 2000, 3000]) / np.log1p(1e6)
@@ -488,7 +533,7 @@ def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
     for job in jobs:
         job.join(timeout=30)
         assert job.exitcode == 0
-    assert all(result == (True, (4, 1, 15, 30)) for result in results)
+    assert all(result == (True, (4, 1, 3, 30)) for result in results)
     assert len(parsed.read_text().splitlines()) == 2
 
 
@@ -505,7 +550,7 @@ def test_existing_task_generator_consumes_new_shape(setup_data):
     batches = generator.get_batches([4, 4], augmentation, [0, 0])
     assert len(batches) == 2
     for samples, labels, classes in batches:
-        assert samples.shape == (4, 1, 15, 30)
+        assert samples.shape == (4, 1, 3, 30)
         assert samples.dtype == torch.float32
         assert sorted(labels.tolist()) == [0, 0, 1, 1]
         assert set(classes.tolist()) == {1, 6}
@@ -612,7 +657,7 @@ def test_nagle_accepts_single_packet_minimum_flow(setup_data):
     config.tcp_aug_config.simulate_nagle = True
     config.tcp_aug_config.drop_seq_len = 1
     output = load(config)
-    assert output[1].shape[1:] == (1, 15, 30)
+    assert output[1].shape[1:] == (1, 3, 30)
     assert np.isfinite(output[1]).all()
 
 
@@ -622,13 +667,13 @@ def test_population_counts_from_same_cache_for_train_and_test(setup_data):
     config.pcap_split_seed = 2026
     config.ds_split = "train"
     train, train_ids, counts = pc.load_pcap_dataset(
-        config, (15, 30), return_flow_ids=True, return_population_counts=True
+        config, (3, 30), return_flow_ids=True, return_population_counts=True
     )
     assert counts == {1: 4, 6: 4}
     assert {c: len(a) for c, a in train.items()} == {1: 3, 6: 3}
     config.ds_split = "test"
     test, test_ids, test_counts = pc.load_pcap_dataset(
-        config, (15, 30), return_flow_ids=True, return_population_counts=True
+        config, (3, 30), return_flow_ids=True, return_population_counts=True
     )
     assert test_counts == counts
     assert {c: len(a) for c, a in test.items()} == {1: 1, 6: 1}

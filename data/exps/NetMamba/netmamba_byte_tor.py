@@ -307,8 +307,10 @@ def _read_byte_split_cache(path, cache_key):
             metadata = json.loads(str(stored["metadata"].item()))
             if metadata.get("cache_key") != cache_key:
                 raise ValueError("NetMamba byte split cache key mismatch")
-            if metadata.get("cache_schema") != 2:
+            if metadata.get("cache_schema") != 3:
                 raise ValueError("Unsupported NetMamba byte split cache schema")
+            if metadata.get("input_features") != ["native_packet_bytes"]:
+                raise ValueError("NetMamba cache does not contain the native byte input")
             labels = [int(value) for value in metadata["labels"]]
             train_data = {
                 label: stored[f"train_class_{label}"].copy() for label in labels
@@ -484,6 +486,7 @@ def prepare_data(args, netmamba_root):
             "minimum_test_flows": min_test_flows,
             "manifest_sha256": manifest_sha256,
         },
+        "input_features": ["native_packet_bytes"],
         "byte_encoding": {
             "encoder": "NetMamba.dataset_common.raw_packet_to_string",
             "packets_per_flow": 5,
@@ -563,7 +566,8 @@ def prepare_data(args, netmamba_root):
                     )
 
                 metadata = {
-                    "cache_schema": 2,
+                    "cache_schema": 3,
+                    "input_features": ["native_packet_bytes"],
                     "cache_key": cache_key,
                     "dataset": args.dataset,
                     "labels": sorted(train_data),
@@ -955,6 +959,8 @@ def summary(
     )
     result = dict(
         method="NetMamba",
+        input_features=["native_packet_bytes"],
+        input_representation="native_5_packet_prefix_bytes",
         dataset=args.dataset,
         n_way=n_way,
         k_shot=args.k_shot,
@@ -1325,7 +1331,7 @@ def parser():
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
-    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,

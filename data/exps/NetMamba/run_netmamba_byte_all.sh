@@ -55,7 +55,7 @@ fi
 : "${SAMPLES_PER_LABEL:=0}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=2026}"
-: "${RECURSIVE:=0}"
+: "${RECURSIVE:=1}"
 : "${LABEL_MAP_ROOT:=}"
 
 export CUDA_VISIBLE_DEVICES
@@ -101,7 +101,7 @@ if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else inclu
 case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 case "$RECURSIVE" in
-  0) ;;
+  0) include_udp_args+=(--no-recursive);;
   1) include_udp_args+=(--recursive);;
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac

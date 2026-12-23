@@ -36,7 +36,7 @@ from hypertor.core.episode_capacity import (
     required_test_flows,
     verify_pool_counts,
 )
-from hypertor.core.pcap_cache import load_pcap_dataset
+from hypertor.core.pcap_cache import HYPERTOR_FEATURE_NAMES, load_pcap_dataset
 
 FLAGS = flags.FLAGS
 
@@ -89,12 +89,19 @@ def make_optimizer_config():
 
 
 def _common_model_config():
-    """Returns common ModelConfig parameters."""
+    """Returns common ModelConfig parameters with HyperTor's fixed feature view."""
+    flows_shape = util.normalize_absl_list(FLAGS.flows_shape)
+    if flows_shape[0] != len(HYPERTOR_FEATURE_NAMES):
+        raise ValueError(
+            "HyperTor must use exactly these three input features: "
+            f"{', '.join(HYPERTOR_FEATURE_NAMES)}. "
+            "Set --flows_shape=3,T; the other raw fields are reserved for baselines."
+        )
     return {
         "num_transformer_samples": FLAGS.samples_transformer,
         "num_cnn_samples": FLAGS.samples_cnn,
         "num_labels": FLAGS.num_labels,
-        "flows_shape": util.normalize_absl_list(FLAGS.flows_shape),
+        "flows_shape": flows_shape,
         "cnn_model_name": FLAGS.cnn_model_name,
         "embedding_dim": FLAGS.embedding_dim,
         "cnn_dropout_rate": FLAGS.cnn_dropout_rate,
@@ -449,6 +456,25 @@ def train(
 
     if FLAGS.pcap_adaptive_query and not dataset_config.pcap_train_fraction:
         raise ValueError("Adaptive K/Q requires a positive --pcap_train_fraction")
+    if dataset_config.pcap_path:
+        if dataset_config.num_samples_per_label == 0:
+            logging.info(
+                "[PCAP SELECTION] samples_per_label=0: keep every Eligible "
+                "original flow in the sampling pool"
+            )
+        else:
+            logging.warning(
+                "[PCAP SELECTION] samples_per_label=%d: this run is capped and "
+                "does NOT use every Eligible flow",
+                dataset_config.num_samples_per_label,
+            )
+        if not dataset_config.pcap_train_fraction:
+            logging.warning(
+                "[PCAP SPLIT] pcap_train_fraction=0: no flow-disjoint "
+                "Train/Validation/Test split is active; use "
+                "--pcap_train_fraction=0.8 --pcap_val_fraction=0.25 for "
+                "held-out evaluation"
+            )
 
     # ALL data
     numpy_arr = (
@@ -538,6 +564,10 @@ def train(
         signature = hashlib.sha256(
             json.dumps(FLAGS.flag_values_dict(), sort_keys=True, default=str).encode()
         )
+        if model_config.support_conditioned_bn:
+            # Invalidate pre-patch checkpoints whose shared-feature-extractor
+            # BatchNorm still used global running statistics at evaluation.
+            signature.update(b"shared-fe-support-conditioned-bn-v1")
         if episode_plan is not None:
             signature.update(json.dumps(episode_plan, sort_keys=True).encode())
         for label in dataset_config.use_label_subset or list(numpy_arr):
