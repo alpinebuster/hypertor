@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import logging
 import os
 from decimal import Decimal
 from pathlib import Path
@@ -119,6 +120,45 @@ def test_replay_rejects_old_raw_cache_version(tmp_path, monkeypatch):
         conn.execute("UPDATE meta SET json=?", (json.dumps(identity),))
     with pytest.raises(RuntimeError, match="Outdated raw cache"):
         pc._replay_selected_flows(source, db, {0}, lambda *args: None)
+
+
+def test_raw_cache_build_emits_live_progress(tmp_path, monkeypatch, caplog):
+    source = tmp_path / "chat.pcap"
+    source.write_bytes(b"synthetic decoded input")
+    database = tmp_path / "raw.sqlite3"
+    packets = [pkt(0), pkt(1, reverse=True), pkt(2)]
+
+    def decode(path, capture=None, *, progress_callback=None, **kwargs):
+        for index, record in enumerate(packets, start=1):
+            if capture is not None:
+                capture["packet_count"] += 1
+                capture["first_ns"] = (
+                    record.time_ns
+                    if capture["first_ns"] is None
+                    else min(capture["first_ns"], record.time_ns)
+                )
+                capture["last_ns"] = (
+                    record.time_ns
+                    if capture["last_ns"] is None
+                    else max(capture["last_ns"], record.time_ns)
+                )
+            if progress_callback is not None:
+                progress_callback(index)
+            yield record
+
+    monkeypatch.setattr(pc, "_iter_packet_records", decode)
+    options = pc.PcapOptions()
+    identity = pc._raw_cache_identity(
+        source.parent, {"path": source.name, **pc._stat(source)}, options
+    )
+    with caplog.at_level(logging.INFO, logger="hypertor.core.pcap_cache"):
+        pc._extract_to_sqlite(
+            source, database, options, identity, progress_interval=0.0
+        )
+
+    assert "[RAW BUILD START] chat.pcap" in caplog.text
+    assert "[RAW BUILD PROGRESS] chat.pcap" in caplog.text
+    assert "[RAW BUILD DONE] chat.pcap" in caplog.text
 
 
 ADAPTERS = [

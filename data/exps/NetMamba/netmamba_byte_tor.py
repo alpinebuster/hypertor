@@ -409,7 +409,11 @@ def prepare_data(args, netmamba_root):
         flow_mode=args.pcap_flow_mode,
     )
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
+    logging.info("[NETMAMBA PREP] scanning PCAP inventory: %s", root)
     records = pc._inventory(root, options)
+    logging.info(
+        "[NETMAMBA PREP] inventory ready: %d labeled PCAP files", len(records)
+    )
     raw_cache_version = pc.RAW_CACHE_VERSION
 
     # Same raw SQLite namespace, inventory, deduplication and build lock as
@@ -432,6 +436,12 @@ def prepare_data(args, netmamba_root):
             args.min_flow_packets,
             options.sampling_seed,
         )
+    logging.info(
+        "[NETMAMBA PREP] flow selection ready: classes=%d flows=%d; "
+        "building deterministic Train/Test split",
+        len(selected),
+        sum(len(rows) for rows in selected.values()),
+    )
 
     if not selected:
         raise ValueError(f"No eligible labeled HyperTor flows in {root}")
@@ -509,6 +519,8 @@ def prepare_data(args, netmamba_root):
     cached = (
         None if args.rebuild_cache else _read_byte_split_cache(split_cache, cache_key)
     )
+    if cached is not None:
+        logging.info("[NETMAMBA BYTE SPLIT CACHE HIT] %s", split_cache)
     if cached is None:
         with pc._build_lock(split_cache.with_suffix(".lock")):
             cached = (
@@ -528,15 +540,33 @@ def prepare_data(args, netmamba_root):
                 source_by_database = {
                     Path(database): source for source, database in raw_sources
                 }
-                for database, wanted in wanted_by_database.items():
+                total_replay_files = len(wanted_by_database)
+                for replay_index, (database, wanted) in enumerate(
+                    sorted(wanted_by_database.items(), key=lambda item: str(item[0])),
+                    start=1,
+                ):
                     source = source_by_database.get(database)
                     if source is None:
                         raise RuntimeError(
                             f"No PCAP source record for raw DB {database}"
                         )
                     capture_path = root / source["path"]
+                    logging.info(
+                        "[NETMAMBA BYTE REPLAY] file=%d/%d path=%s selected_flows=%d",
+                        replay_index,
+                        total_replay_files,
+                        source["path"],
+                        len(wanted),
+                    )
                     byte_by_database[database] = _extract_selected_hypertor_bytes(
                         capture_path, database, wanted, args, pc
+                    )
+                    logging.info(
+                        "[NETMAMBA BYTE REPLAY DONE] file=%d/%d path=%s encoded_flows=%d",
+                        replay_index,
+                        total_replay_files,
+                        source["path"],
+                        len(byte_by_database[database]),
                     )
 
                 def build_split(split_refs, split_name):

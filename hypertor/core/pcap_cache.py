@@ -764,7 +764,12 @@ def _feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
 
 
 def _extract_to_sqlite(
-    path: Path, output: Path, options: PcapOptions, identity: dict[str, Any]
+    path: Path,
+    output: Path,
+    options: PcapOptions,
+    identity: dict[str, Any],
+    *,
+    progress_interval: float = 5.0,
 ) -> None:
     """Stream decoded packets; persist each transport-flow prefix without retaining `Scapy` packets.
 
@@ -785,8 +790,48 @@ def _extract_to_sqlite(
         connection.close()
         Path(name).unlink(missing_ok=True)
         raise RuntimeError(f"PCAP changed before parsing: {path}")
+    started_at = time.monotonic()
+    progress_interval = max(0.0, float(progress_interval))
+    last_report_at = started_at
+    last_report_packet = 0
+
+    def report_progress(packet_count: int) -> None:
+        nonlocal last_report_at, last_report_packet
+        now = time.monotonic()
+        if (
+            now - last_report_at < progress_interval
+            and packet_count - last_report_packet < 25_000
+        ):
+            return
+        elapsed = max(now - started_at, 1e-9)
+        LOG.info(
+            "[RAW BUILD PROGRESS] %s | packets=%d | transport=%d | "
+            "completed_flows=%d | elapsed=%.1fs | speed=%.0f pkt/s",
+            path.name,
+            packet_count,
+            processed,
+            count,
+            elapsed,
+            packet_count / elapsed,
+        )
+        last_report_at = now
+        last_report_packet = packet_count
+
+    LOG.info(
+        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | udp=%s | packet_limit=%d",
+        path.name,
+        initial_stat["size"] / (1024 * 1024),
+        options.flow_mode,
+        options.include_udp,
+        options.packet_limit,
+    )
+
     try:
         connection.execute("PRAGMA journal_mode=OFF")  # Unpublished temporary DB only.
+        # The database is private until the final atomic rename. Avoid per-page
+        # durability work while building it; fsync the completed file below.
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute(
             "CREATE TABLE flows (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, x BLOB NOT NULL)"
         )
@@ -824,7 +869,11 @@ def _extract_to_sqlite(
             )
 
         packets = _iter_packet_records(
-            path, capture, include_udp=options.include_udp, flow_mode=options.flow_mode
+            path,
+            capture,
+            include_udp=options.include_udp,
+            flow_mode=options.flow_mode,
+            progress_callback=report_progress,
         )
         for flow, packet, _ in _flow_events(((p, None) for p in packets), options):
             if packet is None:
@@ -850,6 +899,17 @@ def _extract_to_sqlite(
         with open(name, "rb") as stream:
             os.fsync(stream.fileno())
         os.replace(name, output)
+        elapsed = max(time.monotonic() - started_at, 1e-9)
+        LOG.info(
+            "[RAW BUILD DONE] %s | packets=%d | transport=%d | flows=%d | "
+            "elapsed=%.1fs | speed=%.0f pkt/s",
+            path.name,
+            capture["packet_count"],
+            processed,
+            count,
+            elapsed,
+            capture["packet_count"] / elapsed,
+        )
         LOG.info("[RAW SAVE] %s: %d transport flows", path.name, count)
     finally:
         connection.close()
@@ -1038,7 +1098,9 @@ def _replay_selected_flows(
                 f"Native replay disagrees with raw flow {database.name}:{fid}"
             )
         result[fid] = encode(flow, expected, prefix, lengths, times)
-    report_progress(raw_packets_seen, force=True)
+    # The reader invokes callbacks in batches to keep the hot packet loop cheap;
+    # use the authoritative capture count for the final 100% report.
+    report_progress(total_packets or raw_packets_seen, force=True)
     if (
         count != expected_count
         or count != capture["flow_count"]

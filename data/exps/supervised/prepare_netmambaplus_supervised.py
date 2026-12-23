@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import logging
 import shutil
 import sys
 from pathlib import Path
@@ -58,6 +59,11 @@ def parse_args():
         default="local-zero-ip-port",
     )
     p.add_argument("--rebuild-cache", action="store_true")
+    p.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        default="INFO",
+    )
     return p.parse_args()
 
 
@@ -108,6 +114,18 @@ def make_json_row(
 
 def main():
     args = parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        force=True,
+    )
+    logging.info(
+        "[NETMAMBAPLUS SUPERVISED] preparing dataset=%s labels=%s pcap=%s",
+        args.dataset,
+        args.labels or "all",
+        args.data_pcap_dir,
+    )
     if not 0.0 < args.val_fraction < args.train_fraction < 1.0:
         raise ValueError("Require 0 < val-fraction < train-fraction < 1")
 
@@ -165,9 +183,16 @@ def main():
     )
 
     prep_args.pool = "train"
+    logging.info("[NETMAMBAPLUS SUPERVISED] preparing outer Train pool")
     train_cache = prep.prepare(prep_args)
     prep_args.pool = "test"
+    logging.info("[NETMAMBAPLUS SUPERVISED] preparing held-out Test pool")
     test_cache = prep.prepare(prep_args)
+    logging.info(
+        "[NETMAMBAPLUS SUPERVISED] native caches ready: train=%s test=%s",
+        train_cache,
+        test_cache,
+    )
 
     with np.load(train_cache, allow_pickle=False) as z:
         train_pool = {
@@ -244,6 +269,12 @@ def main():
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    logging.info(
+        "[NETMAMBAPLUS SUPERVISED] writing JSON splits: train=%d valid=%d test=%d",
+        len(train_rows),
+        len(val_rows),
+        len(test_rows),
+    )
     for filename, rows in (
         ("data-train.json", train_rows),
         ("data-valid.json", val_rows),

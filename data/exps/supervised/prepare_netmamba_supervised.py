@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import logging
 import shutil
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,6 +53,11 @@ def parse_args():
     p.add_argument("--val-fraction", type=float, default=0.1)
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--rebuild-cache", action="store_true")
+    p.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        default="INFO",
+    )
     return p.parse_args()
 
 
@@ -62,6 +69,9 @@ def save_image_split(
     names: tuple[str, ...],
 ):
     counts = {}
+    total_images = sum(len(data_by_class.get(label, ())) for label in labels)
+    written_images = 0
+    started_at = time.monotonic()
     for local_id, global_id in enumerate(labels):
         name = names[global_id]
         folder = f"{local_id:02d}_{global_id:02d}_{safe_class_name(name)}"
@@ -80,12 +90,33 @@ def save_image_split(
             Image.fromarray(row.reshape(40, 40), mode="L").save(
                 target / f"flow_{i:08d}.png"
             )
+            written_images += 1
+            if written_images % 100 == 0 or written_images == total_images:
+                logging.info(
+                    "[NETMAMBA IMAGE SAVE] split=%s images=%d/%d elapsed=%.1fs",
+                    split_name,
+                    written_images,
+                    total_images,
+                    time.monotonic() - started_at,
+                )
         counts[str(global_id)] = int(len(values))
     return counts
 
 
 def main():
     args = parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        force=True,
+    )
+    logging.info(
+        "[NETMAMBA SUPERVISED] preparing dataset=%s labels=%s pcap=%s",
+        args.dataset,
+        args.labels or "all",
+        args.data_pcap_dir,
+    )
     if not 0.0 < args.val_fraction < args.train_fraction < 1.0:
         raise ValueError("Require 0 < val-fraction < train-fraction < 1")
 
@@ -129,8 +160,15 @@ def main():
         rebuild_cache=args.rebuild_cache,
     )
 
+    logging.info("[NETMAMBA SUPERVISED] extracting/reusing native byte cache")
     train_all, test_all, cache_key, split_info = nm.prepare_data(
         prep_args, netmamba_root
+    )
+    logging.info(
+        "[NETMAMBA SUPERVISED] native byte cache ready: train=%d test=%d classes=%d",
+        sum(len(rows) for rows in train_all.values()),
+        sum(len(rows) for rows in test_all.values()),
+        len(train_all),
     )
     split_info = dict(split_info)
     split_info.pop("episode_protocol", None)
@@ -158,6 +196,12 @@ def main():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    logging.info(
+        "[NETMAMBA SUPERVISED] writing ImageFolder: train=%d valid=%d test=%d",
+        sum(len(rows) for rows in train_data.values()),
+        sum(len(rows) for rows in val_data.values()),
+        sum(len(rows) for rows in test_data.values()),
+    )
     train_counts = save_image_split(output_dir, "train", train_data, labels, nm.CLASSES)
     val_counts = save_image_split(output_dir, "valid", val_data, labels, nm.CLASSES)
     test_counts = save_image_split(output_dir, "test", test_data, labels, nm.CLASSES)
