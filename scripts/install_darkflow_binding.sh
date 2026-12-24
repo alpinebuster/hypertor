@@ -15,7 +15,10 @@ elif command -v poetry >/dev/null 2>&1; then
 else
     PY=(python3)
 fi
+# PyO3 stable ABI now supports CPython 3.11+. Check the selected environment
+# before starting the Rust build (NetMamba itself needs no binding).
+"${PY[@]}" -c 'import sys; assert sys.implementation.name == "cpython" and sys.version_info >= (3, 11), "DarkFlow requires CPython 3.11+"'
 # Run from the submodule so its rust-toolchain.toml is respected.
 cd "$BINDING"
 "${PY[@]}" -m pip install --no-deps --force-reinstall .
-"${PY[@]}" -c 'import darkflow_native as d; assert d.API_VERSION == 1 and len(d.FEATURE_NAMES) == 15; print("darkflow_native:", d.__file__, d.FEATURE_NAMES)'
+"${PY[@]}" -c 'import darkflow_native as d; assert d.API_VERSION == 1 and d.FLOW_API_VERSION == 1 and len(d.FEATURE_NAMES) == 15; print("darkflow_native:", d.__file__, d.FEATURE_NAMES)'

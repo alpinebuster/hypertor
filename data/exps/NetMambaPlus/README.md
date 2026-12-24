@@ -279,3 +279,21 @@ directory layout before running.
 -   FlashAttention v2.7.4.post1:
     https://github.com/Dao-AILab/flash-attention/tree/v2.7.4.post1
 -   PyTorch CUDA 12.1 wheels: https://download.pytorch.org/whl/cu121
+
+
+### DarkFlow native sequences for HyperTor
+
+With the DarkFlow `abi3-py311` binding patch applied, install the extension into
+this Python 3.11 environment from the HyperTor root:
+
+```sh
+PYTHON="$(pyenv root)/versions/netmambaplus/bin/python" ./scripts/install_darkflow_binding.sh
+"$(pyenv root)/versions/netmambaplus/bin/python" -c 'import darkflow_native as d; print(d.FLOW_API_VERSION, d.FEATURE_NAMES)'
+```
+
+`PCAP_FLOW_MODE=darkflow` (the default in generated experiments) pairs the
+original NetMambaPlus byte encoder with DarkFlow native direction, IP length,
+and IAT sequences. The Rust flow membership is used for both modalities so
+packet/flow IDs stay aligned. The original byte encoder and debiasing are not
+changed. Rebuild old paired native-mode views; the shared DarkFlow raw SQLite
+cache itself does not need to be rebuilt.

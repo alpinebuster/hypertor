@@ -339,3 +339,100 @@ def test_hypertor_pcap_split_rebalances_only_the_test_shortfall():
         test_ids = {ref[1] for ref in test[label]}
         assert train_ids.isdisjoint(test_ids)
         assert train_ids | test_ids == {ref[1] for ref in selected[label]}
+
+
+@pytest.mark.parametrize("mode,effective", [("darkflow", "cicflowmeter"), ("cicflowmeter", "cicflowmeter"), ("legacy", "legacy")])
+def test_netmamba_standalone_never_uses_rust(tmp_path, monkeypatch, mode, effective):
+    records = [pkt(i) for i in range(6)]
+    def decode(path, capture, *, flow_mode, include_udp, with_native, progress_callback):
+        assert flow_mode == effective and with_native
+        for i, record in enumerate(records):
+            yield record, NativePacket(record, i)
+    monkeypatch.setattr(pc, "_iter_scapy_packet_records", decode)
+    monkeypatch.setattr(pc, "_load_darkflow_native", lambda: pytest.fail("Rust packet API"))
+    monkeypatch.setattr(pc, "_load_darkflow_flow_native", lambda: pytest.fail("Rust flow API"))
+    byte = load_functions(ADAPTERS[4], {"_byte_flow_mode", "capture_arrays", "packet_prefix_to_array"},
+                          pc=pc, logging=logging, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
+    actual = list(byte["capture_arrays"](tmp_path / "dummy.pcap", flow_mode=mode))
+    assert len(actual) == 1
+    np.testing.assert_array_equal(actual[0], np.repeat(np.arange(5, dtype=np.uint8), 320))
+
+
+def test_netmamba_cold_and_warm_cache_without_binding(tmp_path, monkeypatch):
+    import dataclasses, hashlib, json, tempfile, zipfile
+    from collections import defaultdict
+    from hypertor.core.episode_capacity import required_test_flows
+    root = tmp_path / "captures"
+    root.mkdir()
+    source = root / "chat.pcap"
+    source.write_bytes(b"test capture")
+    upstream = tmp_path / "upstream"
+    (upstream / "dataset").mkdir(parents=True)
+    (upstream / "dataset/dataset_common.py").write_text("# test encoder")
+    records = [pkt(i, port=10000 + flow) for flow in range(4) for i in range(5)]
+    calls = []
+    def decode(path, capture, *, flow_mode, include_udp, with_native, progress_callback):
+        assert flow_mode == "cicflowmeter"
+        calls.append(with_native)
+        for i, record in enumerate(records):
+            pc._update_capture_stats(capture, record.time_ns)
+            if progress_callback:
+                progress_callback(i + 1)
+            yield (record, NativePacket(record, i)) if with_native else record
+    monkeypatch.setattr(pc, "_iter_scapy_packet_records", decode)
+    monkeypatch.setattr(pc, "_load_darkflow_native", lambda: pytest.fail("Rust packet API"))
+    monkeypatch.setattr(pc, "_load_darkflow_flow_native", lambda: pytest.fail("Rust flow API"))
+    byte = load_functions(ADAPTERS[4], {"_byte_flow_mode", "prepare_data", "sha256", "split_flow_references",
+        "_flow_reference_manifest", "_read_byte_split_cache", "_save_byte_split_cache",
+        "_extract_selected_hypertor_bytes", "packet_prefix_to_array"},
+        pc=pc, logging=logging, dataclasses=dataclasses, hashlib=hashlib, json=json,
+        tempfile=tempfile, zipfile=zipfile, defaultdict=defaultdict, required_test_flows=required_test_flows,
+        BYTE_LEN=1600, CLASSES=pc.CLASS_NAMES, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
+    args = SimpleNamespace(data_pcap_dir=str(root), input_kind="capture", label_map="", recursive=True,
+        packet_limit=256, idle_timeout=240, skip_unknown_labels=False, deduplicate=True, fingerprint="stat",
+        pcap_sampling_seed=2026, include_udp=True, pcap_flow_mode="darkflow", pcap_backend="darkflow",
+        cache_dir=str(tmp_path / "cache"), dataset="sc", samples_per_label=0, min_flow_packets=5,
+        k_shot=1, q_query=1, adaptive_query=True, train_fraction=0.5, split_seed=2026, rebuild_cache=False)
+    train, test, key, info = byte["prepare_data"](args, upstream)
+    assert calls == [False, True]
+    assert info["pcap_backend"] == "scapy" and info["pcap_flow_mode"] == "cicflowmeter"
+    assert train[1].shape == test[1].shape == (2, 1600)
+    assert train[1].dtype == test[1].dtype == np.uint8
+    raw_db, = (tmp_path / "cache/pcap/sc/raw").glob("*.sqlite3")
+    with pc._read_db(raw_db) as db:
+        options = json.loads(db.execute("SELECT json FROM meta").fetchone()[0])["parser_options"]
+        assert options["parser_backend"] == "scapy" and options["flow_mode"] == "cicflowmeter"
+    # The global native request and explicit old mode share the same effective cache.
+    args.pcap_flow_mode = "cicflowmeter"
+    train2, test2, key2, _ = byte["prepare_data"](args, upstream)
+    assert key2 == key and calls == [False, True]
+    np.testing.assert_array_equal(train[1], train2[1])
+    np.testing.assert_array_equal(test[1], test2[1])
+
+
+def test_netmambaplus_uses_native_sequence_not_frame_measurements(monkeypatch):
+    raw = np.zeros((15, 4), dtype=np.float64)
+    raw[0] = [1, -1, 1, -1]
+    raw[1] = [40, 60, 80, 100]
+    raw[2] = [0, 10, -5, 20]
+    original = raw.copy()
+    prefix = [object() for _ in range(4)]
+    encoded = np.arange(1600, dtype=np.uint16).astype(np.uint8)
+    def replay(path, database, wanted, callback):
+        assert wanted == {7}
+        return {7: callback(SimpleNamespace(identity=7, protocol=6), raw, prefix,
+                            [54, 74, 94, 114], [1.0, 2.0, 3.0, 4.0])}
+    def encode(packets):
+        assert packets is prefix
+        return encoded
+    monkeypatch.setattr(pc, "_replay_selected_flows", replay)
+    plus = load_functions(ADAPTERS[5], {"replay_test_flows"})
+    result = plus["replay_test_flows"]("capture", "db", {7},
+        SimpleNamespace(min_flow_packets=1, pcap_flow_mode="darkflow"), pc, encode)[7]
+    b, sequence, iat, proto = result
+    assert b is encoded and proto == 6
+    np.testing.assert_array_equal(raw, original)
+    np.testing.assert_array_equal(sequence[0:2], original[0:2])
+    np.testing.assert_array_equal(sequence[2], [0, 10, 10, 20])
+    np.testing.assert_allclose(iat, [0, 1e-5, 0, 1e-5])
+    np.testing.assert_array_equal(sequence[3:], original[3:])

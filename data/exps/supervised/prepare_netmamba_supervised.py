@@ -41,7 +41,11 @@ def parse_args():
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--pcap-flow-mode", choices=("cicflowmeter", "legacy", "darkflow"), default="cicflowmeter"
+        "--pcap-flow-mode", "--pcap_flow_mode", choices=("cicflowmeter", "legacy", "darkflow"), default="cicflowmeter"
+    )
+    p.add_argument(
+        "--pcap-backend", "--pcap_backend", choices=("scapy", "darkflow"),
+        default="scapy", help="Compatibility flag: NetMamba always uses Scapy",
     )
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
     p.add_argument("--idle-timeout", type=float, default=240.0)

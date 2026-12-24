@@ -163,7 +163,9 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         comparison_lines = [line for line in launch_lines if "bash " in line]
         assert len(comparison_lines) == len(launcher.COMPARISON_LAUNCHERS)
         assert all("ADAPTIVE_QUERY=1" in line for line in comparison_lines)
-        assert all("PCAP_FLOW_MODE=darkflow" in line for line in comparison_lines)
+        for line in comparison_lines:
+            expected_mode = "cicflowmeter" if "/NetMamba/" in line else "darkflow"
+            assert f"PCAP_FLOW_MODE={expected_mode}" in line
         assert all("SAMPLES_PER_LABEL=0" in line for line in comparison_lines)
         assert all("CUDA_VISIBLE_DEVICES=1" in line for line in comparison_lines)
         assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
@@ -180,6 +182,12 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
     matrix = json.loads(matrix_paths[0].read_text())
     assert matrix["protocol"]["pcap_backend"] == "darkflow"
     assert matrix["protocol"]["pcap_flow_mode"] == "darkflow"
+    assert matrix["protocol"]["comparison_pcap_policies"]["NetMamba"] == {
+        "pcap_backend": "scapy", "pcap_flow_mode": "cicflowmeter"
+    }
+    assert matrix["protocol"]["comparison_pcap_policies"]["NetMambaPlus"] == {
+        "pcap_backend": "darkflow", "pcap_flow_mode": "darkflow"
+    }
     assert matrix["protocol"]["effective_split"] == [0.72, 0.08, 0.2]
     assert matrix["protocol"]["comparison_shots"] == [5, 10]
     assert matrix["protocol"]["training_seeds"] == [2026, 2027, 2028, 2029, 2030]
@@ -249,8 +257,14 @@ def test_experiment_pcap_mode_forwarded_and_isolated(mode):
             f"--pcap_flow_mode={mode}"
         ]
     for _, model, env, _ in launcher.comparison_commands(args, {}):
-        assert env["PCAP_FLOW_MODE"] == mode
-        assert f"_flow{mode}_" in launcher.comparison_split_tag(args, model)
+        effective = "cicflowmeter" if model == "NetMamba" and mode == "darkflow" else mode
+        assert env["PCAP_FLOW_MODE"] == effective
+        tag = launcher.comparison_split_tag(args, model)
+        assert f"_flow{effective}_" in tag
+        if model == "NetMamba":
+            assert "backendscapy" in tag
+        if model == "NetMambaPlus" and mode == "darkflow":
+            assert "seqdarkflow_v2" in tag
     if mode != "darkflow":
         native = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
         assert out != launcher.job(native, {}, run, "test")[0]
@@ -438,6 +452,9 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
     )
     env = os.environ.copy()
     env.update(env_overrides)
+    # A direct NetMamba shell launch must also accept a global native request.
+    if model == "NetMamba":
+        env["PCAP_FLOW_MODE"] = "darkflow"
     bash_index = cmd.index("bash")
     # The standalone adaptive launcher also defaults to all flows and recursive inventory.
     env.pop("SAMPLES_PER_LABEL", None)
@@ -471,7 +488,8 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
     assert len(jobs) == expected_jobs
     for job in jobs:
         if model != "NetMambaPlus":
-            assert job[job.index("--pcap-flow-mode") + 1] == "darkflow"
+            expected_mode = "cicflowmeter" if model == "NetMamba" else "darkflow"
+            assert job[job.index("--pcap-flow-mode") + 1] == expected_mode
         assert "--adaptive-query" in job
         assert job[job.index("--q-query") + 1] == "15"
         assert job[job.index("--k-shot") + 1] == "5"

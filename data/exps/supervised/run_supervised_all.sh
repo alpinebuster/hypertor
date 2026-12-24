@@ -110,8 +110,8 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2 ;;
 esac
 case "$PCAP_FLOW_MODE" in
-  cicflowmeter|legacy) ;;
-  *) echo "PCAP_FLOW_MODE must be cicflowmeter or legacy" >&2; exit 2 ;;
+  darkflow|cicflowmeter|legacy) ;;
+  *) echo "PCAP_FLOW_MODE must be darkflow, cicflowmeter or legacy" >&2; exit 2 ;;
 esac
 
 if want_method netmamba; then
@@ -243,8 +243,11 @@ for dataset in $DATASETS; do
   fi
 
   if want_method netmamba; then
-    data_dir="$RESULT_ROOT/_data/netmamba/$dataset/$split_tag"
-    prep_log="$RESULT_ROOT/_logs/prepare/netmamba/$dataset/$split_tag"
+    byte_flow_mode="$PCAP_FLOW_MODE"
+    if [[ "$byte_flow_mode" == darkflow ]]; then byte_flow_mode=cicflowmeter; fi
+    byte_split_tag="${split_tag/_flow${PCAP_FLOW_MODE}_/_flow${byte_flow_mode}_}_backendscapy"
+    data_dir="$RESULT_ROOT/_data/netmamba/$dataset/$byte_split_tag"
+    prep_log="$RESULT_ROOT/_logs/prepare/netmamba/$dataset/$byte_split_tag"
     rebuild_args=()
     if [[ "$REBUILD_CACHE" == 1 ]]; then rebuild_args+=(--rebuild-cache); fi
     run_logged "$prep_log" env \
@@ -266,13 +269,13 @@ for dataset in $DATASETS; do
       --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
       --packet-limit "$PACKET_LIMIT" \
       --idle-timeout "$IDLE_TIMEOUT" \
-      --pcap-flow-mode "$PCAP_FLOW_MODE" \
+      --pcap-flow-mode "$byte_flow_mode" \
       --fingerprint "$FINGERPRINT" \
       "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
       "${label_map_args[@]}" "${rebuild_args[@]}"
 
     for seed in $SEEDS; do
-      out="$RESULT_ROOT/$dataset/netmamba/$split_tag/seed$seed"
+      out="$RESULT_ROOT/$dataset/netmamba/$byte_split_tag/seed$seed"
       run_logged "$out" env \
         "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
         "$NETMAMBA_PYTHON" "$NETMAMBA_ROOT/src/fine-tune.py" \
@@ -308,8 +311,10 @@ for dataset in $DATASETS; do
   fi
 
   if want_method netmambaplus; then
-    data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$split_tag"
-    prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$split_tag"
+    plus_split_tag="$split_tag"
+    if [[ "$PCAP_FLOW_MODE" == darkflow ]]; then plus_split_tag="${split_tag}_seqdarkflow_v2"; fi
+    data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$plus_split_tag"
+    prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$plus_split_tag"
     rebuild_args=()
     if [[ "$REBUILD_CACHE" == 1 ]]; then rebuild_args+=(--rebuild-cache); fi
     run_logged "$prep_log" env \
@@ -339,7 +344,7 @@ for dataset in $DATASETS; do
       "${label_map_args[@]}" "${rebuild_args[@]}"
 
     for seed in $SEEDS; do
-      out="$RESULT_ROOT/$dataset/netmambaplus/$split_tag/seed$seed"
+      out="$RESULT_ROOT/$dataset/netmambaplus/$plus_split_tag/seed$seed"
       run_logged "$out" env \
         "PYTHONPATH=$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
         "$NETMAMBAPLUS_PYTHON" "$NETMAMBAPLUS_ROOT/src/fine-tune.py" \

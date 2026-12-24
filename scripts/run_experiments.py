@@ -249,7 +249,7 @@ def comparison_commands(args, cfg):
                 "TRAIN_FRACTION": str(args.train_fraction),
                 "SPLIT_SEED": str(args.split_seed),
                 "INCLUDE_UDP": str(int(args.include_udp)),
-                "PCAP_FLOW_MODE": args.pcap_flow_mode,
+                "PCAP_FLOW_MODE": comparison_flow_mode(args, model),
                 "PCAP_DEDUPLICATE": "1",
                 "IDLE_TIMEOUT": str(args.idle_timeout),
                 "RECURSIVE": str(int(args.recursive)),
@@ -393,20 +393,28 @@ def _dataset_command_file(path, dataset):
     return path.with_name(f"{stem}_{dataset}{suffix}")
 
 
+def comparison_flow_mode(args, model):
+    if model == "NetMamba" and args.pcap_flow_mode == "darkflow":
+        return "cicflowmeter"
+    return args.pcap_flow_mode
+
+
 def comparison_split_tag(args, model):
     """Reconstruct the split-directory tag used by each baseline launcher."""
     train = str(args.train_fraction).replace(".", "p")
     idle = str(args.idle_timeout).replace(".", "p")
     if model == "NetMamba":
-        protocol_suffix = "heldout_val_v6"
+        protocol_suffix = "backendscapy_heldout_val_v6"
     elif model == "NetMambaPlus":
         protocol_suffix = "flow_disjoint_support_query_val_v6"
+        if args.pcap_flow_mode == "darkflow":
+            protocol_suffix = "seqdarkflow_v2_" + protocol_suffix
     else:
         protocol_suffix = "clean_support_query_val_v6"
 
     tag = (
         f"samples{args.samples_per_label}_train{train}_split{args.split_seed}"
-        f"_flow{args.pcap_flow_mode}_idle{idle}_udp{int(args.include_udp)}"
+        f"_flow{comparison_flow_mode(args, model)}_idle{idle}_udp{int(args.include_udp)}"
         f"_dedup1_{protocol_suffix}"
     )
     if args.q != 15:
@@ -743,6 +751,13 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
         "protocol": {
             "pcap_backend": "darkflow",
             "pcap_flow_mode": args.pcap_flow_mode,
+            "comparison_pcap_policies": {
+                model: {
+                    "pcap_backend": "scapy" if model == "NetMamba" else "darkflow",
+                    "pcap_flow_mode": comparison_flow_mode(args, model),
+                }
+                for model in COMPARISON_LAUNCHERS
+            },
             "train_fraction": args.train_fraction,
             "validation_fraction_of_outer_train": args.val_fraction,
             "effective_split": [

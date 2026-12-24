@@ -60,6 +60,12 @@ def load_data(path, pool="test"):
         )
 
     if (
+        meta.get("pcap_flow_mode") == "darkflow"
+        and meta.get("sequence_source") != "darkflow_native_flow"
+    ):
+        raise ValueError("Old native-mode sequence cache; rerun prepare_netmambaplus_tor.py")
+
+    if (
         meta.get("schema") != 7
         or meta.get("input_features") != [
             "native_packet_bytes",
@@ -597,6 +603,8 @@ def evaluate(data, args, model, groups, device):
         ),
         include_udp=bool(data["meta"].get("include_udp", False)),
         pcap_flow_mode=data["meta"].get("pcap_flow_mode", "legacy"),
+        pcap_backend=data["meta"].get("pcap_backend", "unknown"),
+        sequence_source=data["meta"].get("sequence_source", "legacy_frame_replay"),
         idle_timeout=data["meta"].get("idle_timeout", 120.0),
         deduplicate=data["meta"].get("deduplicate", True),
         protocol_counts=data["meta"].get("protocol_counts", {}),

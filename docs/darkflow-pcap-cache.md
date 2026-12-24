@@ -180,3 +180,44 @@ DARKFLOW_REQUIRE_NATIVE=1 DARKFLOW_CLI="$PWD/data/darkflow/target/release/darkfl
 
 For direct binding use and the complete binary contract, see
 `data/darkflow/python/README.md`.
+
+
+## NetMamba and NetMambaPlus environments
+
+The DarkFlow binding uses `abi3-py311` and requires CPython 3.11 or newer.
+Install it separately into each environment that runs native feature extraction.
+From the HyperTor repository root, for example:
+
+```sh
+PYTHON="$(pyenv root)/versions/netmambaplus/bin/python" ./scripts/install_darkflow_binding.sh
+./scripts/install_darkflow_binding.sh  # HyperTor Poetry environment
+```
+
+NetMamba (Python 3.10) is a deliberate exception to the default native mode
+in `scripts/run_experiments.py`. It uses the existing Scapy decoder and Python
+CICFlowMeter partitioner even when a global `darkflow` mode is requested;
+explicit `legacy` remains supported. Its byte encoder, five-packet prefix and
+1600-byte model input are unchanged. No Rust extension is needed, including on
+a cold cache or during packet replay. The shared SQLite bookkeeping is retained
+but uses a separate `parser_backend=scapy` identity. NetMamba's model never
+consumes the sequence rows in that cache.
+
+NetMambaPlus (Python 3.11) retains its original Scapy packet objects, byte
+encoder, debiasing and 1600-byte representation. In native flow mode the
+Rust flow ordinals select the exact same packets for the byte encoder and the
+sequence row: the existing `FrameReader` is used for this indexed replay, not
+to compute the byte encoding. Direction, IP length and elapsed microseconds
+come from the DarkFlow SQLite matrix, not from Scapy frame length or replay
+packet timestamps. Only the model view normalizes non-monotonic elapsed time
+and converts it to IAT seconds. The historical non-native modes keep their
+previous frame-length/time representation.
+
+`run_experiments.py` records the effective per-model PCAP policies in its
+experiment matrix. NetMamba result directories contain `backendscapy`, and
+native NetMambaPlus directories contain `seqdarkflow_v2` so earlier runs are
+not mistaken for these corrected runs. No global raw-cache schema bump is
+needed; native flow contents are unchanged and the NetMambaPlus view cache
+identity includes the sequence source. Regenerate the commands and paired
+views. NetMamba's Scapy/CICFlowMeter flow pool can differ from the native
+DarkFlow flow pool used by other models, so identical split seeds do not imply
+identical flow IDs or an exactly matched cross-model test set.

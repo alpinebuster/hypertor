@@ -36,3 +36,12 @@
 - Fast Test
   - `python netmamba_byte_tor.py --smoke-test`
   - `CUDA_VISIBLE_DEVICES=0 python netmamba_byte_tor.py --cuda-smoke-test --checkpoint ./pre-train.pth`
+
+
+### HyperTor PCAP extraction
+
+NetMamba is byte-only and retains its Python 3.10/Scapy pipeline. It does not
+require `darkflow_native`, even on a raw-cache miss. A global `PCAP_FLOW_MODE=darkflow`
+request is mapped to `cicflowmeter` for this model; `legacy` is still supported.
+Its cache and result identity explicitly record the Scapy backend. Other models
+may use different flow boundaries when running the native DarkFlow partitioner.

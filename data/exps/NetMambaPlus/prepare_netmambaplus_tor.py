@@ -229,23 +229,28 @@ def make_encoder(args):
 
 
 def replay_test_flows(path, database, wanted_ids, args, pc, encode):
-    """Replay the raw DB's exact IDs; keep native frame lengths and rounded IAT."""
+    """Replay exact flow IDs for bytes; keep DarkFlow-native sequence values."""
+    native_flow = getattr(args, "pcap_flow_mode", "cicflowmeter") == "darkflow"
 
     def paired(flow, expected, prefix, lengths, times):
         if expected.shape[1] < args.min_flow_packets:
             raise RuntimeError(
                 f"Selected flow {flow.identity} has insufficient packets"
             )
-        packet_times = np.maximum.accumulate(
-            np.asarray(times, dtype=np.float64)
-        )
-        iat = np.diff(packet_times, prepend=packet_times[0])
-        iat = np.maximum(np.round(iat, 6), 0.0)
         raw = expected.copy()
-        raw[pc.FEATURE_INDEX["pkt_len_seq"]] = np.asarray(
-            lengths, dtype=np.float64
-        )
-        raw[pc.FEATURE_INDEX["pkt_usec_seq"]] = np.cumsum(iat) * 1e6
+        if native_flow:
+            # Sequence input is the original DarkFlow feature matrix, not
+            # Scapy frame length or timestamps. Normalize only the model view.
+            time_index = pc.FEATURE_INDEX["pkt_usec_seq"]
+            raw = pc._sequence_for_view(raw)
+            elapsed = raw[time_index]
+            iat = np.diff(elapsed, prepend=elapsed[0]) / 1e6
+        else:
+            # Preserve the historical representation for the old modes.
+            packet_times = np.maximum.accumulate(np.asarray(times, dtype=np.float64))
+            iat = np.maximum(np.round(np.diff(packet_times, prepend=packet_times[0]), 6), 0.0)
+            raw[pc.FEATURE_INDEX["pkt_len_seq"]] = np.asarray(lengths, dtype=np.float64)
+            raw[pc.FEATURE_INDEX["pkt_usec_seq"]] = np.cumsum(iat) * 1e6
         return encode(prefix), raw, iat, int(flow.protocol)
 
     return pc._replay_selected_flows(path, database, wanted_ids, paired)
@@ -281,6 +286,8 @@ def read_valid_cache(path, key, manifest, args):
                 ]
                 or meta.get("sequence_source_features")
                 != list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES)
+                or (args.pcap_flow_mode == "darkflow"
+                    and meta.get("sequence_source") != "darkflow_native_flow")
                 or meta.get("aug_variants") != args.aug_variants
                 or meta.get("test_augmented_samples") != 0
                 or meta.get("support_augmented_samples", -1) < 0
@@ -348,6 +355,13 @@ def prepare(args):
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
         flow_mode=args.pcap_flow_mode,
+        parser_backend="darkflow",
+    )
+    length_definition = (
+        "DarkFlow pkt_len_seq" if options.flow_mode == "darkflow" else "native len(packet)"
+    )
+    sequence_source = (
+        "darkflow_native_flow" if options.flow_mode == "darkflow" else "legacy_frame_replay"
     )
     records = pc._inventory(root, options)
     raw_cache_version = pc.RAW_CACHE_VERSION
@@ -445,7 +459,8 @@ def prepare(args):
             "debias": args.debias,
             "seq_len": L,
             "byte_length": 1600,
-            "length_definition": "native len(packet)",
+            "length_definition": length_definition,
+            "sequence_source": sequence_source,
         },
         "aug_config": dataclasses.asdict(aug_config) if aug_config else None,
         "aug_variants": int(args.aug_variants),
@@ -552,9 +567,13 @@ def prepare(args):
             "input_features": signature["input_features"],
             "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
             "byte_length": 1600,
-            "length_definition": "native len(packet)",
+            "length_definition": length_definition,
+            "sequence_source": sequence_source,
             "iat_unit": "seconds",
-            "direction_definition": "HyperTor bidirectional endpoint origin",
+            "direction_definition": (
+                "DarkFlow bidirectional endpoint origin" if options.flow_mode == "darkflow"
+                else "HyperTor bidirectional endpoint origin"
+            ),
             "byte_augmentation": False,
             "aug_variants": int(args.aug_variants),
             # Views are stored beside each original Test Flow but are consumed
@@ -570,7 +589,8 @@ def prepare(args):
             ),
             "byte_debias": args.debias,
             "include_udp": bool(args.include_udp),
-            "pcap_flow_mode": args.pcap_flow_mode,
+            "pcap_flow_mode": options.flow_mode,
+            "pcap_backend": options.parser_backend,
             "idle_timeout": args.idle_timeout,
             "deduplicate": args.deduplicate,
             "protocol_counts": {
