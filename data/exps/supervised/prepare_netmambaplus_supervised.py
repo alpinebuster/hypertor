@@ -39,7 +39,13 @@ def parse_args():
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--pcap-flow-mode", choices=("cicflowmeter", "legacy", "darkflow"), default="cicflowmeter"
+        "--pcap-backend", "--pcap_backend", choices=("darkflow",),
+        default="darkflow", help="DarkFlow PCAP extraction backend",
+    )
+    p.add_argument(
+        "--pcap-flow-mode", "--pcap_flow_mode",
+        choices=("darkflow", "cicflowmeter", "legacy"), default="darkflow",
+        help="Use native DarkFlow flow extraction by default",
     )
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
     p.add_argument("--idle-timeout", type=float, default=240.0)
@@ -112,6 +118,24 @@ def make_json_row(
     }
 
 
+def validate_sequence_source(metadata, args):
+    """Reject a prepared pool from a different parser or sequence source."""
+    expected = (
+        "darkflow_native_flow" if args.pcap_flow_mode == "darkflow"
+        else "legacy_frame_replay"
+    )
+    if (
+        metadata.get("pcap_backend") != args.pcap_backend
+        or metadata.get("pcap_flow_mode") != args.pcap_flow_mode
+        or metadata.get("sequence_source") != expected
+    ):
+        raise RuntimeError(
+            "NetMamba+ prepared cache does not match the requested PCAP "
+            f"backend/flow mode/sequence source: {args.pcap_backend}/"
+            f"{args.pcap_flow_mode}/{expected}"
+        )
+
+
 def main():
     args = parse_args()
     logging.basicConfig(
@@ -155,6 +179,7 @@ def main():
         recursive=args.recursive,
         include_udp=args.include_udp,
         pcap_flow_mode=args.pcap_flow_mode,
+        pcap_backend=args.pcap_backend,
         skip_unknown_labels=False,
         deduplicate=args.deduplicate,
         fingerprint=args.fingerprint,
@@ -207,6 +232,8 @@ def main():
         }
         test_meta = json.loads(str(z["metadata"].item()))
 
+    validate_sequence_source(train_meta, args)
+    validate_sequence_source(test_meta, args)
     if train_meta.get("split_manifest_sha256") != test_meta.get(
         "split_manifest_sha256"
     ):
@@ -289,6 +316,11 @@ def main():
         "method": "NetMambaPlus-native-supervised-finetune",
         "few_shot": False,
         "dataset": args.dataset,
+        "pcap_backend": train_meta["pcap_backend"],
+        "pcap_flow_mode": train_meta["pcap_flow_mode"],
+        "sequence_source": train_meta["sequence_source"],
+        "sequence_source_features": train_meta["sequence_source_features"],
+        "length_definition": train_meta["length_definition"],
         "dataset_type": "byte_size_interval",
         "model": "fuse3_mamba_classifier",
         "input_features": [

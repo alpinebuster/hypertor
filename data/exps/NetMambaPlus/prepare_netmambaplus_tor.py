@@ -355,7 +355,7 @@ def prepare(args):
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
         flow_mode=args.pcap_flow_mode,
-        parser_backend="darkflow",
+        parser_backend=getattr(args, "pcap_backend", "darkflow"),
     )
     length_definition = (
         "DarkFlow pkt_len_seq" if options.flow_mode == "darkflow" else "native len(packet)"

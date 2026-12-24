@@ -33,7 +33,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${PACKET_LIMIT:=256}"
 : "${IDLE_TIMEOUT:=240}"
 : "${INCLUDE_UDP:=1}"
-: "${PCAP_FLOW_MODE:=cicflowmeter}"
+: "${PCAP_FLOW_MODE:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"
@@ -229,6 +229,7 @@ for dataset in $DATASETS; do
         --data-seed "$PCAP_SAMPLING_SEED" \
         --packet-limit "$PACKET_LIMIT" \
         --idle-timeout "$IDLE_TIMEOUT" \
+        --pcap-backend darkflow \
         --pcap-flow-mode "$PCAP_FLOW_MODE" \
         "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
         "${label_map_args[@]}" \
@@ -269,6 +270,7 @@ for dataset in $DATASETS; do
       --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
       --packet-limit "$PACKET_LIMIT" \
       --idle-timeout "$IDLE_TIMEOUT" \
+      --pcap-backend scapy \
       --pcap-flow-mode "$byte_flow_mode" \
       --fingerprint "$FINGERPRINT" \
       "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
@@ -336,6 +338,7 @@ for dataset in $DATASETS; do
       --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
       --packet-limit "$PACKET_LIMIT" \
       --idle-timeout "$IDLE_TIMEOUT" \
+      --pcap-backend darkflow \
       --pcap-flow-mode "$PCAP_FLOW_MODE" \
       --fingerprint "$FINGERPRINT" \
       --size-key "$SIZE_KEY" \

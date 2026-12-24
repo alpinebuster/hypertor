@@ -113,6 +113,7 @@ def load_pool(args, augment):
         sampling_seed=args.data_seed,
         include_udp=args.include_udp,
         flow_mode=args.pcap_flow_mode,
+        parser_backend=getattr(args, "pcap_backend", "darkflow"),
     )
     cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)

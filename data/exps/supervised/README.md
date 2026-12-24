@@ -29,19 +29,26 @@ The resulting split is approximately **70% Train / 10% Validation / 20% Test**.
 selected pool; the scripts convert the latter into a 12.5% holdout of the
 outer Train pool.
 
-All splits are class-stratified and deterministic under `SPLIT_SEED`. The same
-dataset selection, HyperTor PCAP flow policy, sample cap, and split seed should
-be kept when comparing methods. Validation is used for checkpoint selection.
+All splits are class-stratified and deterministic under `SPLIT_SEED`. Keep
+dataset selection, sample cap, and split seed fixed when comparing methods.
+LEXNet and NetMamba+ default to DarkFlow's native Rust FlowTable and
+PacketSequence via the existing HyperTor raw SQLite cache. Byte-only NetMamba
+uses Scapy/CICFlowMeter instead (or the explicit legacy mode); its flow
+membership can differ even with the same seed.
+Validation is used for checkpoint selection.
 Test metrics are computed only after loading the best Validation checkpoint.
 
 The preparation scripts retain the model-specific native inputs:
 
-- LEXNet: signed-size/direction sequence; its MinMax scalers are fit on Train only.
+- LEXNet: signed-size/direction sequence from DarkFlow's `pkt_dir_seq` and
+  `pkt_len_seq`; its MinMax scalers are fit on Train only.
 - NetMamba: the official 5-packet, 1600-byte representation; each row is saved
   as a 40×40 grayscale PNG for the official `ImageFolder` loader.
 - NetMamba+: the official 5×320-byte input plus 20-step signed-size and IAT
-  sequences, written in the JSON format expected by its native loader. The
-  HyperTor NPZ cache stores shifted sizes and encoded IATs; the preparation
+  sequences from DarkFlow's native direction, packet length and elapsed time
+  features, written in the JSON format expected by its native loader. Byte
+  encoding stays unchanged; packet ordinals keep bytes and sequences aligned.
+  The HyperTor NPZ cache stores shifted sizes and encoded IATs; the preparation
   script reverses those transforms before serialization because the native
   JSON loader applies them itself.
 
@@ -53,17 +60,22 @@ clean inputs for all three methods.
 The codebases may need different Python environments:
 
 - `LEXNET_PYTHON`: environment containing HyperTor, Scapy, PyTorch, sklearn,
-  and the LEXNet dependencies.
+  the LEXNet dependencies, and `darkflow_native` (CPython 3.11+).
 - `NETMAMBA_PYTHON`: environment containing the NetMamba dependencies
   (including its Mamba implementation), HyperTor, and Scapy. It is used for
-  both NetMamba data preparation and fine-tuning.
-- `HYPERTOR_PYTHON`: environment containing HyperTor, Scapy, NumPy, and tqdm.
-  It prepares NetMamba+ data without importing the NetMamba+ model.
+  both NetMamba data preparation and fine-tuning. No Rust binding is needed,
+  including for a cold cache (Python 3.10 remains supported).
+- `HYPERTOR_PYTHON`: environment containing HyperTor, Scapy, NumPy, tqdm, and
+  `darkflow_native` (CPython 3.11+). It prepares NetMamba+ data without importing
+  the NetMamba+ model.
 - `NETMAMBAPLUS_PYTHON`: environment containing the NetMamba+ model dependencies
   (including its Mamba implementation), PyTorch, timm, sklearn, and TensorBoard.
 
 The launcher defaults `LEXNET_PYTHON` to `HYPERTOR_PYTHON`; set the variables
-explicitly if your environments differ.
+explicitly if your environments differ. Install the binding in the extraction
+environments using `PYTHON=/path/to/python ./scripts/install_darkflow_binding.sh`
+from the repository root. The NetMamba+ training-only environment does not
+need the binding when preparation uses a separate interpreter.
 
 The `*_ADAPTER_ROOT` variables point to this HyperTor checkout's adapter files
 and default to `data/exps/LEXNet`, `data/exps/NetMamba`, and
@@ -119,6 +131,18 @@ DATASETS=sc \
 bash run_supervised_all.sh
 ```
 
+The default is `PCAP_FLOW_MODE=darkflow`. To reproduce the previous hybrid
+Rust-decoder/Python-partition runs, use:
+
+```bash
+PCAP_FLOW_MODE=cicflowmeter bash run_supervised_all.sh
+```
+
+The two sequence preparation entry points also default to
+`--pcap-backend=darkflow --pcap-flow-mode=darkflow` when invoked directly.
+The byte-only NetMamba path stays Scapy/CICFlowMeter by default.
+Native and historical sequence runs have distinct result/cache identities.
+
 ## Important environment variables
 
 | Variable | Default | Meaning |
@@ -130,7 +154,7 @@ bash run_supervised_all.sh
 | `SPLIT_SEED` | `2026` | Deterministic data split seed |
 | `SAMPLES_PER_LABEL` | `0` | `0` keeps all eligible flows |
 | `MIN_FLOW_PACKETS` | `5` | Minimum packets per selected flow |
-| `PCAP_FLOW_MODE` | `cicflowmeter` | Shared HyperTor flow extraction policy |
+| `PCAP_FLOW_MODE` | `darkflow` | Native flow extraction for LEXNet/NetMamba+; NetMamba maps this to Scapy/CICFlowMeter |
 | `INCLUDE_UDP` | `1` | Include UDP flows |
 | `PCAP_DEDUPLICATE` | `1` | Deduplicate source PCAPs |
 | `LEXNET_TRAIN_STEPS` | `10000` | LEXNet source-training steps |

@@ -53,7 +53,13 @@ def parse_args():
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--pcap-flow-mode", choices=("cicflowmeter", "legacy", "darkflow"), default="cicflowmeter"
+        "--pcap-backend", "--pcap_backend", choices=("darkflow",),
+        default="darkflow", help="DarkFlow PCAP extraction backend",
+    )
+    p.add_argument(
+        "--pcap-flow-mode", "--pcap_flow_mode",
+        choices=("darkflow", "cicflowmeter", "legacy"), default="darkflow",
+        help="Use native DarkFlow flow extraction by default",
     )
     p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument("--packet-limit", type=int, default=256)
@@ -216,7 +222,11 @@ def main():
     args.shift = False
     args.loss = False
 
-    print("[LEXNet] loading native signed-size flow pool", flush=True)
+    print(
+        f"[LEXNet] loading signed-size flow pool: "
+        f"backend={args.pcap_backend} flow_mode={args.pcap_flow_mode}",
+        flush=True,
+    )
     all_data = lx.load_pool(args, augment=False)
     labels = lx.parse_labels(args.labels, all_data)
     all_data = {label: all_data[label] for label in labels}
@@ -386,6 +396,12 @@ def main():
         "method": "LEXNet-native-supervised",
         "few_shot": False,
         "dataset": args.dataset,
+        "pcap_backend": args.pcap_backend,
+        "pcap_flow_mode": args.pcap_flow_mode,
+        "sequence_source": (
+            "darkflow_native_flow" if args.pcap_flow_mode == "darkflow"
+            else "python_flow_partition"
+        ),
         "global_labels": labels,
         "local_label_map": {str(g): i for i, g in enumerate(labels)},
         "best_step": int(best_step),
