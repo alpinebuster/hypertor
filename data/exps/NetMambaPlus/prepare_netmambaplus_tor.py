@@ -369,7 +369,9 @@ def prepare(args):
         unique, duplicates = pc._deduplicate(
             root, records, raw_cache, options.deduplicate
         )
-        raw_sources = [(s, pc._raw_cache(root, s, raw_cache, options)) for s in unique]
+        raw_sources, skipped_pcaps = pc._collect_raw_sources(
+            root, unique, raw_cache, options
+        )
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, candidates = pc._select_flows(
             raw_sources,
@@ -429,6 +431,7 @@ def prepare(args):
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
+        "skipped_pcaps": skipped_pcaps,
         "duplicates": duplicates,
         "raw_cache_version": raw_cache_version,
         "numpy_version": np.__version__,

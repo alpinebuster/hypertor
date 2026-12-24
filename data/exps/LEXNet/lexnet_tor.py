@@ -119,7 +119,9 @@ def load_pool(args, augment):
     records = pc._inventory(root, options)
     with pc._build_lock(cache / ".build.lock"):
         unique, _ = pc._deduplicate(root, records, cache, options.deduplicate)
-        raw_sources = [(s, pc._raw_cache(root, s, cache, options)) for s in unique]
+        raw_sources, skipped_pcaps = pc._collect_raw_sources(
+            root, unique, cache, options
+        )
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, _ = pc._select_flows(
             raw_sources, args.samples_per_label, args.drop_seq_len, args.data_seed
@@ -147,6 +149,7 @@ def load_pool(args, augment):
         [
             str(root),
             records,
+            skipped_pcaps,
             pc.RAW_CACHE_VERSION,
             pc._file_sha256(Path(tor.__file__)),
             pc._file_sha256(Path(__file__)),

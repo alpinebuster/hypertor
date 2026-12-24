@@ -837,3 +837,29 @@ def test_parser_backend_separates_raw_and_view_cache(setup_data):
     assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
     load(config)
     assert len(calls) == 4
+
+
+def test_view_skips_bad_capture_and_records_it(setup_data, monkeypatch, caplog):
+    config, _ = setup_data
+
+    def decode(path, capture=None, **kwargs):
+        if "chat" in path.name:
+            yield from records(nflows=1)
+            raise pc.PcapReadError("corrupt record at offset 24: invalid length")
+        yield from records()
+
+    monkeypatch.setattr(pc, "_iter_packet_records", decode)
+    result = load(config)
+    assert set(result) == {6}
+    cache = Path(config.cache_path)
+    assert len(list(cache.rglob("*.sqlite3"))) == 1
+    view = next(cache.rglob("*.npz"))
+    with np.load(view, allow_pickle=False) as stored:
+        meta = json.loads(str(stored["metadata"].item()))
+    assert meta["statistics"]["skipped_pcap_files"] == 1
+    assert meta["skipped_pcaps"][0]["path"] == "tor-chat.pcap"
+    assert "tor-chat.pcap" not in meta["statistics"]["per_pcap_flows"]
+    monkeypatch.setattr(pc, "_iter_packet_records", lambda *a, **k: pytest.fail("view hit decoded PCAP"))
+    caplog.clear()
+    np.testing.assert_array_equal(load(config)[6], result[6])
+    assert "[PCAP ERROR SKIP] tor-chat.pcap" in caplog.text

@@ -359,10 +359,9 @@ def load_split_data(args):
         unique, duplicates = pc._deduplicate(
             root, records, raw_cache, options.deduplicate
         )
-        raw_sources = [
-            (source, pc._raw_cache(root, source, raw_cache, options))
-            for source in unique
-        ]
+        raw_sources, skipped_pcaps = pc._collect_raw_sources(
+            root, unique, raw_cache, options
+        )
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, candidate_counts = pc._select_flows(
             raw_sources,
@@ -400,6 +399,7 @@ def load_split_data(args):
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
+        "skipped_pcaps": skipped_pcaps,
         "raw_cache_version": raw_cache_version,
         "view_cache_version": view_cache_version,
         "simulator_sha256": simulator_hash,

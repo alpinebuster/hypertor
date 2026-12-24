@@ -221,3 +221,26 @@ identity includes the sequence source. Regenerate the commands and paired
 views. NetMamba's Scapy/CICFlowMeter flow pool can differ from the native
 DarkFlow flow pool used by other models, so identical split seeds do not imply
 identical flow IDs or an exactly matched cross-model test set.
+
+### Damaged capture policy
+
+Hypertor skips the **entire** capture when DarkFlow reports a recognized
+capture-format error (including a recovered truncated final record). It never
+rewrites the PCAP, guesses record boundaries, or publishes a partial raw cache.
+A previous raw cache with `truncated_tail_offset` is excluded too. Timestamp
+regressions remain warnings, not file errors. Binding/ABI, I/O, configuration,
+flow-inventory and SQLite errors still fail the job. The byte-only NetMamba
+continues to use Scapy; Scapy's recognized unsupported-capture error is skipped,
+but damage silently accepted by Scapy is not detected by this policy.
+
+The shared collector logs `[PCAP ERROR SKIP]` and writes an atomic JSON report
+under `<cache-dir>/pcap/<dataset>/pcap_errors/<backend>-<flow-mode>-<key>.json`.
+The key identifies the capture root and raw parsing options; the report contains
+the most recent collection's skipped paths, source fingerprints and error
+messages. Failed sources are retried during subsequent raw collections. Views
+include the exclusions in their statistics or identity; HyperTor view hits log
+the recorded exclusions without loading the parser. If all captures fail, the
+report is still written and training fails clearly. Normal input inventory changes
+invalidate views; to force retry on an unchanged inventory, remove the specific
+view NPZ. Good raw caches remain usable (raw version 6); view version 8 prevents
+reusing views made under the prior damaged-capture policy.

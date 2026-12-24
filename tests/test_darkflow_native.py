@@ -397,7 +397,7 @@ def test_real_native_flow_matches_cli(tmp_path):
     assert sorted(f[6] for f in flows) == expected
 
 
-def test_native_flow_truncated_tail_metadata_without_compiler(tmp_path, monkeypatch, caplog):
+def test_native_flow_truncated_tail_excluded_without_compiler(tmp_path, monkeypatch, caplog):
     raw = np.zeros((15, 1), dtype="<f8")
     indices = np.asarray([0], dtype="<u8").tobytes()
     flow = (0, 6, 1, 100, 100, "Exporter Shutdown", raw.tobytes(), bytes([40]), indices)
@@ -413,15 +413,15 @@ def test_native_flow_truncated_tail_metadata_without_compiler(tmp_path, monkeypa
     source.write_bytes(b"fake capture")
     options = pc.PcapOptions(flow_mode="darkflow")
     inventory = {"path": source.name, **pc._stat(source)}
-    output = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
-    with pc._read_db(output) as db:
-        capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
-        assert capture["truncated_tail_offset"] == 94
-        assert capture["packet_count"] == capture["accepted_packet_count"] == 1
-        assert db.execute("SELECT packet_count FROM flow_stats").fetchall() == [(1,)]
-    assert "[PCAP TRUNCATED TAIL]" in caplog.text
-    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: pytest.fail("cache reparse"))
-    assert pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options) == output
+    cache = tmp_path / "cache"
+    with pytest.raises(ValueError, match="No readable PCAP"):
+        pc._collect_raw_sources(tmp_path, [inventory], cache, options)
+    report = json.loads(pc._pcap_error_report_path(tmp_path, cache, options).read_text())
+    assert report["skipped_count"] == 1
+    assert "offset 94" in report["skipped_pcaps"][0]["error"]
+    assert not list(cache.rglob("*.sqlite3")) and not list(cache.rglob("*.tmp"))
+    assert "[PCAP ERROR SKIP]" in caplog.text
+    assert source.read_bytes() == b"fake capture"
 
 
 @pytest.mark.parametrize("cut", [3, 45])
@@ -443,11 +443,9 @@ def test_real_native_flow_truncated_pcap_keeps_complete_prefix(tmp_path, cut):
 
     options = pc.PcapOptions(flow_mode="darkflow")
     output = tmp_path / "raw.sqlite3"
-    pc._extract_to_sqlite(source, output, options, _identity(source, options))
-    with pc._read_db(output) as db:
-        capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
-    assert capture["truncated_tail_offset"] == offset
-    np.testing.assert_array_equal(pc._load_sequence(output, 0), _flow_matrix(expected[0]))
+    with pytest.raises(pc.PcapReadError, match=f"offset {offset}"):
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+    assert not output.exists()
     frames_reader = module.FrameReader(str(source))
     assert [r[0] for r in frames_reader.read_selected([0, 1, 2])] == [0, 1, 2]
     with pytest.raises(RuntimeError):
@@ -488,3 +486,80 @@ def test_real_native_flow_corrupt_record_still_fatal(tmp_path):
     with pytest.raises(RuntimeError, match="timestamp fraction out of range"):
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
     assert not output.exists()
+
+
+def test_native_corrupt_middle_file_isolated(tmp_path, monkeypatch):
+    raw = np.zeros((15, 1), dtype="<f8")
+    flow = (0, 6, 1, 100, 100, "Exporter Shutdown", raw.tobytes(), b"\x28", bytes(8))
+    names = ["a.pcap", "b.pcap", "c.pcap"]
+    for name in names:
+        (tmp_path / name).write_bytes(name.encode())
+    sources = [{"path": name, "label": 0, **pc._stat(tmp_path / name)} for name in names]
+    calls = []
+
+    class Reader:
+        def __init__(self, path):
+            self.bad = path.name == "b.pcap"
+            self.calls = 0
+            calls.append(path.name)
+
+        def read_batch(self):
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("corrupt record at offset 80965912: longer than 1048576 bytes")
+            # A finalized flow has already been inserted before the bad read.
+            return [flow], (1, 1, 100_000, 100_000, 0, 0), not self.bad
+
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda path, options: Reader(path))
+    options = pc.PcapOptions(flow_mode="darkflow")
+    cache = tmp_path / "cache"
+    ready, errors = pc._collect_raw_sources(tmp_path, sources, cache, options)
+    assert [source["path"] for source, _ in ready] == ["a.pcap", "c.pcap"]
+    assert calls == names
+    assert len(errors) == 1 and errors[0]["path"] == "b.pcap"
+    assert "80965912" in errors[0]["error"]
+    assert errors[0]["offset"] == 80965912
+    assert len(list(cache.rglob("*.sqlite3"))) == 2
+    assert not list(cache.rglob("*.tmp"))
+    assert (tmp_path / "b.pcap").read_bytes() == b"b.pcap"
+    report = json.loads(pc._pcap_error_report_path(tmp_path, cache, options).read_text())
+    assert report["skipped_pcaps"] == errors and report["successful_count"] == 2
+    selected, counts = pc._select_flows(ready, 0, 1, 2026)
+    assert counts == {0: 2}
+    assert [ref[2] for ref in selected[0]] == ["a.pcap", "c.pcap"]
+    # Old successful raw caches are reused; failed sources are retried.
+    pc._collect_raw_sources(tmp_path, sources, cache, options)
+    assert calls == [*names, "b.pcap"]
+
+
+def test_old_recovered_tail_cache_is_excluded(tmp_path, monkeypatch):
+    raw = np.zeros((15, 1), dtype="<f8")
+    flow = (0, 6, 1, 100, 100, "Exporter Shutdown", raw.tobytes(), b"\x28", bytes(8))
+    reader = SimpleNamespace(read_batch=lambda: ([flow], (1, 1, 100_000, 100_000, 0, 0), True))
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: reader)
+    source = tmp_path / "old.pcap"
+    source.write_bytes(b"old")
+    entry = {"path": source.name, **pc._stat(source)}
+    options = pc.PcapOptions(flow_mode="darkflow")
+    cache = tmp_path / "cache"
+    db = pc._raw_cache(tmp_path, entry, cache, options)
+    import sqlite3
+    with sqlite3.connect(db) as conn:
+        stats = json.loads(conn.execute("SELECT json FROM capture_stats").fetchone()[0])
+        stats["truncated_tail_offset"] = 94
+        conn.execute("UPDATE capture_stats SET json=?", (json.dumps(stats),))
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: pytest.fail("old raw cache reparsed"))
+    with pytest.raises(ValueError, match="No readable PCAP"):
+        pc._collect_raw_sources(tmp_path, [entry], cache, options)
+    report = json.loads(pc._pcap_error_report_path(tmp_path, cache, options).read_text())
+    assert "previously cached truncated tail" in report["skipped_pcaps"][0]["error"]
+    assert db.exists()  # No automatic deletion of previous caches.
+
+
+@pytest.mark.parametrize("message", ["flow reader lock poisoned", "read failed at offset 24: I/O error", "Incompatible darkflow_native ABI/schema", "cannot read the header of test.pcap: ReadError"])
+def test_non_format_native_errors_propagate(message):
+    def fail():
+        raise RuntimeError(message)
+    with pytest.raises(RuntimeError) as error:
+        pc._read_native_capture("test.pcap", fail)
+    assert not isinstance(error.value, pc.PcapReadError)

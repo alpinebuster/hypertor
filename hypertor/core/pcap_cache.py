@@ -35,7 +35,7 @@ SCHEMA = "hypertor-pcap"
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
 RAW_CACHE_VERSION = 6
-VIEW_CACHE_VERSION = 7
+VIEW_CACHE_VERSION = 8  # Views now exclude failed captures (including truncated tails).
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -540,6 +540,41 @@ def _update_capture_stats(capture, time_ns: int) -> None:
     capture["_last_seen_ns"] = time_ns
 
 
+class PcapReadError(RuntimeError):
+    """A capture-format failure, not an ABI, configuration or storage error."""
+
+
+def _read_native_capture(path, read, *args, **kwargs):
+    """Translate only the CaptureReader format errors exposed as PyRuntimeError."""
+    try:
+        return read(*args, **kwargs)
+    except RuntimeError as exc:
+        message = str(exc)
+        # Header creation can also wrap pcap-parser's ReadError. Do not
+        # classify an explicit I/O failure as damaged capture contents.
+        header_error = (
+            message.startswith(f"{path} is not a pcap or pcapng file:")
+            or message.startswith(f"cannot read the header of {path}:")
+        )
+        if header_error:
+            detail = message.rsplit(":", 1)[-1]
+            if re.search(r"read[ _-]?error|i/?o[ _-]?error", detail, re.I):
+                raise
+        if (
+            re.match(
+                r"^(?:corrupt (?:record|interface|packet) at offset \d+:|"
+                r"corrupt file:|capture ends inside record at offset \d+|"
+                r"unsupported obsolete pcapng Packet Block at offset \d+|"
+                r"unsupported PCAP linktype \d+)", message
+            )
+            or header_error
+            or message == f"{path} does not start with a capture file header"
+            or message == "capture timestamp outside signed nanosecond range"
+        ):
+            raise PcapReadError(message) from exc
+        raise
+
+
 def _load_darkflow_native():
     # Lazy import: existing raw/view cache hits and non-PCAP workflows need
     # neither Rust nor the extension installed.
@@ -562,8 +597,9 @@ def _load_darkflow_native():
 def _iter_darkflow_packet_records(
     path, capture, *, include_udp, flow_mode, with_native, progress_callback
 ):
-    reader = _load_darkflow_native().PcapReader(
-        str(path), include_udp=include_udp, flow_mode=flow_mode, with_native=with_native
+    reader = _read_native_capture(
+        path, _load_darkflow_native().PcapReader,
+        str(path), include_udp=include_udp, flow_mode=flow_mode, with_native=with_native,
     )
     if with_native:
         # Only native-byte baselines need Scapy objects. Raw cache misses do not.
@@ -571,7 +607,7 @@ def _iter_darkflow_packet_records(
         from scapy.utils import EDecimal
 
     packet_count = 0
-    while batch := reader.read_batch():
+    while batch := _read_native_capture(path, reader.read_batch):
         for time_ns, decoded, native in batch:
             packet_count += 1
             _update_capture_stats(capture, time_ns)
@@ -639,9 +675,17 @@ def _iter_scapy_packet_records(
     # using decoded PacketRecords without requiring a capture decoder.
     from scapy.all import IP, IPv6, TCP, UDP, Dot1Q, PcapReader
     from scapy.layers.inet6 import IPv6ExtHdrFragment
+    from scapy.error import Scapy_Exception
 
     cic = flow_mode == "cicflowmeter"
-    with PcapReader(str(path)) as packets:
+    try:
+        reader = PcapReader(str(path))
+    except Scapy_Exception as exc:
+        # Do not convert arbitrary Scapy/encoder bugs or filesystem errors.
+        if str(exc) == "Not a supported capture file":
+            raise PcapReadError(str(exc)) from exc
+        raise
+    with reader as packets:
         packet_count = 0
         for packet in packets:
             packet_count += 1
@@ -951,7 +995,8 @@ def _load_darkflow_flow_native():
 
 def _native_flow_reader(path, options):
     _validate_native_options(options)
-    return _load_darkflow_flow_native().FlowReader(
+    return _read_native_capture(
+        path, _load_darkflow_flow_native().FlowReader,
         str(path),
         active_timeout=DARKFLOW_ACTIVE_TIMEOUT,
         idle_timeout=int(options.idle_timeout),
@@ -987,7 +1032,7 @@ def _extract_native_flows(connection, path, options, capture, progress):
     count = processed = 0
     done = False
     while not done:
-        flows, stats, done = reader.read_batch()
+        flows, stats, done = _read_native_capture(path, reader.read_batch)
         for flow in flows:
             fid, n, data, headers, full_n, duration, protocol, first, last, cause, ordinals = (
                 _native_flow_values(flow, options.packet_limit)
@@ -1002,17 +1047,13 @@ def _extract_native_flows(connection, path, options, capture, progress):
         progress(capture["packet_count"], capture["accepted_packet_count"], count)
     if processed != capture["accepted_packet_count"]:
         raise RuntimeError("DarkFlow flow/packet inventory mismatch; no cache published")
-    # Only the native reader can distinguish a recoverable incomplete final
-    # record from a fatal framing/IO error. Never catch generic RuntimeError.
-    # Older wheels still work for complete captures, but must be rebuilt to
-    # recover a truncated tail.
+    # A recovered prefix is valid for DarkFlow itself, but the experiment
+    # policy excludes the entire damaged source rather than training on it.
     tail_offset = getattr(reader, "truncated_tail_offset", None)
     if tail_offset is not None:
-        capture["truncated_tail_offset"] = int(tail_offset)
-        LOG.warning(
-            "[PCAP TRUNCATED TAIL] %s | offset=%d | "
-            "discarding incomplete final record; keeping %d complete packets",
-            path.name, tail_offset, capture["packet_count"],
+        raise PcapReadError(
+            f"capture ends inside record at offset {tail_offset} "
+            f"({capture['packet_count']} complete packets before truncated tail)"
         )
     return count, processed
 
@@ -1503,11 +1544,18 @@ def _raw_cache(
                     connection.execute(
                         "SELECT id,packet_count,duration_ns,protocol FROM flow_stats LIMIT 1"
                     ).fetchall()
-                    if (
-                        connection.execute("SELECT json FROM capture_stats").fetchone()
-                        is None
-                    ):
+                    row = connection.execute("SELECT json FROM capture_stats").fetchone()
+                    if row is None:
                         raise ValueError("missing capture statistics")
+                    capture = json.loads(row[0])
+                    # Older raw caches may contain a recovered prefix. Exclude
+                    # it without deleting the cache or touching the PCAP.
+                    tail = capture.get("truncated_tail_offset")
+                    if tail is not None:
+                        raise PcapReadError(
+                            f"capture ends inside record at offset {tail} "
+                            "(previously cached truncated tail)"
+                        )
                     if options.flow_mode == "darkflow":
                         connection.execute("SELECT id,ordinals FROM native_flow_meta LIMIT 1").fetchall()
                     LOG.info("[RAW HIT] %s", source["path"])
@@ -1518,6 +1566,63 @@ def _raw_cache(
     LOG.info("[RAW MISS] parsing %s", source["path"])
     _extract_to_sqlite(root / source["path"], output, options, identity)
     return output
+
+
+def _pcap_error_report_path(root, cache, options):
+    key = _digest({"root": str(root), "parser_options": _raw_parse_options(options)})
+    return cache / "pcap_errors" / (
+        f"{options.parser_backend}-{options.flow_mode}-{key}.json"
+    )
+
+
+def _log_skipped_pcap(error):
+    LOG.warning("[PCAP ERROR SKIP] %s | %s", error["path"], error["error"])
+
+
+def _collect_raw_sources(root, sources, cache, options):
+    """Build/reuse each raw cache independently; never return a failed source.
+
+    Caller holds the usual dataset build lock. Only recognized capture-format
+    failures are skipped. Failed files are retried on the next raw collection;
+    successful caches, including those for later files, remain reusable.
+    """
+    ready, errors = [], []
+    report = _pcap_error_report_path(root, cache, options)
+    completed = False
+    try:
+        for source in sources:
+            try:
+                database = _raw_cache(root, source, cache, options)
+            except PcapReadError as exc:
+                # Do not silently exclude a file changed during extraction.
+                if _stat(root / source["path"]) != {
+                    k: source[k] for k in ("size", "mtime_ns")
+                }:
+                    raise RuntimeError(f"PCAP changed during parsing: {source['path']}") from exc
+                offset = re.search(r"\boffset (\d+)\b", str(exc))
+                error = {
+                    **source,
+                    "absolute_path": str(root / source["path"]),
+                    "error": str(exc),
+                    "offset": int(offset.group(1)) if offset else None,
+                }
+                errors.append(error)
+                _log_skipped_pcap(error)
+                continue
+            ready.append((source, database))
+        completed = True
+    finally:
+        # Persist even if all files failed or a later non-format error aborts.
+        _atomic_json(report, {
+            "root": str(root), "parser_options": _raw_parse_options(options),
+            "skipped_count": len(errors), "skipped_pcaps": errors,
+            "successful_count": len(ready), "source_count": len(sources),
+            "completed": completed,
+        })
+        LOG.info("[PCAP ERROR REPORT] %s | skipped=%d", report, len(errors))
+    if not ready:
+        raise ValueError(f"No readable PCAP files in {root}; see {report}")
+    return ready, errors
 
 
 def _log_raw_flow_inventory(raw_sources, options: PcapOptions) -> dict[str, int]:
@@ -1611,6 +1716,7 @@ def _dataset_statistics(
     *,
     include_udp: bool = True,
     flow_mode: str = "cicflowmeter",
+    skipped_pcaps=(),
 ):
     """Aggregate exact full-flow statistics for selected real flows, before augmentation."""
     unlabeled = all(r["label"] == UNLABELED_ID for r in records)
@@ -1686,6 +1792,8 @@ def _dataset_statistics(
         "raw_pcap_size_gb": bytes_total / 1_000_000_000,
         "unique_pcap_files": len(raw_sources),
         "duplicate_pcap_files": len(duplicates),
+        "skipped_pcap_files": len(skipped_pcaps),
+        "skipped_pcaps": list(skipped_pcaps),
         "cache_role": "unlabeled" if unlabeled else "labeled",
         "include_udp": include_udp,
         "flow_mode": flow_mode,
@@ -1724,7 +1832,7 @@ def _dataset_statistics(
         },
         "statistics_scope": {
             "files": "input PCAPs before file deduplication (see cache_role)",
-            "collection_period": "all packets in unique input captures; UTC",
+            "collection_period": "all packets in successfully parsed unique input captures; UTC",
             "original_flows": (
                 "One flow per offline CICFlowMeter-style four-tuple segment"
                 if flow_mode == "cicflowmeter"
@@ -2051,6 +2159,8 @@ def _load_view(path: Path, identity: str, target: int, *, unlabeled: bool = Fals
             stats = metadata["statistics"]
             write_dataset_tables({stats["dataset"]: stats}, tex_path)
         LOG.info("[VIEW HIT] %s; statistics=%s", path, stats_path)
+        for error in metadata["statistics"].get("skipped_pcaps", ()):
+            _log_skipped_pcap(error)
 
         return arrays
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
@@ -2280,10 +2390,9 @@ def load_pcap_dataset(
                 unique, duplicates = _deduplicate(
                     root, records, cache, options.deduplicate
                 )
-                raw_sources = [
-                    (source, _raw_cache(root, source, cache, options))
-                    for source in unique
-                ]
+                raw_sources, skipped_pcaps = _collect_raw_sources(
+                    root, unique, cache, options
+                )
                 selected, candidates = _select_flows(
                     raw_sources,
                     data_config.num_samples_per_label,
@@ -2306,6 +2415,7 @@ def load_pcap_dataset(
                     identity,
                     include_udp=options.include_udp,
                     flow_mode=options.flow_mode,
+                    skipped_pcaps=skipped_pcaps,
                 )
                 split_selected = selected
                 if fraction:
@@ -2373,6 +2483,7 @@ def load_pcap_dataset(
                     "statistics": statistics,
                     "candidate_flows": candidates,
                     "duplicates": duplicates,
+                    "skipped_pcaps": skipped_pcaps,
                     "available_labels": sorted(output),
                     "class_names": CLASS_NAMES,
                     "unlabeled_id": UNLABELED_ID if options.unlabeled else None,
