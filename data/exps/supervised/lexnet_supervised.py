@@ -11,6 +11,7 @@ import argparse
 import csv
 import importlib.util
 import json
+import logging
 import os
 import random
 import sys
@@ -165,6 +166,12 @@ def restore_model(lx, n, state, device):
 
 def main():
     args = parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        force=True,
+    )
     if args.train_steps < 1 or args.batch_size < 1 or args.val_every < 1:
         raise ValueError("train-steps, batch-size, and val-every must be positive")
     if not 0.0 < args.val_fraction < args.train_fraction < 1.0:

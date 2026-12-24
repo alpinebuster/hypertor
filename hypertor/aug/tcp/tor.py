@@ -212,76 +212,72 @@ class TCPSequenceSimulator:
         relative_send_times = np.cumsum(delays).tolist()
         return delays, relative_send_times
 
-    def simulate_nagle(self, in_seq: np.ndarray, mss: int) -> np.ndarray:
-        """Coalesce packets within an RTT window and split payloads at MSS.
+    def simulate_nagle(
+        self, in_seq: np.ndarray, mss: int, *, tcp_header_bytes=None
+    ) -> np.ndarray:
+        """Conservatively coalesce adjacent TCP data in an observed RTT window.
 
-        One-packet and two-packet flows are valid inputs and pass through
-        unchanged. For longer flows, every input packet is consumed exactly
-        once; an RTT draw of zero therefore cannot stall the outer loop.
+        Length is IP total length, not TCP payload. Header sizes must come
+        from the decoder; a CSV/three-row sequence cannot establish them.
+        Unknown headers, pure ACKs, control flags, fragments and full-sized
+        packets are never split or merged. This is a feature-level heuristic,
+        not a reconstruction of TCP sequence/acknowledgment numbers.
         """
         in_seq = self._validate_sequence(in_seq, "simulate_nagle")
         if mss <= 0:
             raise ValueError("mss must be positive")
-        if in_seq.shape[1] <= 2:
+        if tcp_header_bytes is None or in_seq.shape[1] <= 2 or self.max_rtt == 0:
+            return in_seq.copy()
+        headers = np.asarray(tcp_header_bytes)
+        if headers.shape != (in_seq.shape[1],):
+            raise ValueError("TCP header metadata must align with packets")
+        if in_seq.shape[0] < 15:
+            # Without flags and fragmentation fields we cannot safely merge.
             return in_seq.copy()
 
-        seq_t: list[list] = in_seq.T.tolist()
-        # Keep the initial packets as immediate sends, matching the original
-        # simulator's startup behavior.
-        res: list[list] = [seq_t.pop(0), seq_t.pop(0)]
+        def eligible(i):
+            header = headers[i]
+            payload = in_seq[1, i] - header
+            # FIN, SYN, RST, PSH, URG, CWR, ECE, MF are barriers. Require ACK.
+            return (
+                in_seq[0, i] in (-1, 1)
+                and 40 <= header <= 120 and header % 4 == 0
+                and 0 < payload < mss
+                and in_seq[8, i] == 1
+                and not np.any(in_seq[[4, 5, 6, 7, 9, 10, 11, 14], i])
+            )
 
-        self.delays, self.relative_send_times = self.random_delay_distribution(
-            len(seq_t)
-        )
-        assert self.delays is not None
-        delay_iter = iter(self.delays)
-        time_offset_usec = 0
-
-        while seq_t:
-            cur_rtt = random.random() * self.max_rtt
-            buf = 0
-            buf_pkt: Optional[list] = None
-
-            # Always consume at least one packet per RTT window. This handles
-            # max_rtt == 0 and protects against a zero-valued random draw.
-            while seq_t and (cur_rtt > 0 or buf_pkt is None):
-                delay = next(delay_iter)
-                cur_rtt -= delay
-
-                pkt = seq_t.pop(0)
-
-                # Nagle's algorithm is sender-local: packets travelling in
-                # opposite directions must never be coalesced together.
-                if buf_pkt is not None and pkt[0] != buf_pkt[0]:
-                    buf_pkt[1] = buf
-                    res.append(buf_pkt)
-                    buf = 0
-                    buf_pkt = None
-
-                pkt_len = max(0, int(abs(pkt[1])))
-                pkt_time_us = int(pkt[2])
-                buf += pkt_len
-                buf_pkt = pkt.copy()
-
-                # Emit complete MSS-sized segments. The final remainder is
-                # emitted once the current RTT aggregation window closes.
-                while buf > mss:
-                    buf -= mss
-                    to_send = pkt.copy()
-                    to_send[1] = mss
-                    to_send[2] = pkt_time_us + time_offset_usec
-                    res.append(to_send)
-
-                    dup_delay, _ = self.random_delay_distribution(seq_length=1)
-                    time_offset_usec += int(dup_delay[0] * 1_000_000)
-
-                buf_pkt[2] = pkt_time_us + time_offset_usec
-
-            if buf_pkt is not None:
-                buf_pkt[1] = buf
-                res.append(buf_pkt)
-
-        return np.asarray(res, dtype=in_seq.dtype).T
+        # Retain startup packets. Use actual elapsed microseconds rather than
+        # independently sampled inter-packet delays to decide coalescing.
+        result = [in_seq[:, 0].copy(), in_seq[:, 1].copy()]
+        i = 2
+        while i < in_seq.shape[1]:
+            merged = in_seq[:, i].copy()
+            if not eligible(i):
+                result.append(merged)
+                i += 1
+                continue
+            header = headers[i]
+            payload = merged[1] - header
+            start_time = merged[2]
+            window_us = random.random() * self.max_rtt * 1_000_000
+            j = i + 1
+            while j < in_seq.shape[1] and eligible(j):
+                pkt = in_seq[:, j]
+                if (
+                    pkt[0] != merged[0] or headers[j] != header
+                    or pkt[2] < merged[2] or pkt[2] - start_time > window_us
+                    or payload + pkt[1] - header > mss
+                    or payload + pkt[1] > 1500
+                ):
+                    break
+                payload += pkt[1] - header
+                merged = pkt.copy()
+                merged[1] = header + payload
+                j += 1
+            result.append(merged)
+            i = j
+        return np.asarray(result, dtype=in_seq.dtype).T
 
     def simulate_packet_loss(self, in_seq: np.ndarray) -> np.ndarray:
         """Drop packets at a random per-flow rate, retaining the first packet."""
@@ -315,7 +311,7 @@ class TCPSequenceSimulator:
         time_offset_usec = 0
 
         for pkt in seq_t[1:]:
-            pkt_time_us = int(pkt[2])
+            pkt_time_us = float(pkt[2])
             base_pkt = pkt.copy()
             base_pkt[2] = pkt_time_us + time_offset_usec
             res.append(base_pkt)
@@ -366,18 +362,34 @@ class TCPSequenceSimulator:
         out[time_idx] = in_seq[time_idx]
         return out
 
-    def augment_tcp_sequence(self, seq: np.ndarray) -> np.ndarray:
+    def augment_tcp_sequence(self, seq: np.ndarray, *, tcp_header_bytes=None) -> np.ndarray:
         # seq -> [num_features, seq_len] or [C, T]
         if seq is None:
             raise ValueError("Input sequence is empty or None")
-        _data = self._validate_sequence(seq, "augment_tcp_sequence").copy()
+        # Cumulative microseconds must remain float64 until downstream IAT
+        # differencing. Remove padding before any packet-level operations.
+        _data = self._validate_sequence(seq, "augment_tcp_sequence").astype(np.float64)
+        present = _data[0] != 0
+        if tcp_header_bytes is not None:
+            tcp_header_bytes = np.asarray(tcp_header_bytes)
+            if tcp_header_bytes.shape != (len(present),):
+                raise ValueError("TCP header metadata must align with packets")
+            tcp_header_bytes = tcp_header_bytes[present]
+        _data = _data[:, present]
+        if not _data.shape[1]:
+            raise ValueError("Input sequence has no valid packets")
+        minimum = min(self.aug_config.drop_seq_len, _data.shape[1], self.target_seq_len)
 
         # The priority order is:
         #    → RTO timeout retransmission
         #    → Fast Retransmit
         #    → normal sending (subject to Nagle restrictions)
         if self.aug_config.simulate_nagle:
-            _data = self.simulate_nagle(_data, self.mss)
+            candidate = self.simulate_nagle(
+                _data, self.mss, tcp_header_bytes=tcp_header_bytes
+            )
+            if candidate.shape[1] >= minimum:
+                _data = candidate
 
         # Build a list of tuples: (method_function, enabled_flag)
         ops = [
@@ -394,9 +406,11 @@ class TCPSequenceSimulator:
         random.shuffle(enabled_ops)
         # Apply in random order
         for func in enabled_ops:
-            _data = func(_data)
+            candidate = func(_data)
+            if candidate.shape[1] >= minimum:
+                _data = candidate
 
-        return self._fit_seq(np.array(_data, dtype=np.float32))
+        return self._fit_seq(_data)
 
     def _fit_seq(self, seq_x: np.ndarray) -> np.ndarray:
         # [num_features, seq_len]

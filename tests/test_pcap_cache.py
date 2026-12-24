@@ -112,6 +112,31 @@ def test_pkt_usec_seq_is_cumulative_nonnegative_iat_in_microseconds():
     assert elapsed == [0.0, 100.0, 100.0, 130.0]
 
 
+
+def test_raw_submicrosecond_gaps_are_not_rounded_per_packet():
+    flow = pc._Flow(0, ("10.0.0.1", 1234), 0, 0, None, 6)
+    packet = pc.PacketRecord(0, 4, 6, "10.0.0.1", "10.0.0.2", 1234, 443,
+                             40, 16, 0, 4096, 64)
+    elapsed = [pc._feature_row(flow, dataclasses.replace(packet, time_ns=t))[2]
+               for t in (0, 400, 800, 1200)]
+    np.testing.assert_allclose(elapsed, [0.0, 0.4, 0.8, 1.2])
+
+
+def test_real_decoder_tcp_header_sizes(tmp_path):
+    scapy = pytest.importorskip("scapy.all")
+    path = tmp_path / "headers.pcap"
+    packets = [
+        scapy.Ether()/scapy.IP()/scapy.TCP(flags="A"),
+        scapy.Ether()/scapy.IP()/scapy.TCP(flags="A", options=[("Timestamp", (1, 2))])/b"hello",
+        scapy.Ether()/scapy.IP(flags="MF")/scapy.TCP(flags="A")/b"fragment",
+    ]
+    scapy.wrpcap(str(path), packets)
+    rows = list(pc._iter_packet_records(path))
+    assert len(rows) == 3
+    assert [r.tcp_header_bytes for r in rows] == [40, 52, 0]
+    assert rows[1].length == 57
+
+
 def test_fixed_scale_normalization_uses_packet_iat_and_clips_mtu_outliers():
     x = np.zeros((pc.LEN_FEATURES, 4), dtype=np.float32)
     x[0] = [1.0, -1.0, 1.0, 0.0]
@@ -147,6 +172,36 @@ def test_iat_is_differenced_in_float64_before_model_cast():
             np.log1p(1.0) / np.log1p(1_000_000.0),
         ],
     )
+
+
+
+def test_iat_precision_through_clean_and_augmented_fit():
+    from hypertor.aug.tcp.tor import TCPSequenceSimulator
+    raw = np.zeros((pc.LEN_FEATURES, 3), dtype=np.float64)
+    raw[0] = 1
+    raw[1] = 40
+    raw[2] = [0, 100_000_000, 100_000_001]
+    sim = TCPSequenceSimulator(TCPAugmentationConfig(target_seq_len=5))
+    for fitted in (pc._fit(raw, 5), sim.augment_tcp_sequence(raw)):
+        assert fitted.dtype == np.float64
+        normalized = pc._normalize_features(fitted)
+        assert normalized.dtype == np.float32
+        assert normalized[2, 2] == pytest.approx(np.log1p(1) / np.log1p(1e6))
+        assert not np.any(normalized[:, 3:])
+
+
+def test_tcp_header_metadata_round_trip(tmp_path, monkeypatch):
+    import dataclasses
+    source = tmp_path / "fixture.pcap"
+    source.write_bytes(b"fixture")
+    database = tmp_path / "fixture.sqlite"
+    packets = [dataclasses.replace(p, tcp_header_bytes=52) for p in records(1, 8)]
+    monkeypatch.setattr(pc, "_iter_packet_records", lambda *a, **kw: iter(packets))
+    pc._extract_to_sqlite(source, database, pc.PcapOptions(packet_limit=4),
+                          {"stat": pc._stat(source)})
+    raw, protocol = pc._load_sequence_and_protocol(database, 0)
+    assert raw.shape == (15, 4) and protocol == 6
+    np.testing.assert_array_equal(pc._load_tcp_headers(database, 0), [52]*4)
 
 
 def records(nflows=5, npackets=8):

@@ -53,12 +53,12 @@ def native_sequence(lengths, iat, size_key):
     return size, times
 
 
-def augmented_sequence(raw, simulator, size_key, seed):
+def augmented_sequence(raw, simulator, size_key, seed, **kwargs):
     state, ns = random.getstate(), np.random.get_state()
     random.seed(seed)
     np.random.seed(seed)
     try:
-        y = simulator.augment_tcp_sequence(raw)
+        y = simulator.augment_tcp_sequence(raw, **kwargs)
     finally:
         random.setstate(state)
         np.random.set_state(ns)
@@ -503,7 +503,11 @@ def prepare(args):
                             ).digest()[:4],
                             "little",
                         )
-                        sa, ta = augmented_sequence(raw, simulator, args.size_key, seed)
+                        sa, ta = augmented_sequence(
+                            raw, simulator, args.size_key, seed,
+                            **({"tcp_header_bytes": pc._load_tcp_headers(db, identity)}
+                               if aug_config.simulate_nagle else {}),
+                        )
                     else:
                         # UDP/mixed flows are retained as observed; no TCP-specific simulation
                         sa, ta = s.copy(), t.copy()

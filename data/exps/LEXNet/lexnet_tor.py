@@ -192,7 +192,11 @@ def load_pool(args, augment):
                             16,
                         )
                         with pc._isolated_seed(seed):
-                            augmented = sim.augment_tcp_sequence(raw.copy())
+                            augmented = sim.augment_tcp_sequence(
+                                raw.copy(),
+                                **({"tcp_header_bytes": pc._load_tcp_headers(db, identity)}
+                                   if cfg.simulate_nagle else {}),
+                            )
 
                         if augmented.shape != (pc.LEN_FEATURES, T):
                             raise ValueError(

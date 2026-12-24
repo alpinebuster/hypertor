@@ -34,8 +34,8 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 4
-VIEW_CACHE_VERSION = 6
+RAW_CACHE_VERSION = 5
+VIEW_CACHE_VERSION = 7
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -114,7 +114,7 @@ def select_feature_axis(array, feature_names, *, axis):
 
 
 NORMALIZATION = {
-    "version": "ip-mtu1500-log-per-packet-iat-v2",
+    "version": "ip-mtu1500-log-per-packet-iat-v3",
     # The model consumes IPv4 packet length, not Ethernet frame length.
     # ISCX Tor should be MTU-bounded; larger captures are offload/jumbo
     # artifacts and are clipped before they can dominate MinMax/conv scales.
@@ -187,6 +187,8 @@ class PacketRecord:
     # Match the reference's *packet-level* flags lookup (often IPv4 flags,
     # not TCP flags). It requests GC, never unconditional FIN termination.
     cic_fin_trigger: bool = False
+    # IP + TCP headers, including options. Zero means unknown/unsafe to merge.
+    tcp_header_bytes: int = 0
 
 
 @dataclasses.dataclass
@@ -202,8 +204,9 @@ class _Flow:
     # mirrors CICFlowMeter's Flow.latest_timestamp and prevents out-of-order
     # capture records from inflating the cumulative clock.
     previous_packet_ns: int | None = None
-    elapsed_us: int = 0
+    elapsed_ns: int = 0
     rows: list[list[float]] | None = dataclasses.field(default_factory=list)
+    tcp_headers: list[int] = dataclasses.field(default_factory=list)
     # These remain live after the feature prefix has been flushed
     full_n: int = 0
     min_packet_ns: int | None = None
@@ -290,7 +293,7 @@ def _effective_augmentation_config(augmentation) -> dict[str, Any]:
         effective["max_rtt"] = float(augmentation.max_rtt)
         effective["mss"] = int(augmentation.mss)
 
-    if flags["simulate_nagle"] or flags["simulate_packet_duplication"]:
+    if flags["simulate_packet_duplication"]:
         effective["anomaly_delay"] = float(augmentation.anomaly_delay)
         effective["anomaly_probability"] = float(augmentation.anomaly_probability)
         effective["loc"] = float(augmentation.loc)
@@ -593,6 +596,20 @@ def _iter_packet_records(
                 and int(ip_total_length) >= ip_header_length
             )
             packet_length = int(ip_total_length) if valid_ip_length else len(ip)
+            # Only merge when both headers are known and the entire IP packet
+            # was captured. Fragmented/truncated packets remain untouched.
+            tcp_header_bytes = 0
+            if protocol == 6 and transport.underlayer is ip and ipv4:
+                ip_words = int(ip.ihl or 0)
+                tcp_words = int(transport.dataofs or 0)
+                header = 4 * (ip_words + tcp_words)
+                if (
+                    valid_ip_length and 5 <= ip_words <= 15
+                    and 5 <= tcp_words <= 15 and not int(ip.frag)
+                    and not (ipflags & 1)
+                    and header <= packet_length <= len(ip.original or bytes(ip))
+                ):
+                    tcp_header_bytes = header
             record = PacketRecord(
                 time_ns=time_ns,
                 version=4 if ipv4 else 6,
@@ -611,6 +628,7 @@ def _iter_packet_records(
                 df=int(bool(ipflags & 2)),
                 mf=int(bool(ipflags & 1)),
                 cic_fin_trigger=cic and "F" in packet.flags,
+                tcp_header_bytes=tcp_header_bytes,
             )
             yield (record, packet) if with_native else record
 
@@ -778,13 +796,14 @@ def _feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
     else:
         current_ns = max(flow.previous_packet_ns, packet.time_ns)
         delta_ns = current_ns - flow.previous_packet_ns
-        flow.elapsed_us += int(round(delta_ns / 1000.0))
+        # Accumulate integer nanoseconds, not individually rounded microseconds.
+        flow.elapsed_ns += delta_ns
         flow.previous_packet_ns = current_ns
 
     return [
         1 if (packet.src, packet.sport) == flow.origin else -1,
         packet.length,
-        float(flow.elapsed_us),
+        flow.elapsed_ns / 1000.0,
         packet.window,
         *(int(bool(packet.flags & mask)) for mask in (1, 2, 4, 8, 16, 32, 128, 64)),
         packet.ttl,
@@ -870,7 +889,8 @@ def _extract_to_sqlite(
         connection.execute("PRAGMA synchronous=OFF")
         connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute(
-            "CREATE TABLE flows (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, x BLOB NOT NULL)"
+            "CREATE TABLE flows (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, "
+            "x BLOB NOT NULL, tcp_headers BLOB NOT NULL)"
         )
         connection.execute("CREATE TABLE meta (json TEXT NOT NULL)")
         connection.execute("CREATE TABLE capture_stats (json TEXT NOT NULL)")
@@ -884,10 +904,12 @@ def _extract_to_sqlite(
             if flow.rows:
                 array = np.asarray(flow.rows, dtype="<f8").T.copy(order="C")
                 connection.execute(
-                    "INSERT INTO flows VALUES (?, ?, ?)",
-                    (flow.identity, array.shape[1], array.tobytes()),
+                    "INSERT INTO flows VALUES (?, ?, ?, ?)",
+                    (flow.identity, array.shape[1], array.tobytes(),
+                     bytes(flow.tcp_headers)),
                 )
                 flow.rows = None
+                flow.tcp_headers.clear()
 
         def finish(flow: _Flow) -> None:
             # A flow is finalized once; flushing a full feature prefix is not finalization
@@ -920,6 +942,7 @@ def _extract_to_sqlite(
                 processed += 1
                 if flow.rows is not None:
                     flow.rows.append(_feature_row(flow, packet))
+                    flow.tcp_headers.append(packet.tcp_header_bytes)
                     if len(flow.rows) >= options.packet_limit:
                         flush(flow)
 
@@ -1443,8 +1466,19 @@ def _load_sequence(database: Path, identity: int) -> np.ndarray:
     return _load_sequence_and_protocol(database, identity)[0]
 
 
+def _load_tcp_headers(database: Path, identity: int) -> np.ndarray:
+    """Read auxiliary packet header sizes, never exposed as model features."""
+    with _read_db(database) as connection:
+        row = connection.execute(
+            "SELECT n, tcp_headers FROM flows WHERE id=?", (identity,)
+        ).fetchone()
+    if row is None or len(row[1]) != row[0]:
+        raise ValueError(f"Invalid TCP header metadata: {database}, id={identity}")
+    return np.frombuffer(row[1], dtype=np.uint8).copy()
+
+
 def _fit(sequence: np.ndarray, length: int) -> np.ndarray:
-    output = np.zeros((LEN_FEATURES, length), dtype=np.float32)
+    output = np.zeros((LEN_FEATURES, length), dtype=np.float64)
     n = min(length, sequence.shape[1])
     output[:, :n] = sequence[:, :n]
     return output
@@ -1603,7 +1637,11 @@ def _build_arrays(selected, augmentation, simulator_class, *, view_index=0):
                         seed_material.append(view_index)
                     derived = int(_digest(seed_material)[:8], 16)
                     with _isolated_seed(derived):
-                        sample = simulator.augment_tcp_sequence(sequences[index])
+                        kwargs = {}
+                        if augmentation.simulate_nagle:
+                            db, identity, _ = references[index]
+                            kwargs["tcp_header_bytes"] = _load_tcp_headers(db, identity)
+                        sample = simulator.augment_tcp_sequence(sequences[index], **kwargs)
 
                     if (
                         sample.shape != (LEN_FEATURES, augmentation.target_seq_len)
