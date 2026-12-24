@@ -397,7 +397,7 @@ def test_real_native_flow_matches_cli(tmp_path):
     assert sorted(f[6] for f in flows) == expected
 
 
-def test_native_flow_truncated_tail_excluded_without_compiler(tmp_path, monkeypatch, caplog):
+def test_native_flow_truncated_tail_keeps_complete_prefix_without_compiler(tmp_path, monkeypatch, caplog):
     raw = np.zeros((15, 1), dtype="<f8")
     indices = np.asarray([0], dtype="<u8").tobytes()
     flow = (0, 6, 1, 100, 100, "Exporter Shutdown", raw.tobytes(), bytes([40]), indices)
@@ -414,14 +414,146 @@ def test_native_flow_truncated_tail_excluded_without_compiler(tmp_path, monkeypa
     options = pc.PcapOptions(flow_mode="darkflow")
     inventory = {"path": source.name, **pc._stat(source)}
     cache = tmp_path / "cache"
-    with pytest.raises(ValueError, match="No readable PCAP"):
-        pc._collect_raw_sources(tmp_path, [inventory], cache, options)
+    ready, errors = pc._collect_raw_sources(tmp_path, [inventory], cache, options)
+    assert len(ready) == 1 and not errors
+    assert ready[0][0]["_effective_parser_backend"] == "darkflow"
+    assert ready[0][0]["_effective_flow_mode"] == "darkflow"
+    with pc._read_db(ready[0][1]) as connection:
+        capture = json.loads(
+            connection.execute("SELECT json FROM capture_stats").fetchone()[0]
+        )
+    assert capture["flow_count"] == 1
+    assert capture["truncated_tail_offset"] == 94
     report = json.loads(pc._pcap_error_report_path(tmp_path, cache, options).read_text())
-    assert report["skipped_count"] == 1
-    assert "offset 94" in report["skipped_pcaps"][0]["error"]
-    assert not list(cache.rglob("*.sqlite3")) and not list(cache.rglob("*.tmp"))
-    assert "[PCAP ERROR SKIP]" in caplog.text
+    assert report["skipped_count"] == 0
+    assert report["successful_count"] == 1
+    assert list(cache.rglob("*.sqlite3")) and not list(cache.rglob("*.tmp"))
+    assert "[PCAP TRUNCATED TAIL RECOVERED]" in caplog.text
     assert source.read_bytes() == b"fake capture"
+
+
+@pytest.mark.parametrize(
+    ("requested_mode", "fallback_mode"),
+    [("darkflow", "legacy"), ("cicflowmeter", "cicflowmeter")],
+)
+def test_darkflow_unsupported_linktype_falls_back_to_scapy(
+    tmp_path, monkeypatch, caplog, requested_mode, fallback_mode
+):
+    import sqlite3
+
+    source = tmp_path / "chat.pcap"
+    source.write_bytes(b"fake capture")
+    inventory = {"path": source.name, "label": 1, **pc._stat(source)}
+    options = pc.PcapOptions(flow_mode=requested_mode, parser_backend="darkflow")
+    calls = []
+    database = tmp_path / "fallback.sqlite3"
+
+    def raw_cache(root, entry, cache, effective_options):
+        calls.append((effective_options.parser_backend, effective_options.flow_mode))
+        if effective_options.parser_backend == "darkflow":
+            raise pc.PcapReadError("unsupported PCAP linktype 147")
+        assert effective_options.parser_backend == "scapy"
+        assert effective_options.flow_mode == fallback_mode
+        database.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(database) as connection:
+            connection.execute("CREATE TABLE capture_stats (json TEXT NOT NULL)")
+            connection.execute(
+                "INSERT INTO capture_stats VALUES (?)",
+                (json.dumps({"flow_count": 3, "packet_count": 20}),),
+            )
+        return database
+
+    monkeypatch.setattr(pc, "_raw_cache", raw_cache)
+    ready, errors = pc._collect_raw_sources(
+        tmp_path, [inventory], tmp_path / "cache", options
+    )
+
+    assert calls == [("darkflow", requested_mode), ("scapy", fallback_mode)]
+    assert len(ready) == 1 and not errors
+    effective_source, effective_db = ready[0]
+    assert effective_db == database
+    assert effective_source["_effective_parser_backend"] == "scapy"
+    assert effective_source["_effective_flow_mode"] == fallback_mode
+    assert effective_source["_fallback_reason"] == "unsupported PCAP linktype 147"
+    report = json.loads(
+        pc._pcap_error_report_path(tmp_path, tmp_path / "cache", options).read_text()
+    )
+    assert report["fallback_count"] == 1 and report["skipped_count"] == 0
+    assert report["fallback_pcaps"][0]["flow_count"] == 3
+    assert "[PCAP FALLBACK]" in caplog.text
+
+
+def test_darkflow_fallback_can_be_disabled(tmp_path, monkeypatch):
+    source = tmp_path / "chat.pcap"
+    source.write_bytes(b"fake capture")
+    inventory = {"path": source.name, "label": 1, **pc._stat(source)}
+    options = pc.PcapOptions(
+        flow_mode="darkflow", parser_backend="darkflow", fallback_backend="none"
+    )
+    calls = []
+
+    def raw_cache(root, entry, cache, effective_options):
+        calls.append(effective_options.parser_backend)
+        raise pc.PcapReadError("unsupported PCAP linktype 147")
+
+    monkeypatch.setattr(pc, "_raw_cache", raw_cache)
+    with pytest.raises(ValueError, match="No readable PCAP"):
+        pc._collect_raw_sources(tmp_path, [inventory], tmp_path / "cache", options)
+    assert calls == ["darkflow"]
+
+
+def test_dataset_statistics_expose_fallback_and_truncated_tail(tmp_path):
+    import sqlite3
+
+    source = tmp_path / "chat.pcap"
+    source.write_bytes(b"fake capture")
+    inventory = {"path": source.name, "label": 0, **pc._stat(source)}
+    database = tmp_path / "raw.sqlite3"
+    capture = {
+        "flow_count": 3,
+        "packet_count": 20,
+        "accepted_packet_count": 18,
+        "first_ns": None,
+        "last_ns": None,
+        "timestamp_regressions": 0,
+        "max_backward_ns": 0,
+        "truncated_tail_offset": 100,
+    }
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE capture_stats (json TEXT NOT NULL)")
+        connection.execute("INSERT INTO capture_stats VALUES (?)", (json.dumps(capture),))
+    effective_source = {
+        **inventory,
+        "_effective_parser_backend": "scapy",
+        "_effective_flow_mode": "legacy",
+        "_fallback_reason": "unsupported PCAP linktype 147",
+    }
+    empty = {label: [] for label in range(len(pc.CLASS_NAMES))}
+    candidates = {label: 0 for label in range(len(pc.CLASS_NAMES))}
+
+    statistics = pc._dataset_statistics(
+        records=[inventory],
+        raw_sources=[(effective_source, database)],
+        selected=empty,
+        candidates=candidates,
+        duplicates=[],
+        root=tmp_path,
+        cache_key="test",
+        fingerprint="stat",
+        drop_seq_len=5,
+        pcap_idle_timeout=30,
+        include_udp=True,
+        flow_mode="darkflow",
+        parser_backend="darkflow",
+        fallback_backend="scapy",
+    )
+
+    assert statistics["fallback_pcap_files"] == 1
+    assert statistics["fallback_pcaps"][0]["flow_mode"] == "legacy"
+    assert statistics["truncated_tail_pcap_files"] == 1
+    assert statistics["per_pcap_extraction"][source.name]["parser_backend"] == "scapy"
+    assert statistics["effective_flow_modes"] == ["legacy"]
+    assert "Legacy bidirectional" in statistics["statistics_scope"]["original_flows"]
 
 
 @pytest.mark.parametrize("cut", [3, 45])
@@ -443,9 +575,14 @@ def test_real_native_flow_truncated_pcap_keeps_complete_prefix(tmp_path, cut):
 
     options = pc.PcapOptions(flow_mode="darkflow")
     output = tmp_path / "raw.sqlite3"
-    with pytest.raises(pc.PcapReadError, match=f"offset {offset}"):
-        pc._extract_to_sqlite(source, output, options, _identity(source, options))
-    assert not output.exists()
+    pc._extract_to_sqlite(source, output, options, _identity(source, options))
+    assert output.exists()
+    with pc._read_db(output) as connection:
+        capture = json.loads(
+            connection.execute("SELECT json FROM capture_stats").fetchone()[0]
+        )
+    assert capture["truncated_tail_offset"] == offset
+    assert capture["packet_count"] == 3 and capture["flow_count"] == 1
     frames_reader = module.FrameReader(str(source))
     assert [r[0] for r in frames_reader.read_selected([0, 1, 2])] == [0, 1, 2]
     with pytest.raises(RuntimeError):
@@ -532,7 +669,7 @@ def test_native_corrupt_middle_file_isolated(tmp_path, monkeypatch):
     assert calls == [*names, "b.pcap"]
 
 
-def test_old_recovered_tail_cache_is_excluded(tmp_path, monkeypatch):
+def test_old_recovered_tail_cache_is_accepted_as_valid_prefix(tmp_path, monkeypatch):
     raw = np.zeros((15, 1), dtype="<f8")
     flow = (0, 6, 1, 100, 100, "Exporter Shutdown", raw.tobytes(), b"\x28", bytes(8))
     reader = SimpleNamespace(read_batch=lambda: ([flow], (1, 1, 100_000, 100_000, 0, 0), True))
@@ -549,10 +686,10 @@ def test_old_recovered_tail_cache_is_excluded(tmp_path, monkeypatch):
         stats["truncated_tail_offset"] = 94
         conn.execute("UPDATE capture_stats SET json=?", (json.dumps(stats),))
     monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: pytest.fail("old raw cache reparsed"))
-    with pytest.raises(ValueError, match="No readable PCAP"):
-        pc._collect_raw_sources(tmp_path, [entry], cache, options)
+    ready, errors = pc._collect_raw_sources(tmp_path, [entry], cache, options)
+    assert len(ready) == 1 and not errors
     report = json.loads(pc._pcap_error_report_path(tmp_path, cache, options).read_text())
-    assert "previously cached truncated tail" in report["skipped_pcaps"][0]["error"]
+    assert report["skipped_count"] == 0 and report["successful_count"] == 1
     assert db.exists()  # No automatic deletion of previous caches.
 
 

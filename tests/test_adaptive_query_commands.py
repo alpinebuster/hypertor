@@ -168,6 +168,65 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
             assert f"PCAP_FLOW_MODE={expected_mode}" in line
         assert all("SAMPLES_PER_LABEL=0" in line for line in comparison_lines)
         assert all("CUDA_VISIBLE_DEVICES=1" in line for line in comparison_lines)
+
+
+def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
+    subprocess.run(
+        [
+            sys.executable,
+            str(launcher.ROOT / "scripts/run_experiments.py"),
+            "--dry-run",
+            "--gpus", "0", "1",
+            "--include-supervised",
+            "--datasets", "sc",
+            "--tables", "tcpaug",
+            "--seeds", "2026",
+            "--python", "/poetry/env/bin/python",
+            "--result-root", str(tmp_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    (command_file,) = (tmp_path / "_logs").glob("*_sc.commands.txt")
+    subprocess.run(["bash", "-n", str(command_file)], check=True)
+    lines = command_file.read_text().splitlines()
+    launches = [line for line in lines if line.startswith("nohup ") and line.endswith("&")]
+    assert len(launches) == 1 + len(launcher.COMPARISON_LAUNCHERS) + 3
+
+    ablation = next(line for line in launches if "scripts/run_experiments.py" in line)
+    assert "--gpu 0" in ablation
+    assert "--adaptive-query" in ablation
+    assert "--gpu-lock-file" in ablation and "gpu_0.lock" in ablation
+
+    comparison = [line for line in launches if "data/exps/supervised/" not in line and "bash " in line]
+    supervised = [line for line in launches if "data/exps/supervised/" in line]
+    assert len(comparison) == len(launcher.COMPARISON_LAUNCHERS)
+    assert len(supervised) == 3
+    gpu_counts = {
+        gpu: sum(
+            f"CUDA_VISIBLE_DEVICES={gpu}" in line
+            or ("scripts/run_experiments.py" in line and f"--gpu {gpu}" in line)
+            for line in launches
+        )
+        for gpu in ("0", "1")
+    }
+    assert gpu_counts == {"0": 5, "1": 5}
+    assert all("GPU_LOCK_FILE=" in line and "flock -x" in line for line in comparison + supervised)
+    plus_fewshot = next(line for line in comparison if "run_netmambaplus_all.sh" in line)
+    assert "HYPERTOR_PYTHON=/poetry/env/bin/python" in plus_fewshot
+    assert "NETMAMBAPLUS_PYTHON=" in plus_fewshot
+    assert all("HYPERTOR_PYTHON=/poetry/env/bin/python" in line for line in supervised)
+    assert any("METHODS=lexnet" in line and "LEXNET_PYTHON=/poetry/env/bin/python" in line for line in supervised)
+    assert any("METHODS=netmamba" in line and "NETMAMBA_PYTHON=" in line for line in supervised)
+    assert any("METHODS=netmambaplus" in line and "NETMAMBAPLUS_PYTHON=" in line for line in supervised)
+    experiment_scripts = list((tmp_path / "_logs").rglob("experiments/*.sh"))
+    assert len(experiment_scripts) == 1 + len(launcher.COMPARISON_LAUNCHERS) + 3
+    for script in experiment_scripts:
+        subprocess.run(["bash", "-n", str(script)], check=True)
+    table_script = next(path for path in experiment_scripts if "_table_tcpaug.sh" in path.name)
+    table_command = table_script.read_text()
+    assert "--datasets sc" in table_command and "--tables tcpaug" in table_command
+    assert "--adaptive-query" in table_command and "--gpu-lock-file" in table_command
         assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
         assert all("SHOTS=5 10" in line for line in comparison_lines)
         assert all("--dry-run" not in line for line in launch_lines)
@@ -584,6 +643,7 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
         PYTHON=str(fake),
         HYPERTOR_PYTHON=str(fake),
         NETMAMBA_PYTHON=str(fake),
+        NETMAMBAPLUS_PYTHON=str(fake),
         DATA_PCAP_DIR=str(tmp_path),
         CHECKPOINT=str(cache),
         DUMMY_CACHE=str(cache),
@@ -619,6 +679,61 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
             and call[call.index("--samples-per-label") + 1] == "0"
             for call in preparations
         )
+
+
+def test_fewshot_python_environments_are_split_between_poetry_and_pyenv():
+    args = launcher.parser().parse_args(["--datasets", "sc", "--tables", "main"])
+    args.python = "/poetry/env/bin/python"
+    commands = list(launcher.comparison_commands(args, launcher.read_config(None)))
+    envs = {model: env for _, model, env, _ in commands}
+
+    for model in ("MAML", "ProtoNet", "MetaRockETC", "LEXNet"):
+        assert envs[model]["PYTHON"] == args.python
+    assert envs["NetMamba"]["PYTHON"].endswith("/versions/netmamba/bin/python")
+    assert envs["NetMamba"]["NETMAMBA_PYTHON"] == envs["NetMamba"]["PYTHON"]
+    assert envs["NetMambaPlus"]["PYTHON"] == args.python
+    assert envs["NetMambaPlus"]["HYPERTOR_PYTHON"] == args.python
+    assert envs["NetMambaPlus"]["NETMAMBAPLUS_PYTHON"].endswith(
+        "/versions/netmambaplus/bin/python"
+    )
+    assert envs["NetMambaPlus"]["NETMAMBA_PYTHON"] == envs["NetMambaPlus"]["NETMAMBAPLUS_PYTHON"]
+
+
+def test_supervised_python_environments_are_method_specific():
+    args = launcher.parser().parse_args(["--datasets", "sc", "--tables", "main"])
+    args.python = "/poetry/env/bin/python"
+    commands = list(launcher.supervised_commands(args, launcher.read_config(None), "sc"))
+    envs = {method: env for method, env, _ in commands}
+
+    assert set(envs) == {"lexnet", "netmamba", "netmambaplus"}
+    assert envs["lexnet"]["LEXNET_PYTHON"] == args.python
+    assert envs["lexnet"]["HYPERTOR_PYTHON"] == args.python
+    assert envs["netmamba"]["NETMAMBA_PYTHON"].endswith(
+        "/versions/netmamba/bin/python"
+    )
+    assert envs["netmambaplus"]["HYPERTOR_PYTHON"] == args.python
+    assert envs["netmambaplus"]["NETMAMBAPLUS_PYTHON"].endswith(
+        "/versions/netmambaplus/bin/python"
+    )
+
+
+def test_gpu_allocation_is_global_round_robin_and_uses_shared_locks():
+    args = launcher.parser().parse_args(
+        [
+            "--dry-run",
+            "--gpus", "0", "1",
+            "--datasets", "cicdarknet", "tcub",
+            "--tables", "main", "tcpaug",
+        ]
+    )
+    gpu_plan = launcher.command_gpu_plan(args, launcher.plan(args))
+    assert gpu_plan[("ablation", "cicdarknet", "main")] == "0"
+    assert gpu_plan[("ablation", "cicdarknet", "tcpaug")] == "1"
+    assert gpu_plan[("baseline", "cicdarknet", "MAML")] == "0"
+    assert gpu_plan[("baseline", "cicdarknet", "ProtoNet")] == "1"
+    assert gpu_plan[("ablation", "tcub", "main")] == "0"
+    assert gpu_plan[("ablation", "tcub", "tcpaug")] == "1"
+    assert launcher.gpu_lock_path(args, "0") != launcher.gpu_lock_path(args, "1")
 
 
 def test_adaptive_query_preserves_outer_train_test_ratio():

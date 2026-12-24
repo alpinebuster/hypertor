@@ -30,6 +30,12 @@ flags.DEFINE_enum(
     ["darkflow", "scapy"],
     "DarkFlow Rust extraction (default), or explicit legacy Scapy decoder.",
 )
+flags.DEFINE_enum(
+    "pcap_fallback_backend",
+    "scapy",
+    ["none", "scapy"],
+    "Fallback used only for recognized DarkFlow container/linktype compatibility failures.",
+)
 flags.DEFINE_float(
     "pcap_idle_timeout",
     240.0,
@@ -70,7 +76,7 @@ flags.DEFINE_float(
     0.1,
     "Fraction of outer Train reserved for clean validation; 0 disables.",
 )
-flags.DEFINE_bool("pcap_adaptive_query", False, "Adapt K and Q independently per class using eligible original-flow capacities; keep Support and Query source Flows disjoint.")
+flags.DEFINE_bool("pcap_adaptive_query", True, "Adapt K and Q independently per class using eligible original-flow capacities; keep Support and Query source Flows disjoint.")
 flags.DEFINE_integer("pcap_val_every", 250, "Validation interval in optimizer steps.")
 flags.DEFINE_integer("pcap_val_episodes", 64, "Fixed validation episodes per check.")
 flags.DEFINE_integer("pcap_split_seed", 2026, "Seed for the stratified original-flow split.")
@@ -83,6 +89,7 @@ def options() -> dict:
         "idle_timeout": FLAGS.pcap_idle_timeout,
         "flow_mode": FLAGS.pcap_flow_mode,
         "parser_backend": FLAGS.pcap_backend,
+        "fallback_backend": FLAGS.pcap_fallback_backend,
         "include_udp": FLAGS.include_udp,
         "label_map": FLAGS.pcap_label_map,
         "strict_labels": FLAGS.pcap_strict_labels,

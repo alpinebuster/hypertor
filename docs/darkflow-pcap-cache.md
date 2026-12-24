@@ -25,7 +25,9 @@ replay frame batches); rejected records carry only a timestamp for
 collection statistics. GIL release covers the file read and decode. No Scapy
 packet objects are created during ordinary raw-cache extraction. Native byte
 baseline replay requests original frames on the same backend and reconstructs
-Scapy packets only for that path. Raw rows never travel through text serialization.
+Scapy packets only for that path. Scapy is also used as a narrow per-file
+fallback for recognized DarkFlow linktype/pcapng compatibility failures; it is
+not the default parser. Raw rows never travel through text serialization.
 
 ## Cache contract
 
@@ -37,29 +39,37 @@ Scapy packets only for that path. Raw rows never travel through text serializati
   Capture statistics include all framed records, even filtered traffic.
 - HyperTor views still select direction, IP length and time and normalize into
   float32 `(N, 1, 3, T)`. Other baselines retain all 15 raw fields.
-- The existing raw-cache version is 6, and `parser_backend` is included
-  in raw and derived NPZ cache identity. Old caches are not overwritten or
-  mixed with native results. Changing packet limit/idle timeout/flow mode/UDP
-  policy or parser backend rebuilds the relevant caches; changing augmentation,
-  sample counts or RNG settings continues to reuse raw data when appropriate.
+- The existing raw-cache version is 6, and `parser_backend`/`flow_mode` are
+  included in raw cache identity. The fallback policy is included in derived
+  view identity (view version 9), so views created when incompatible captures
+  were skipped are rebuilt. Successful DarkFlow raw caches remain reusable.
+  A Scapy fallback cache has its own `parser_backend=scapy` and effective
+  `flow_mode` identity; it is never confused with a native DarkFlow cache.
 - Existing atomic publication, source fingerprint/stat checks, file locks,
   labeling, deduplication, sampling and split logic are retained. A missing or
-  incompatible extension, unsupported linktype or capture read error fails
-  explicitly on cache misses; there is no automatic Scapy fallback. Cache hits
-  do not import the binding. Old raw-cache versions require rebuilding before
-  native replay. The backend is read from the cache metadata on replay.
+  incompatible extension, I/O, configuration or genuine corruption error
+  fails explicitly. For an unsupported linktype or obsolete pcapng Packet
+  Block only, `pcap_fallback_backend=scapy` retries that one PCAP with Scapy;
+  `none` disables this compatibility fallback. A missing/incompatible Rust
+  extension is still an error, not a reason to silently switch parsers. Cache
+  hits do not import the binding. The backend and flow mode are read from raw
+  cache metadata on replay.
 - Bump `RAW_CACHE_VERSION` on any subsequent semantic change to Rust decoding;
   bump `DARKFLOW_API_VERSION` and Rust `API_VERSION` together for ABI changes.
   No code/package hash is added to cache keys.
 
 ## Decoder scope
 
-Supported linktypes: Ethernet (1), Linux cooked v1/v2 (113/276), raw IP
+Supported native linktypes: Ethernet (1), Linux cooked v1/v2 (113/276), raw IP
 (12/101), IPv4/IPv6 (228/229), and loopback/null (108/0). PCAPNG uses each
 interface's linktype, time resolution, signed timestamp offset and snapshot
 length. Timestamps are kept as signed nanoseconds (sub-nanosecond resolutions
-are truncated). A malformed/truncated capture record raises an error, rather
-than publishing a partial raw cache. Unsupported linktypes raise an error.
+are truncated). Unsupported linktypes and obsolete pcapng Packet Blocks are
+retried with Scapy when the fallback is enabled. A truncated final record is
+different: the native reader has already recovered all preceding complete
+records, so those flows are retained and `truncated_tail_offset` is recorded.
+Corruption in the middle of a capture remains fatal for that PCAP; the code
+does not publish a partial cache after a mid-file parse failure.
 
 The CIC mode accepts directly encapsulated IPv4 TCP/UDP, excludes VLAN traffic,
 and permits decodable first fragments; legacy accepts IPv4/IPv6 TCP/UDP,
@@ -224,23 +234,30 @@ identical flow IDs or an exactly matched cross-model test set.
 
 ### Damaged capture policy
 
-Hypertor skips the **entire** capture when DarkFlow reports a recognized
-capture-format error (including a recovered truncated final record). It never
-rewrites the PCAP, guesses record boundaries, or publishes a partial raw cache.
-A previous raw cache with `truncated_tail_offset` is excluded too. Timestamp
-regressions remain warnings, not file errors. Binding/ABI, I/O, configuration,
-flow-inventory and SQLite errors still fail the job. The byte-only NetMamba
-continues to use Scapy; Scapy's recognized unsupported-capture error is skipped,
-but damage silently accepted by Scapy is not detected by this policy.
+Hypertor keeps DarkFlow as the primary parser. Unsupported linktypes and
+obsolete pcapng Packet Blocks are retried per file with Scapy. When the requested
+flow mode is native `darkflow`, this fallback uses the legacy bidirectional
+Scapy partitioner, which supports IPv4 and IPv6; when the requested mode is
+`cicflowmeter` or `legacy`, that mode is preserved. Consequently, a dataset may
+contain mixed effective modes if only some files require fallback. The exact
+backend, flow mode, fallback reason, flow count and packet count are recorded
+per PCAP in `per_pcap_extraction` and `fallback_pcaps`; do not assume all files
+used native flow partitioning when this list is nonempty.
+
+A truncated final record is recovered differently: all complete preceding
+records and their finalized flows are retained, while the offset and retained
+packet count are recorded in `truncated_tail_pcaps`. No record boundary is
+guessed and the source PCAP is never rewritten. Corrupt middle records, I/O,
+binding/ABI, configuration, flow-inventory and SQLite errors are not converted
+into a fallback or silently accepted. The byte-only NetMamba path continues to
+use its existing Scapy/CICFlowMeter path.
 
 The shared collector logs `[PCAP ERROR SKIP]` and writes an atomic JSON report
-under `<cache-dir>/pcap/<dataset>/pcap_errors/<backend>-<flow-mode>-<key>.json`.
-The key identifies the capture root and raw parsing options; the report contains
-the most recent collection's skipped paths, source fingerprints and error
-messages. Failed sources are retried during subsequent raw collections. Views
-include the exclusions in their statistics or identity; HyperTor view hits log
-the recorded exclusions without loading the parser. If all captures fail, the
-report is still written and training fails clearly. Normal input inventory changes
-invalidate views; to force retry on an unchanged inventory, remove the specific
-view NPZ. Good raw caches remain usable (raw version 6); view version 8 prevents
-reusing views made under the prior damaged-capture policy.
+under `<cache-dir>/pcap/<dataset>/pcap_errors/`. The report contains successful
+fallbacks and skipped paths, source fingerprints, primary/fallback errors and
+the selected fallback policy. Failed sources are retried during subsequent raw
+collections. Views include fallback/truncation metadata and log it on cache
+hits without loading the parser. If all captures fail, the report is still
+written and training fails clearly. Normal input inventory changes invalidate
+views; view version 9 prevents reusing views made under the old whole-file
+truncation/skip policy. Existing successful DarkFlow raw caches remain usable.

@@ -2,7 +2,7 @@
 # Single HyperTor PCAP pool; two Python environments are intentionally separate.
 # DATA_ROOT contains _traces/. CACHE_ROOT is the same as the other baselines.
 # Usage:
-#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMambaPlus HYPERTOR_PYTHON=/path/to/hypertor/bin/python NETMAMBA_PYTHON=/path/to/NetMambaPlus/bin/python CHECKPOINT=/workspace/NetMambaPlus/checkpoints/fuse3_mamba_pretrain.pth CUDA_VISIBLE_DEVICES=0 bash run_netmambaplus_all.sh`
+#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMambaPlus HYPERTOR_PYTHON=/path/to/hypertor-poetry/bin/python NETMAMBAPLUS_PYTHON=/path/to/pyenv/versions/netmambaplus/bin/python CHECKPOINT=/workspace/NetMambaPlus/checkpoints/fuse3_mamba_pretrain.pth CUDA_VISIBLE_DEVICES=0 bash run_netmambaplus_all.sh`
 #
 set -euo pipefail
 
@@ -20,7 +20,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${AUGS:=no_aug aug}"
 : "${SEEDS:=2026}"
 : "${HYPERTOR_PYTHON:=python}"
-: "${NETMAMBA_PYTHON:=python}"
+: "${NETMAMBAPLUS_PYTHON:=${NETMAMBA_PYTHON:-python}}" # NETMAMBA_PYTHON remains a legacy alias.
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=signed_sizes}"
@@ -181,7 +181,7 @@ for dataset in $DATASETS; do
             fi
             for seed in $SEEDS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
-                run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBA_PYTHON" "$HERE/netmambaplus_tor.py" \
+                run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBAPLUS_PYTHON" "$HERE/netmambaplus_tor.py" \
                     --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" --validation-cache "$validation_cache" \
                     --labels "$class_labels" \
                     --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \

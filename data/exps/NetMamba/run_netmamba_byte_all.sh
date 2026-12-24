@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
-# Run in the HyperTor + NetMamba CUDA environment.
+# Run the adapter/model process in the dedicated `netmamba` pyenv environment.
 # One PCAP root per dataset. HyperTor supplies the shared raw Flow IDs and the
 # deterministic class-stratified 80/20 split; NetMamba encodes only Test flows
 # into its native 1600-byte representation and performs episode-level FT.
 #
 # DATA_ROOT must point to the directory containing _traces/.
 # Usage:
-#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMamba CHECKPOINT=/workspace/NetMamba/checkpoints/pre-train.pth CACHE_ROOT=/data/cache CUDA_VISIBLE_DEVICES=0 bash run_netmamba_byte_all.sh`
+#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMamba NETMAMBA_PYTHON="$(pyenv root)/versions/netmamba/bin/python" CHECKPOINT=/workspace/NetMamba/checkpoints/pre-train.pth CACHE_ROOT=/data/cache CUDA_VISIBLE_DEVICES=0 bash run_netmamba_byte_all.sh`
 #
 set -euo pipefail
 
@@ -26,7 +26,8 @@ fi
 : "${SHOTS:=5 10 20}"
 : "${SEEDS:=2026}"
 : "${CUDA_VISIBLE_DEVICES:=0}"
-: "${PYTHON:=python}"
+: "${NETMAMBA_PYTHON:=${PYTHON:-python}}"
+PYTHON="$NETMAMBA_PYTHON" # Preserve the historical variable used below.
 : "${TRAIN_FRACTION:=0.8}"
 : "${Q_QUERY:=15}"
 : "${ADAPTIVE_QUERY:=1}"

@@ -100,6 +100,12 @@ training commands, flow mode, packet prefix limit and augmentation options
 otherwise stay the same. To use complete Rust-native flows instead of Python
 CICFlowMeter partitioning, explicitly set both `--pcap_backend=darkflow` and
 `--pcap_flow_mode=darkflow` (rebuild the binding first).
+When DarkFlow rejects a supported-by-Scapy container/linktype variant,
+`--pcap_fallback_backend=scapy` retries only that PCAP; native DarkFlow remains
+the primary parser. A tail-only truncated record is recovered by retaining all
+preceding complete records. Per-PCAP fallback and truncation details are stored
+in dataset statistics. Adaptive K/Q is enabled by default and is required by
+the experiment launcher.
 See [native PCAP cache integration](docs/darkflow-pcap-cache.md)
 for the cache contract, supported linktypes and verification commands.
 

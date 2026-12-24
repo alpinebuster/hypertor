@@ -234,16 +234,19 @@ DATASETS="sc" \
 SHOTS="5 10 20" \
 AUGS="no_aug aug" \
 CHECKPOINT="/path/to/fuse3_mamba_pretrain.pth" \
-HYPERTOR_PYTHON="/path/to/hypertor-env/bin/python" \
-NETMAMBA_PYTHON="/path/to/netmambaplus-env/bin/python" \
+HYPERTOR_PYTHON="/path/to/hypertor-poetry-env/bin/python" \
+NETMAMBAPLUS_PYTHON="$(pyenv root)/versions/netmambaplus/bin/python" \
 bash data/exps/NetMambaPlus/run_netmambaplus_all.sh
 ```
 
 The launcher defaults `NETMAMBA_ROOT` to its own directory,
 `HYPERTOR_ROOT` to the enclosing HyperTor checkout, and `DATA_ROOT` to
 `$HYPERTOR_ROOT/data`. Override these variables only when your checkout or
-PCAP layout differs. `HYPERTOR_PYTHON` must provide HyperTor/Scapy dependencies;
-`NETMAMBA_PYTHON` must provide the official NetMambaPlus CUDA/Mamba dependencies.
+PCAP layout differs. `HYPERTOR_PYTHON` must point to the HyperTor Poetry
+environment and provides cache preparation/Scapy dependencies;
+`NETMAMBAPLUS_PYTHON` must point to the pyenv `netmambaplus` environment and
+provides the official NetMambaPlus CUDA/Mamba dependencies. `NETMAMBA_PYTHON`
+is accepted as a legacy alias by the launcher.
 
 Run `prepare_netmambaplus_tor.py` separately only when you intentionally want
 to prebuild or inspect a cache outside the launcher workflow.

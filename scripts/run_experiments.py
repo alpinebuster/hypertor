@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
+import fcntl
 import hashlib
 import json
 import math
@@ -180,16 +181,118 @@ COMPARISON_LAUNCHERS = {
     "NetMamba": "run_netmamba_byte_all.sh",
     "NetMambaPlus": "run_netmambaplus_all.sh",
 }
+SUPERVISED_METHODS = ("lexnet", "netmamba", "netmambaplus")
 
 
 def pyenv_python(environment):
-    """Return the interpreter for a named pyenv virtualenv."""
+    """Return the named pyenv virtualenv interpreter without resolving symlinks."""
+    env_names = {
+        "netmamba": ("NETMAMBA_PYTHON",),
+        "netmambaplus": ("NETMAMBAPLUS_PYTHON",),
+    }
+    for variable in env_names.get(environment, (f"{environment.upper()}_PYTHON",)):
+        override = os.environ.get(variable)
+        if override:
+            return os.path.abspath(os.path.expanduser(override))
     pyenv_root = Path(os.environ.get("PYENV_ROOT") or "~/.pyenv").expanduser()
     interpreter = pyenv_root / "versions" / environment / "bin" / "python"
     # Keep the pyenv virtualenv path itself. Path.resolve() follows pyenv's
-    # symlinks and can turn this into the base interpreter (e.g. 3.11.15),
-    # which bypasses the virtualenv and its installed packages.
+    # symlinks and can turn this into the base interpreter, bypassing packages.
     return os.path.abspath(interpreter)
+
+
+def resolve_hypertor_python(override=None):
+    """Resolve the HyperTor Poetry interpreter used by the generated commands."""
+    if override:
+        return os.path.abspath(os.path.expanduser(str(override)))
+    for variable in ("HYPERTOR_PYTHON", "LEXNET_PYTHON"):
+        if os.environ.get(variable):
+            return os.path.abspath(os.path.expanduser(os.environ[variable]))
+    try:
+        result = subprocess.run(
+            ["poetry", "-C", str(ROOT), "env", "info", "--executable"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        candidate = result.stdout.strip().splitlines()[-1]
+        if candidate:
+            return os.path.abspath(os.path.expanduser(candidate))
+    except (FileNotFoundError, subprocess.CalledProcessError, IndexError):
+        pass
+    # A dry-run remains usable on machines without Poetry installed. In that
+    # case the caller should invoke this script through `poetry run` or pass
+    # --python explicitly; the selected interpreter is recorded in the plan.
+    LOG.warning(
+        "[PYTHON ENV] Could not resolve this checkout's Poetry interpreter; "
+        "using the current interpreter %s. Invoke with `poetry run` or pass --python "
+        "if this is not the HyperTor Poetry environment.",
+        sys.executable,
+    )
+    return os.path.abspath(sys.executable)
+
+
+def gpu_pool(args):
+    """Return the physical GPU IDs used for round-robin command allocation."""
+    if args.gpu == "-1":
+        return ["-1"]
+    raw = args.gpus if args.gpus else [args.gpu]
+    values = [part.strip() for item in raw for part in str(item).split(",")]
+    if not values or any(not value.isdigit() for value in values):
+        raise ValueError("--gpus must contain nonnegative CUDA device indices")
+    if len(values) != len(set(values)):
+        raise ValueError("--gpus must not contain duplicate device indices")
+    return values
+
+
+def gpu_lock_path(args, device):
+    """Return a per-user lock shared by all generated batches for a GPU."""
+    if device is None or str(device) == "-1":
+        return None
+    cache_home = Path(
+        os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
+    ).expanduser()
+    return cache_home / "hypertor" / "gpu_locks" / f"gpu_{device}.lock"
+
+
+def command_gpu_plan(args, cells):
+    """Assign each generated process a GPU, balancing across all datasets."""
+    devices = gpu_pool(args)
+    cursor = 0
+    assigned = {}
+    available = {
+        dataset: {
+            table
+            for (table, _, _), runs in cells.items()
+            if any(run.dataset == dataset for run in runs)
+        }
+        for dataset in args.datasets
+    }
+
+    def allocate(key):
+        nonlocal cursor
+        if devices == ["-1"]:
+            assigned[key] = "-1"
+            return
+        assigned[key] = devices[cursor % len(devices)]
+        cursor += 1
+
+    for dataset in args.datasets:
+        for table in dict.fromkeys(args.tables):
+            if table in available[dataset]:
+                allocate(("ablation", dataset, table))
+        for model in COMPARISON_LAUNCHERS:
+            if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
+                assigned[("baseline", dataset, model)] = None
+            else:
+                allocate(("baseline", dataset, model))
+        if args.include_supervised:
+            for method in SUPERVISED_METHODS:
+                if args.gpu == "-1" and method in ("netmamba", "netmambaplus"):
+                    assigned[("supervised", dataset, method)] = None
+                else:
+                    allocate(("supervised", dataset, method))
+    return assigned
 
 
 def comparison_commands(args, cfg):
@@ -221,6 +324,7 @@ def comparison_commands(args, cfg):
     # paths-config entries are still emitted explicitly per dataset.
     common_label_map = next(iter(label_maps)) if len(label_maps) == 1 else ""
 
+    hypertor_python = args.python or sys.executable
     for dataset in args.datasets:
         selected_datasets = [dataset]
         if batchable:
@@ -247,7 +351,7 @@ def comparison_commands(args, cfg):
                 "SEEDS": " ".join(map(str, args.seeds)),
                 "AUGS": "no_aug" if model == "NetMamba" else "no_aug aug",
                 "CUDA_VISIBLE_DEVICES": args.gpu if args.gpu != "-1" else "",
-                "PYTHON": args.python,
+                "PYTHON": hypertor_python,
                 "SAMPLES_PER_LABEL": str(args.samples_per_label),
                 "Q_QUERY": str(args.q),
                 "ADAPTIVE_QUERY": str(int(args.adaptive_query)),
@@ -300,9 +404,13 @@ def comparison_commands(args, cfg):
                     netmambaplus_python = pyenv_python("netmambaplus")
                     aug_flags = set(AUGMENTATION_FLAGS[args.full_aug])
                     env.update(
-                        PYTHON=netmambaplus_python,
-                        HYPERTOR_PYTHON=netmambaplus_python,
-                        NETMAMBA_PYTHON=netmambaplus_python,
+                        # The cache/preparation adapter imports HyperTor and
+                        # must run in Poetry; only the upstream NetMamba+ model
+                        # process belongs in its dedicated pyenv environment.
+                        PYTHON=hypertor_python,
+                        HYPERTOR_PYTHON=hypertor_python,
+                        NETMAMBAPLUS_PYTHON=netmambaplus_python,
+                        NETMAMBA_PYTHON=netmambaplus_python,  # legacy launcher alias
                         PACKET_LIMIT="256",
                         AUG_VARIANTS=str(args.comparison_aug_variants),
                         AUG_NAGLE=str(int("--nagle" in aug_flags)),
@@ -310,7 +418,9 @@ def comparison_commands(args, cfg):
                         AUG_PACKET_LOSS=str(int("--loss" in aug_flags)),
                     )
                 else:
-                    env["PYTHON"] = pyenv_python("netmamba")
+                    netmamba_python = pyenv_python("netmamba")
+                    env["PYTHON"] = netmamba_python
+                    env["NETMAMBA_PYTHON"] = netmamba_python
             else:
                 flags += [
                     "--val-fraction",
@@ -362,25 +472,88 @@ def comparison_commands(args, cfg):
             yield scope, model, env, command
 
 
-def _invocation_for_dataset(argv, dataset, table):
-    """Keep launcher flags, selecting exactly one dataset and table."""
+def supervised_commands(args, cfg, dataset):
+    """Render one standard-supervised baseline command per method/dataset."""
+    pcap, labels, label_map, _, _ = path_for(
+        args, cfg, Run(dataset, args.k, args.seq_len)
+    )
+    hypertor_python = args.python or sys.executable
+    netmamba_python = pyenv_python("netmamba")
+    netmambaplus_python = pyenv_python("netmambaplus")
+    for method in SUPERVISED_METHODS:
+        env = {
+            "HYPERTOR_ROOT": str(ROOT),
+            "DATA_ROOT": str(args.data_root),
+            "CACHE_ROOT": str(args.cache_root),
+            "RESULT_ROOT": str(args.result_root / "supervised"),
+            "METHODS": method,
+            "DATASETS": dataset,
+            "SEEDS": " ".join(map(str, args.seeds)),
+            "DATA_PCAP_DIR": str(pcap),
+            "CLASS_LABELS": labels,
+            "LABEL_MAP": label_map,
+            "LABEL_MAP_ROOT": "",
+            # Poetry is used for HyperTor preprocessing and supervised LEXNet.
+            "HYPERTOR_PYTHON": hypertor_python,
+            "LEXNET_PYTHON": hypertor_python,
+            # The two upstream Mamba models each have their own pyenv.
+            "NETMAMBA_PYTHON": netmamba_python,
+            "NETMAMBAPLUS_PYTHON": netmambaplus_python,
+            "TRAIN_FRACTION": str(args.train_fraction),
+            "VAL_FRACTION": str(args.val_fraction),
+            "SPLIT_SEED": str(args.split_seed),
+            "SAMPLES_PER_LABEL": str(args.samples_per_label),
+            "PCAP_SAMPLING_SEED": str(args.sampling_seed),
+            "MIN_FLOW_PACKETS": str(args.drop_seq_len),
+            "PACKET_LIMIT": "256",
+            "IDLE_TIMEOUT": str(args.idle_timeout),
+            "INCLUDE_UDP": str(int(args.include_udp)),
+            "PCAP_FLOW_MODE": args.pcap_flow_mode,
+            "PCAP_DEDUPLICATE": "1",
+            "RECURSIVE": str(int(args.recursive)),
+            "FINGERPRINT": "stat",
+            "CUDA_VISIBLE_DEVICES": args.gpu if args.gpu != "-1" else "",
+            "LEXNET_DEVICE": "cpu" if args.gpu == "-1" else "cuda:0",
+        }
+        command = ["bash", str(ROOT / "data/exps/supervised/run_supervised_all.sh")]
+        yield method, env, command
+
+
+def _invocation_for_dataset(
+    argv, dataset, table, *, python=None, gpu=None, gpu_lock_file=None
+):
+    """Keep launcher flags, selecting exactly one dataset, table and GPU."""
     rewritten = []
     index = 0
     while index < len(argv):
         value = argv[index]
-        if value == "--dry-run":
+        option = value.split("=", 1)[0]
+        if value in ("--dry-run", "--include-supervised"):
             index += 1
             continue
-        if value.split("=", 1)[0] in ("--datasets", "--tables"):
+        if option in ("--datasets", "--tables", "--gpus", "--gpu-lock-file") or (
+            option == "--gpu" and gpu is not None
+        ) or (option == "--python" and python is not None):
             index += 1
-            while index < len(argv) and not argv[index].startswith("-"):
+            if "=" not in value and option not in ("--gpu", "--python"):
+                while index < len(argv) and not argv[index].startswith("-"):
+                    index += 1
+            elif "=" not in value:
                 index += 1
             continue
         rewritten.append(value)
         index += 1
 
     rewritten.extend(("--tables", table, "--datasets", dataset))
-    return [sys.executable, str(Path(__file__).resolve()), *rewritten]
+    if gpu is not None:
+        rewritten.extend(("--gpu", str(gpu)))
+    if gpu_lock_file is not None:
+        rewritten.extend(("--gpu-lock-file", str(gpu_lock_file)))
+    if python is not None:
+        rewritten.extend(("--python", str(python)))
+    if "--adaptive-query" not in rewritten and "--no-adaptive-query" not in rewritten:
+        rewritten.append("--adaptive-query")
+    return [python or sys.executable, str(Path(__file__).resolve()), *rewritten]
 
 
 def _dataset_command_file(path, dataset):
@@ -553,6 +726,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
 
     batch_id = path.name.removesuffix(".commands.txt")
     cells = plan(args)
+    gpu_assignments = command_gpu_plan(args, cells)
     generated_paths = []
     for dataset in args.datasets:
         dataset_path = _dataset_command_file(path, dataset)
@@ -569,13 +743,21 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             "# Every enabled experiment is started with nohup in the background.",
             "# Check the per-job .log and .pid files under LOG_DIR.",
             "# Partial CSV/TeX reports are isolated under LOG_DIR/reports/.",
-            "# Jobs in this file start concurrently; ensure the selected GPU has sufficient memory.",
-            f"cd -- {shlex.quote(str(Path.cwd()))}",
+            "# GPU IDs are allocated round-robin across all generated dataset files.",
+            "# Commands sharing a physical GPU wait on a common flock; at most one GPU job runs per device.",
+            f"# HyperTor/LEXNet Poetry interpreter: {args.python}",
+            f"# NetMamba pyenv interpreter: {pyenv_python('netmamba')}",
+            f"# NetMambaPlus pyenv interpreter: {pyenv_python('netmambaplus')}",
+            f"cd -- {shlex.quote(str(ROOT))}",
             f"LOG_DIR={shlex.quote(str(log_root))}",
             'mkdir -p "$LOG_DIR"',
             "",
             "# Ablation experiments (with manifests and collection)",
         ]
+        lock_devices = gpu_pool(args)
+        if lock_devices != ["-1"]:
+            lock_root = gpu_lock_path(args, lock_devices[0]).parent
+            lines.append(f"mkdir -p {shlex.quote(str(lock_root))}")
 
         # Some manuscript tables are defined only for SC or SafeSurf2025.
         # Do not start commands that would fail with an empty experiment plan.
@@ -585,7 +767,16 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             if any(run.dataset == dataset for run in runs)
         }
         for table in dict.fromkeys(args.tables):
-            ablation_command = _invocation_for_dataset(argv, dataset, table)
+            assigned_gpu = gpu_assignments.get(("ablation", dataset, table), args.gpu)
+            lock_file = gpu_lock_path(args, assigned_gpu)
+            ablation_command = _invocation_for_dataset(
+                argv,
+                dataset,
+                table,
+                python=args.python,
+                gpu=assigned_gpu,
+                gpu_lock_file=lock_file,
+            )
             if not any(
                 value == "--pcap-flow-mode" or value.startswith("--pcap-flow-mode=")
                 for value in argv
@@ -604,13 +795,32 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
 
         lines.append("# Comparison experiments")
         for model, env, cmd in runs_by_dataset.get(dataset, []):
+            env = dict(env)
+            assigned_gpu = gpu_assignments.get(("baseline", dataset, model))
+            env["CUDA_VISIBLE_DEVICES"] = (
+                assigned_gpu if assigned_gpu is not None and assigned_gpu != "-1" else ""
+            )
+            lock_file = gpu_lock_path(args, assigned_gpu)
+            if lock_file is not None:
+                env["GPU_LOCK_FILE"] = str(lock_file)
             # Use env(1) so nohup receives a real executable; shell assignment
             # prefixes cannot be placed directly after nohup.
             env_command = [
                 "env",
                 *(f"{name}={value}" for name, value in env.items()),
-                *cmd,
             ]
+            if lock_file is not None:
+                env_command.extend(
+                    [
+                        "bash",
+                        "-c",
+                        'flock -x "$GPU_LOCK_FILE" "$@"',
+                        "gpu-lock",
+                        *cmd,
+                    ]
+                )
+            else:
+                env_command.extend(cmd)
             if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
                 lines.append(
                     f"# {model} requires CUDA and is disabled in this CPU plan."
@@ -619,6 +829,42 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
                 lines.append("")
                 continue
             _append_background_job(lines, model, env_command)
+
+        if args.include_supervised:
+            lines.append("# Standard supervised baselines (not few-shot/adaptive-KQ experiments)")
+            for method, env, cmd in supervised_commands(args, cfg, dataset):
+                assigned_gpu = gpu_assignments.get(("supervised", dataset, method))
+                env = dict(env)
+                env["CUDA_VISIBLE_DEVICES"] = (
+                    assigned_gpu if assigned_gpu is not None and assigned_gpu != "-1" else ""
+                )
+                if assigned_gpu is None:
+                    lines.append(
+                        f"# {method} requires CUDA and is disabled in this CPU plan."
+                    )
+                    lines.append("# " + shlex.join(["nohup", "env", *(f"{k}={v}" for k, v in env.items()), *cmd]))
+                    lines.append("")
+                    continue
+                lock_file = gpu_lock_path(args, assigned_gpu)
+                if lock_file is not None:
+                    env["GPU_LOCK_FILE"] = str(lock_file)
+                env_command = [
+                    "env",
+                    *(f"{name}={value}" for name, value in env.items()),
+                ]
+                if lock_file is not None:
+                    env_command.extend(
+                        [
+                            "bash",
+                            "-c",
+                            'flock -x "$GPU_LOCK_FILE" "$@"',
+                            "gpu-lock",
+                            *cmd,
+                        ]
+                    )
+                else:
+                    env_command.extend(cmd)
+                _append_background_job(lines, f"supervised_{method}", env_command)
 
         lines.extend(
             [
@@ -636,15 +882,31 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
     manifest = [
         "# Generated per-dataset background command files.",
         "# Run one file with: bash <file>",
-        "# Each file starts its jobs concurrently; avoid launching multiple dataset files",
-        "# simultaneously on a single GPU unless resources permit.",
+        "# Each file starts its jobs concurrently; GPU assignments are balanced globally.",
+        "# Avoid running too many memory-heavy jobs simultaneously on the same GPU.",
         "",
     ]
     manifest.extend(str(item) for item in generated_paths)
+    collect_argv = []
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        option = value.split("=", 1)[0]
+        if value in ("--dry-run", "--include-supervised"):
+            index += 1
+            continue
+        if option == "--gpus":
+            index += 1
+            if "=" not in value:
+                while index < len(argv) and not argv[index].startswith("-"):
+                    index += 1
+            continue
+        collect_argv.append(value)
+        index += 1
     collect_command = [
-        sys.executable,
+        args.python or sys.executable,
         str(Path(__file__).resolve()),
-        *(value for value in argv if value != "--dry-run"),
+        *collect_argv,
         "--collect-only",
     ]
     manifest.extend(
@@ -661,6 +923,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
 def save_experiment_matrix(path, args, cells, jobs, command_files):
     """Write an auditable per-run matrix for native, baseline and blocked jobs."""
     command_by_dataset = dict(zip(args.datasets, command_files))
+    gpu_assignments = command_gpu_plan(args, cells)
     records = []
 
     for (table, row, column), runs in cells.items():
@@ -686,6 +949,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                     "reason": "",
                     "run_dir": str(output),
                     "command_file": str(command_by_dataset.get(run.dataset, "")),
+                    "gpu": gpu_assignments.get(("ablation", run.dataset, table)),
                     "reuse_efficiency": False,
                 }
             )
@@ -726,6 +990,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                                     )
                                 ),
                                 "command_file": command_file,
+                                "gpu": gpu_assignments.get(("baseline", dataset, model)),
                                 "reuse_efficiency": (
                                     model in ("ProtoNet", "MAML", "MetaRockETC")
                                     and shot == EFFICIENCY_SHOT
@@ -759,6 +1024,36 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                         "reason": COMPARISON_UNAVAILABLE["HyperTransformer"],
                         "run_dir": "",
                         "command_file": command_file,
+                        "gpu": None,
+                        "reuse_efficiency": False,
+                    }
+                )
+
+        if args.include_supervised:
+            for method in SUPERVISED_METHODS:
+                gpu = gpu_assignments.get(("supervised", dataset, method))
+                status = "disabled" if gpu is None else "scheduled"
+                records.append(
+                    {
+                        "kind": "supervised_baseline",
+                        "table": "supervised",
+                        "row": method,
+                        "column": dataset,
+                        "dataset": dataset,
+                        "model": method,
+                        "k": None,
+                        "seq_len": args.seq_len,
+                        "aug": "none",
+                        "vp": "none",
+                        "aux": "",
+                        "u": 0,
+                        "profile": False,
+                        "seed": " ".join(map(str, args.seeds)),
+                        "status": status,
+                        "reason": "This supervised baseline requires CUDA." if status == "disabled" else "",
+                        "run_dir": str(args.result_root / "supervised" / dataset / method),
+                        "command_file": command_file,
+                        "gpu": gpu,
                         "reuse_efficiency": False,
                     }
                 )
@@ -779,7 +1074,18 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
     metadata = {
         "protocol": {
             "pcap_backend": "darkflow",
+            "pcap_fallback_backend": "scapy",
             "pcap_flow_mode": args.pcap_flow_mode,
+            "pcap_idle_timeout": args.idle_timeout,
+            "drop_seq_len": args.drop_seq_len,
+            "include_udp": args.include_udp,
+            "adaptive_kq": args.adaptive_query,
+            "hypertor_python": args.python,
+            "netmamba_python": pyenv_python("netmamba"),
+            "netmambaplus_python": pyenv_python("netmambaplus"),
+            "gpu_pool": gpu_pool(args),
+            "gpu_allocation": "round_robin_across_all_dataset_table_and_baseline_commands",
+            "include_supervised": args.include_supervised,
             "comparison_pcap_policies": {
                 model: {
                     "pcap_backend": "scapy" if model == "NetMamba" else "darkflow",
@@ -858,6 +1164,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
         "reason",
         "run_dir",
         "command_file",
+        "gpu",
         "reuse_efficiency",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as stream:
@@ -1252,6 +1559,7 @@ def base_flags(args, config, run):
         "--newold_flows=1",
         "--num_flows=1",
         "--pcap_backend=darkflow",
+        "--pcap_fallback_backend=scapy",
         f"--pcap_flow_mode={args.pcap_flow_mode}",
         f"--pcap_idle_timeout={args.idle_timeout}",
         "--pcap_packet_limit=256",
@@ -1358,9 +1666,10 @@ def job(args, cfg, run, version):
         / f"{run.k}shot_T{run.t}_{run.aug}_{run.vp}_U{run.u}_{tag}"
     )
     flags += [f"--train_log_dir={out}"]
-    train = [args.python, "-m", "hypertor.train", *flags]
+    python = args.python or sys.executable
+    train = [python, "-m", "hypertor.train", *flags]
     evaluate = [
-        args.python,
+        python,
         "-m",
         "hypertor.evaluate",
         *flags,
@@ -1444,7 +1753,7 @@ def _execute_locked(args, cfg, run, spec):
         "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "cwd": str(ROOT),
         "host": socket.gethostname(),
-        "python": sys.executable,
+        "python": train[0],
         "python_version": platform.python_version(),
         "platform": platform.platform(),
         "cuda_visible_devices": env.get("CUDA_VISIBLE_DEVICES", ""),
@@ -1778,8 +2087,39 @@ def parser():
         help="Directory for the timestamped launcher log and concise command plan",
     )
     p.add_argument("--paths-config", type=Path)
-    p.add_argument("--python", default=sys.executable)
+    p.add_argument(
+        "--python",
+        default=None,
+        help=(
+            "HyperTor/Poetry interpreter. Defaults to `poetry env info --executable` "
+            "for this checkout, then the current interpreter if Poetry is unavailable."
+        ),
+    )
     p.add_argument("--gpu", default="0", help="One CUDA device; -1 for CPU smoke runs")
+    p.add_argument(
+        "--gpu-lock-file",
+        type=Path,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    p.add_argument(
+        "--gpus",
+        nargs="+",
+        default=None,
+        help=(
+            "Physical GPU IDs for dry-run command generation, allocated round-robin "
+            "across all dataset/table/baseline processes (e.g. --gpus 0 1). "
+            "Overrides the single --gpu value in generated scripts."
+        ),
+    )
+    p.add_argument(
+        "--include-supervised",
+        action="store_true",
+        help=(
+            "Also generate one supervised LEXNet, NetMamba and NetMambaPlus "
+            "command per dataset with their method-specific Python environments."
+        ),
+    )
     p.add_argument(
         "--n-way",
         type=int,
@@ -1887,6 +2227,22 @@ def main():
     args = p.parse_args()
     if args.gpu != "-1" and not args.gpu.isdigit():
         p.error("Use a single GPU index or -1")
+    if args.gpu == "-1" and args.gpus:
+        p.error("Use --gpu -1 for CPU runs; do not combine it with --gpus")
+    if args.gpu == "-1" and args.gpu_lock_file is not None:
+        p.error("--gpu-lock-file is only valid for CUDA runs")
+    if args.gpus and not (args.dry_run or args.collect_only):
+        p.error("--gpus is for --dry-run command allocation; direct runs use --gpu")
+    if args.include_supervised and not args.dry_run:
+        p.error("--include-supervised is a dry-run command-generation option")
+    try:
+        gpu_pool(args)
+    except ValueError as exc:
+        p.error(str(exc))
+    if not args.adaptive_query:
+        p.error(
+            "These experiments require adaptive K/Q. Do not use --no-adaptive-query."
+        )
     if args.height != 3:
         p.error(
             "HyperTor input height is fixed at 3: "
@@ -1920,6 +2276,8 @@ def main():
         p.error("Seeds must be unique and nonnegative")
     for name in ("data_root", "cache_root", "result_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
+
+    args.python = resolve_hypertor_python(args.python)
 
     if args.report_root is not None:
         args.report_root = args.report_root.expanduser().resolve()
@@ -1960,11 +2318,22 @@ def main():
                 print(f"[DRY-RUN] dataset commands: {command_file}", flush=True)
             return
 
+        gpu_lock_handle = None
         try:
+            if args.gpu_lock_file is not None and not args.collect_only:
+                lock_path = args.gpu_lock_file.expanduser()
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                gpu_lock_handle = lock_path.open("a")
+                print(f"[GPU QUEUE] waiting for {lock_path}", flush=True)
+                fcntl.flock(gpu_lock_handle.fileno(), fcntl.LOCK_EX)
+                print(f"[GPU QUEUE] acquired {lock_path}", flush=True)
             if not args.collect_only:
                 for run, spec in jobs.items():
                     execute(args, cfg, run, spec)
         finally:
+            if gpu_lock_handle is not None:
+                fcntl.flock(gpu_lock_handle.fileno(), fcntl.LOCK_UN)
+                gpu_lock_handle.close()
             collect(args, cells, jobs)
     finally:
         stop_batch_logging(log_context)
