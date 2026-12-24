@@ -78,8 +78,12 @@ Install it into the **same Python environment** that runs training/evaluation:
 
 ```sh
 git submodule update --init data/darkflow
+# pyenv activate netmambaplus
+# PYTHON="$(pyenv root)/versions/netmambaplus/bin/python" ./scripts/install_darkflow_binding.sh
 poetry install
+source $(poetry env -p)/bin/activate
 ./scripts/install_darkflow_binding.sh
+
 poetry run python -c 'import darkflow_native as d; print(d.API_VERSION, d.FEATURE_NAMES)'
 ```
 
