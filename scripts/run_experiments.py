@@ -114,11 +114,16 @@ def start_batch_logging(args):
         tail = f"_{suffix}" if suffix else ""
         log_path = args.log_root / f"run_experiments_{stamp}{tail}.log"
         command_path = args.log_root / f"run_experiments_{stamp}{tail}.commands.txt"
-        if not log_path.exists() and not command_path.exists():
+        if command_path.exists():
+            suffix += 1
+            continue
+        try:
+            handle = log_path.open("x", encoding="utf-8", buffering=1)
+        except FileExistsError:
+            suffix += 1
+        else:
             break
-        suffix += 1
 
-    handle = log_path.open("a", encoding="utf-8", buffering=1)
     old_stdout, old_stderr = sys.stdout, sys.stderr
     sys.stdout = Tee(old_stdout, handle)
     sys.stderr = Tee(old_stderr, handle)
@@ -357,32 +362,24 @@ def comparison_commands(args, cfg):
             yield scope, model, env, command
 
 
-def _invocation_for_dataset(argv, dataset):
-    """Copy the current launcher arguments, replacing --datasets with one dataset."""
+def _invocation_for_dataset(argv, dataset, table):
+    """Keep launcher flags, selecting exactly one dataset and table."""
     rewritten = []
-    found_datasets = False
     index = 0
     while index < len(argv):
         value = argv[index]
         if value == "--dry-run":
             index += 1
             continue
-        if value == "--datasets":
-            found_datasets = True
-            rewritten.extend(("--datasets", dataset))
+        if value.split("=", 1)[0] in ("--datasets", "--tables"):
             index += 1
             while index < len(argv) and not argv[index].startswith("-"):
                 index += 1
             continue
-        if value.startswith("--datasets="):
-            found_datasets = True
-            rewritten.append(f"--datasets={dataset}")
-        else:
-            rewritten.append(value)
+        rewritten.append(value)
         index += 1
 
-    if not found_datasets:
-        rewritten.extend(("--datasets", dataset))
+    rewritten.extend(("--tables", table, "--datasets", dataset))
     return [sys.executable, str(Path(__file__).resolve()), *rewritten]
 
 
@@ -555,6 +552,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
         runs_by_dataset.setdefault(scope, []).append((model, env, cmd))
 
     batch_id = path.name.removesuffix(".commands.txt")
+    cells = plan(args)
     generated_paths = []
     for dataset in args.datasets:
         dataset_path = _dataset_command_file(path, dataset)
@@ -570,6 +568,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             "# Unlabeled ablation runs set --max_prob_remove_unlabeled=0.7.",
             "# Every enabled experiment is started with nohup in the background.",
             "# Check the per-job .log and .pid files under LOG_DIR.",
+            "# Partial CSV/TeX reports are isolated under LOG_DIR/reports/.",
             "# Jobs in this file start concurrently; ensure the selected GPU has sufficient memory.",
             f"cd -- {shlex.quote(str(Path.cwd()))}",
             f"LOG_DIR={shlex.quote(str(log_root))}",
@@ -578,13 +577,30 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             "# Ablation experiments (with manifests and collection)",
         ]
 
-        ablation_command = _invocation_for_dataset(argv, dataset)
-        if not any(
-            value == "--pcap-flow-mode" or value.startswith("--pcap-flow-mode=")
-            for value in argv
-        ):
-            ablation_command.extend(("--pcap-flow-mode", args.pcap_flow_mode))
-        _append_background_job(lines, "ablation", ablation_command)
+        # Some manuscript tables are defined only for SC or SafeSurf2025.
+        # Do not start commands that would fail with an empty experiment plan.
+        available = {
+            table
+            for (table, _, _), runs in cells.items()
+            if any(run.dataset == dataset for run in runs)
+        }
+        for table in dict.fromkeys(args.tables):
+            ablation_command = _invocation_for_dataset(argv, dataset, table)
+            if not any(
+                value == "--pcap-flow-mode" or value.startswith("--pcap-flow-mode=")
+                for value in argv
+            ):
+                ablation_command.extend(("--pcap-flow-mode", args.pcap_flow_mode))
+            # Keep checkpoint identity shared, but isolate partial CSV/TeX reports.
+            ablation_command.extend(("--report-root", str(log_root / "reports" / table)))
+            if table not in available:
+                lines.append(f"# {table}: no experiments for {dataset}; not launched.")
+                lines.append(
+                    f'# nohup {shlex.join(ablation_command)} > "$LOG_DIR/ablation_{table}.log" 2>&1 &'
+                )
+                lines.append("")
+                continue
+            _append_background_job(lines, f"ablation_{table}", ablation_command)
 
         lines.append("# Comparison experiments")
         for model, env, cmd in runs_by_dataset.get(dataset, []):
@@ -625,6 +641,19 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
         "",
     ]
     manifest.extend(str(item) for item in generated_paths)
+    collect_command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *(value for value in argv if value != "--dry-run"),
+        "--collect-only",
+    ]
+    manifest.extend(
+        [
+            "",
+            "# After all jobs finish, collect the combined CSV and TeX reports:",
+            "# " + shlex.join(collect_command),
+        ]
+    )
     path.write_text("\n".join(manifest) + "\n", encoding="utf-8")
     return generated_paths
 
@@ -1375,6 +1404,18 @@ def read_result(out, manifest):
 
 
 def execute(args, cfg, run, spec):
+    # Tables can share an identical Run. Serialize that run across launchers,
+    # then recheck its result after acquiring the lock instead of retraining it.
+    import fcntl
+
+    out = spec[0]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.with_name(f".{out.name}.lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        _execute_locked(args, cfg, run, spec)
+
+
+def _execute_locked(args, cfg, run, spec):
     out, manifest, train, evaluate = spec
     if read_result(out, manifest) is not None:
         print(f"[DONE] {out}", flush=True)
@@ -1436,7 +1477,8 @@ def execute(args, cfg, run, spec):
 
 
 def collect(args, cells, jobs):
-    args.result_root.mkdir(parents=True, exist_ok=True)
+    report_root = args.report_root or args.result_root
+    report_root.mkdir(parents=True, exist_ok=True)
     rows, values = [], {}
     for key, runs in cells.items():
         results = []
@@ -1470,7 +1512,7 @@ def collect(args, cells, jobs):
     comparison_values, comparison_rows = collect_comparison_results(args)
     rows.extend(comparison_rows)
     fields = list(dict.fromkeys(k for row in rows for k in row))
-    with (args.result_root / "results.csv").open(
+    with (report_root / "results.csv").open(
         "w", newline="", encoding="utf-8"
     ) as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -1708,12 +1750,12 @@ def collect(args, cells, jobs):
         "lcccccc",
     )
     for name in args.tables:
-        (args.result_root / f"{name}.tex").write_text(tex[name], encoding="utf-8")
+        (report_root / f"{name}.tex").write_text(tex[name], encoding="utf-8")
     baseline_complete = sum(row["status"] == "complete" for row in comparison_rows)
     print(
         f"[COLLECT] {len(values)}/{len(cells)} HyperTor table cells complete; "
         f"{baseline_complete}/{len(comparison_rows)} baseline runs collected: "
-        f"{args.result_root}",
+        f"{report_root}",
         flush=True,
     )
 
@@ -1725,6 +1767,11 @@ def parser():
     p.add_argument("--data-root", type=Path, default=ROOT / "data")
     p.add_argument("--cache-root", type=Path, default=ROOT / "data")
     p.add_argument("--result-root", type=Path, default=ROOT / "results/ablation")
+    p.add_argument(
+        "--report-root",
+        type=Path,
+        help="Optional separate CSV/TeX output directory; checkpoints stay in --result-root.",
+    )
     p.add_argument(
         "--log-root",
         type=Path,
@@ -1874,6 +1921,8 @@ def main():
     for name in ("data_root", "cache_root", "result_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
 
+    if args.report_root is not None:
+        args.report_root = args.report_root.expanduser().resolve()
     args.log_root = (
         args.log_root.expanduser().resolve()
         if args.log_root

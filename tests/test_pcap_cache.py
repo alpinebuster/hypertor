@@ -612,7 +612,11 @@ def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
         pcap_path=str(root),
         cache_path=str(tmp_path / "cache"),
         tcp_aug_config=TCPAugmentationConfig(target_seq_len=30, drop_seq_len=4),
-        pcap_options={"flow_mode": "legacy", "include_udp": False},
+        pcap_options={
+            "parser_backend": "scapy",
+            "flow_mode": "legacy",
+            "include_udp": False,
+        },
         num_samples_per_label=0,
         shuffle_labels_seed=0,
     )

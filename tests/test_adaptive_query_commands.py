@@ -225,6 +225,118 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
     assert all(row["status"] == "blocked" for row in blocked)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [[], ["--tables", *launcher.TABLES], ["--tables=main"]],
+)
+def test_split_table_invocation_retains_other_flags(argv):
+    argv = [
+        *argv, "--datasets=sc", "--gpu", "1", "--q", "15",
+        "--comparison-shots", "5", "10", "20", "--dry-run",
+    ]
+    launcher.parser().parse_args(argv)
+    for table in launcher.TABLES:
+        command = launcher._invocation_for_dataset(argv, "sc", table)
+        parsed = launcher.parser().parse_args(command[2:])
+        assert parsed.tables == [table]
+        assert parsed.datasets == ["sc"]
+        assert parsed.gpu == "1" and parsed.q == 15
+        assert parsed.comparison_shots == [5, 10, 20]
+        assert not parsed.dry_run
+
+
+def test_dry_run_splits_every_table_and_isolates_reports(tmp_path):
+    argv = [
+        "--tables", *launcher.TABLES,
+        "--datasets", *launcher.DATASETS,
+        "--gpu", "1", "--q", "15", "--adaptive-query",
+        "--comparison-shots", "5", "10", "20",
+        "--result-root", str(tmp_path), "--dry-run",
+    ]
+    subprocess.run(
+        [sys.executable, str(launcher.ROOT / "scripts/run_experiments.py"), *argv],
+        check=True, capture_output=True,
+    )
+    base = {"main", "tcpaug", "vp", "vp_context"}
+    expected = {
+        "cicdarknet": base,
+        "tcub": base,
+        "safesurf2025": base | {"seqlen"},
+        "sc": base | {"component", "cost", "efficiency", "auxiliary"},
+    }
+    reports = set()
+    for dataset in launcher.DATASETS:
+        (path,) = (tmp_path / "_logs").glob(f"*_{dataset}.commands.txt")
+        subprocess.run(["bash", "-n", str(path)], check=True)
+        text = path.read_text()
+        launched = set()
+        represented = []
+        for line in text.splitlines():
+            if "scripts/run_experiments.py" not in line or "nohup " not in line:
+                continue
+            active = line.startswith("nohup ")
+            command = shlex.split(line.removeprefix("# ").split(' > ', 1)[0])
+            args = launcher.parser().parse_args(command[3:])
+            assert len(args.tables) == 1 and args.datasets == [dataset]
+            table = args.tables[0]
+            represented.append(table)
+            assert args.result_root == tmp_path and args.report_root not in reports
+            reports.add(args.report_root)
+            assert args.gpu == "1" and args.q == 15 and args.adaptive_query
+            assert args.comparison_shots == [5, 10, 20]
+            assert args.pcap_flow_mode == "darkflow" and not args.dry_run
+            assert f'"$LOG_DIR/ablation_{table}.log"' in line
+            if active:
+                launched.add(table)
+                assert f'"$LOG_DIR/ablation_{table}.pid"' in text
+        assert represented == list(launcher.TABLES)
+        assert launched == expected[dataset]
+        assert sum(line.startswith("nohup env ") for line in text.splitlines()) == len(launcher.COMPARISON_LAUNCHERS)
+    assert not (tmp_path / "runs").exists()
+    (manifest,) = [path for path in (tmp_path / "_logs").glob("*.commands.txt")
+                   if not any(path.name.endswith(f"_{d}.commands.txt") for d in launcher.DATASETS)]
+    assert "--collect-only" in manifest.read_text()
+
+
+def test_collect_can_write_independent_reports(tmp_path):
+    args = launcher.parser().parse_args([
+        "--tables", "tcpaug", "--datasets", "cicdarknet",
+        "--result-root", str(tmp_path / "shared"),
+        "--report-root", str(tmp_path / "report"),
+    ])
+    launcher.collect(args, {}, {})
+    assert (args.report_root / "results.csv").is_file()
+    assert (args.report_root / "tcpaug.tex").is_file()
+    assert not (args.result_root / "results.csv").exists()
+
+
+def test_shared_run_is_locked_before_checking_existing_result(tmp_path, monkeypatch):
+    import fcntl
+
+    out = tmp_path / "shared-run"
+    manifest = {"run": "same"}
+    spec = (out, manifest, [], [])
+    calls = []
+
+    def read_result(path, actual_manifest):
+        assert path == out and actual_manifest == manifest
+        # A second file descriptor cannot acquire the lock while execute()
+        # is inside its critical section, even in the same process.
+        with out.with_name(f".{out.name}.lock").open("a") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        calls.append(path)
+        return {"accuracy": 1.0}
+
+    monkeypatch.setattr(launcher, "read_result", read_result)
+    launcher.execute(None, None, None, spec)
+    launcher.execute(None, None, None, spec)
+    assert calls == [out, out]
+    assert not out.exists()  # Complete shared runs are not retrained.
+    with out.with_name(f".{out.name}.lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
     assert args.samples_per_label == 0
