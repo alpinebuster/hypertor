@@ -113,7 +113,7 @@ case "$RECURSIVE" in
   1) include_udp_args+=(--recursive);;
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
-case "$PCAP_FLOW_MODE" in cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
+case "$PCAP_FLOW_MODE" in darkflow|cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
 split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_flow_disjoint_support_query_val_v6"

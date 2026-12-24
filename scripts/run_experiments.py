@@ -249,7 +249,7 @@ def comparison_commands(args, cfg):
                 "TRAIN_FRACTION": str(args.train_fraction),
                 "SPLIT_SEED": str(args.split_seed),
                 "INCLUDE_UDP": str(int(args.include_udp)),
-                "PCAP_FLOW_MODE": "cicflowmeter",
+                "PCAP_FLOW_MODE": args.pcap_flow_mode,
                 "PCAP_DEDUPLICATE": "1",
                 "IDLE_TIMEOUT": str(args.idle_timeout),
                 "RECURSIVE": str(int(args.recursive)),
@@ -406,7 +406,7 @@ def comparison_split_tag(args, model):
 
     tag = (
         f"samples{args.samples_per_label}_train{train}_split{args.split_seed}"
-        f"_flowcicflowmeter_idle{idle}_udp{int(args.include_udp)}"
+        f"_flow{args.pcap_flow_mode}_idle{idle}_udp{int(args.include_udp)}"
         f"_dedup1_{protocol_suffix}"
     )
     if args.q != 15:
@@ -571,6 +571,11 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
         ]
 
         ablation_command = _invocation_for_dataset(argv, dataset)
+        if not any(
+            value == "--pcap-flow-mode" or value.startswith("--pcap-flow-mode=")
+            for value in argv
+        ):
+            ablation_command.extend(("--pcap-flow-mode", args.pcap_flow_mode))
         _append_background_job(lines, "ablation", ablation_command)
 
         lines.append("# Comparison experiments")
@@ -736,6 +741,8 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
     csv_path = path.with_name(f"{stem}.experiment_matrix.csv")
     metadata = {
         "protocol": {
+            "pcap_backend": "darkflow",
+            "pcap_flow_mode": args.pcap_flow_mode,
             "train_fraction": args.train_fraction,
             "validation_fraction_of_outer_train": args.val_fraction,
             "effective_split": [
@@ -1200,7 +1207,8 @@ def base_flags(args, config, run):
         f"--samples_per_label={args.samples_per_label}",
         "--newold_flows=1",
         "--num_flows=1",
-        "--pcap_flow_mode=cicflowmeter",
+        "--pcap_backend=darkflow",
+        f"--pcap_flow_mode={args.pcap_flow_mode}",
         f"--pcap_idle_timeout={args.idle_timeout}",
         "--pcap_packet_limit=256",
         "--pcap_deduplicate=true",
@@ -1798,6 +1806,12 @@ def parser():
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--include-udp", action=argparse.BooleanOptionalAction, default=True
+    )
+    p.add_argument(
+        "--pcap-flow-mode",
+        choices=("darkflow", "cicflowmeter", "legacy"),
+        default="darkflow",
+        help="Flow partitioning for HyperTor and comparison jobs (default: native DarkFlow).",
     )
     p.add_argument("--idle-timeout", type=float, default=240.0)
     mode = p.add_mutually_exclusive_group()

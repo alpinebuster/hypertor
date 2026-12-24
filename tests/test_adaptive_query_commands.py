@@ -159,9 +159,11 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         assert len(ablation_lines) == 1
         assert "--gpu 1" in ablation_lines[0]
         assert "--adaptive-query" in ablation_lines[0]
+        assert "--pcap-flow-mode darkflow" in ablation_lines[0]
         comparison_lines = [line for line in launch_lines if "bash " in line]
         assert len(comparison_lines) == len(launcher.COMPARISON_LAUNCHERS)
         assert all("ADAPTIVE_QUERY=1" in line for line in comparison_lines)
+        assert all("PCAP_FLOW_MODE=darkflow" in line for line in comparison_lines)
         assert all("SAMPLES_PER_LABEL=0" in line for line in comparison_lines)
         assert all("CUDA_VISIBLE_DEVICES=1" in line for line in comparison_lines)
         assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
@@ -176,6 +178,8 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
     matrix_paths = list(log_root.glob("*.experiment_matrix.json"))
     assert len(matrix_paths) == 1
     matrix = json.loads(matrix_paths[0].read_text())
+    assert matrix["protocol"]["pcap_backend"] == "darkflow"
+    assert matrix["protocol"]["pcap_flow_mode"] == "darkflow"
     assert matrix["protocol"]["effective_split"] == [0.72, 0.08, 0.2]
     assert matrix["protocol"]["comparison_shots"] == [5, 10]
     assert matrix["protocol"]["training_seeds"] == [2026, 2027, 2028, 2029, 2030]
@@ -200,7 +204,7 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         and row["seed"] == 2026
     )
     assert baseline_example["run_dir"].endswith(
-        "sc/5shot/no_aug/samples0_train0p8_split2026_flowcicflowmeter_"
+        "sc/5shot/no_aug/samples0_train0p8_split2026_flowdarkflow_"
         "idle240p0_udp1_dedup1_clean_support_query_val_v6_"
         "adaptivekq15_samples0/seed2026"
     )
@@ -217,6 +221,7 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
     assert args.samples_per_label == 0
     assert args.adaptive_query is True
+    assert args.pcap_flow_mode == "darkflow"
     assert args.train_fraction == 0.8
     assert args.val_fraction == 0.1
     assert args.simulation_samples == 0
@@ -228,6 +233,27 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
         ["--datasets", "sc", "--dry-run", "--no-adaptive-query"]
     )
     assert fixed.adaptive_query is False
+
+
+@pytest.mark.parametrize("mode", ["darkflow", "cicflowmeter", "legacy"])
+def test_experiment_pcap_mode_forwarded_and_isolated(mode):
+    argv = ["--datasets", "sc", "--dry-run"]
+    if mode != "darkflow":
+        argv += ["--pcap-flow-mode", mode]
+    args = launcher.parser().parse_args(argv)
+    run = launcher.Run("sc", 5, 32)
+    out, manifest, train, evaluate = launcher.job(args, {}, run, "test")
+    for command in (train, evaluate):
+        assert "--pcap_backend=darkflow" in command
+        assert [flag for flag in command if flag.startswith("--pcap_flow_mode=")] == [
+            f"--pcap_flow_mode={mode}"
+        ]
+    for _, model, env, _ in launcher.comparison_commands(args, {}):
+        assert env["PCAP_FLOW_MODE"] == mode
+        assert f"_flow{mode}_" in launcher.comparison_split_tag(args, model)
+    if mode != "darkflow":
+        native = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
+        assert out != launcher.job(native, {}, run, "test")[0]
 
 
 def test_plan_covers_paper_experiment_families_and_auxiliary_controls():
@@ -444,6 +470,8 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
     expected_jobs = 1 if model == "NetMamba" else (4 if model == "NetMambaPlus" else 2)
     assert len(jobs) == expected_jobs
     for job in jobs:
+        if model != "NetMambaPlus":
+            assert job[job.index("--pcap-flow-mode") + 1] == "darkflow"
         assert "--adaptive-query" in job
         assert job[job.index("--q-query") + 1] == "15"
         assert job[job.index("--k-shot") + 1] == "5"
@@ -457,6 +485,7 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
             "--k-shot" in call
             and "--adaptive-query" in call
             and "--recursive" in call
+            and call[call.index("--pcap-flow-mode") + 1] == "darkflow"
             and call[call.index("--samples-per-label") + 1] == "0"
             for call in preparations
         )
