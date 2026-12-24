@@ -395,3 +395,96 @@ def test_real_native_flow_matches_cli(tmp_path):
         expected = sorted(np.asarray([ast.literal_eval(row[name]) for name in pc.FEATURE_NAMES], dtype="<f8").tobytes() for row in rows)
     flows, _ = _collect_native_flows(module.FlowReader(str(source)))
     assert sorted(f[6] for f in flows) == expected
+
+
+def test_native_flow_truncated_tail_metadata_without_compiler(tmp_path, monkeypatch, caplog):
+    raw = np.zeros((15, 1), dtype="<f8")
+    indices = np.asarray([0], dtype="<u8").tobytes()
+    flow = (0, 6, 1, 100, 100, "Exporter Shutdown", raw.tobytes(), bytes([40]), indices)
+
+    class Reader:
+        truncated_tail_offset = 94
+
+        def read_batch(self):
+            return [flow], (1, 1, 100_000, 100_000, 0, 0), True
+
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: Reader())
+    source = tmp_path / "chat.pcap"
+    source.write_bytes(b"fake capture")
+    options = pc.PcapOptions(flow_mode="darkflow")
+    inventory = {"path": source.name, **pc._stat(source)}
+    output = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
+    with pc._read_db(output) as db:
+        capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
+        assert capture["truncated_tail_offset"] == 94
+        assert capture["packet_count"] == capture["accepted_packet_count"] == 1
+        assert db.execute("SELECT packet_count FROM flow_stats").fetchall() == [(1,)]
+    assert "[PCAP TRUNCATED TAIL]" in caplog.text
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: pytest.fail("cache reparse"))
+    assert pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options) == output
+
+
+@pytest.mark.parametrize("cut", [3, 45])
+def test_real_native_flow_truncated_pcap_keeps_complete_prefix(tmp_path, cut):
+    _native_module()
+    module = pc._load_darkflow_flow_native()
+    frames = _frames()[:3]  # TCP flow still open; EOF must flush it.
+    clean = _pcap(tmp_path / "clean.pcap", frames)
+    source = _pcap(tmp_path / "tail.pcap", [*frames, (1400, _udp())])
+    offset = clean.stat().st_size
+    source.write_bytes(source.read_bytes()[:-cut])  # incomplete UDP payload or record header
+    expected, expected_stats = _collect_native_flows(module.FlowReader(str(clean)))
+    reader = module.FlowReader(str(source))
+    actual, stats = _collect_native_flows(reader)
+    assert actual == expected and stats == expected_stats
+    assert stats[:2] == (3, 3)
+    assert reader.truncated_tail_offset == offset
+    assert actual[0][5] == "Exporter Shutdown"
+
+    options = pc.PcapOptions(flow_mode="darkflow")
+    output = tmp_path / "raw.sqlite3"
+    pc._extract_to_sqlite(source, output, options, _identity(source, options))
+    with pc._read_db(output) as db:
+        capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
+    assert capture["truncated_tail_offset"] == offset
+    np.testing.assert_array_equal(pc._load_sequence(output, 0), _flow_matrix(expected[0]))
+    frames_reader = module.FrameReader(str(source))
+    assert [r[0] for r in frames_reader.read_selected([0, 1, 2])] == [0, 1, 2]
+    with pytest.raises(RuntimeError):
+        frames_reader.read_selected([3])
+    # The packet API still rejects truncated EOF.
+    packet_reader = module.PcapReader(str(source))
+    with pytest.raises(RuntimeError):
+        while packet_reader.read_batch(2):
+            pass
+
+
+def test_real_native_flow_truncated_pcapng(tmp_path):
+    _native_module()
+    module = pc._load_darkflow_flow_native()
+    source = _pcapng(tmp_path / "tail.pcapng")
+    data = source.read_bytes()
+    last_size = struct.unpack("<I", data[-4:])[0]
+    offset = len(data) - last_size
+    clean = tmp_path / "clean.pcapng"
+    clean.write_bytes(data[:offset])
+    source.write_bytes(data[:-3])
+    expected, expected_stats = _collect_native_flows(module.FlowReader(str(clean)))
+    reader = module.FlowReader(str(source))
+    actual, stats = _collect_native_flows(reader)
+    assert actual == expected and stats == expected_stats
+    assert reader.truncated_tail_offset == offset
+
+
+def test_real_native_flow_corrupt_record_still_fatal(tmp_path):
+    _native_module()
+    source = _pcap(tmp_path / "corrupt.pcap", _frames()[:3])
+    data = bytearray(source.read_bytes())
+    # The first complete record's nanosecond fraction is invalid.
+    struct.pack_into("<I", data, 24 + 4, 1_000_000_000)
+    source.write_bytes(data)
+    options = pc.PcapOptions(flow_mode="darkflow")
+    output = tmp_path / "raw.sqlite3"
+    with pytest.raises(RuntimeError, match="timestamp fraction out of range"):
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+    assert not output.exists()

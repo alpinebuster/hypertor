@@ -1002,6 +1002,18 @@ def _extract_native_flows(connection, path, options, capture, progress):
         progress(capture["packet_count"], capture["accepted_packet_count"], count)
     if processed != capture["accepted_packet_count"]:
         raise RuntimeError("DarkFlow flow/packet inventory mismatch; no cache published")
+    # Only the native reader can distinguish a recoverable incomplete final
+    # record from a fatal framing/IO error. Never catch generic RuntimeError.
+    # Older wheels still work for complete captures, but must be rebuilt to
+    # recover a truncated tail.
+    tail_offset = getattr(reader, "truncated_tail_offset", None)
+    if tail_offset is not None:
+        capture["truncated_tail_offset"] = int(tail_offset)
+        LOG.warning(
+            "[PCAP TRUNCATED TAIL] %s | offset=%d | "
+            "discarding incomplete final record; keeping %d complete packets",
+            path.name, tail_offset, capture["packet_count"],
+        )
     return count, processed
 
 
