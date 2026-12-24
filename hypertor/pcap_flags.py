@@ -24,6 +24,12 @@ flags.DEFINE_enum(
     ["cicflowmeter", "legacy"],
     "CICFlowMeter 0.4.2 offline partitioning, or the former HyperTor session rules.",
 )
+flags.DEFINE_enum(
+    "pcap_backend",
+    "darkflow",
+    ["darkflow", "scapy"],
+    "DarkFlow Rust extraction (default), or explicit legacy Scapy decoder.",
+)
 flags.DEFINE_float(
     "pcap_idle_timeout",
     240.0,
@@ -76,6 +82,7 @@ def options() -> dict:
         "packet_limit": FLAGS.pcap_packet_limit,
         "idle_timeout": FLAGS.pcap_idle_timeout,
         "flow_mode": FLAGS.pcap_flow_mode,
+        "parser_backend": FLAGS.pcap_backend,
         "include_udp": FLAGS.include_udp,
         "label_map": FLAGS.pcap_label_map,
         "strict_labels": FLAGS.pcap_strict_labels,

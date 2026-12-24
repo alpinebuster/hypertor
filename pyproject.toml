@@ -73,6 +73,7 @@ nvidia-cusolver-cu12 = { version = "^11.7.3.90", source = "nvidia", optional = t
 nvidia-cudnn-cu12 = { version = "^9.10.2.21", source = "nvidia", optional = true }
 
 # `poetry install --extras gpu`
+maturin = ">=1.9,<2.0"
 [tool.poetry.extras]
 gpu = [
     "torch",

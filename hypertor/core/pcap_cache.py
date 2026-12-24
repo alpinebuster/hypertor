@@ -34,7 +34,7 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 5
+RAW_CACHE_VERSION = 6
 VIEW_CACHE_VERSION = 7
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
@@ -43,6 +43,8 @@ CIC_PACKETS_PER_GC = 1000
 CIC_GC_DURATION_NS = 90 * 1_000_000_000
 CIC_TRIGGER_DURATION_NS = 120 * 1_000_000_000
 FLOW_MODES = ("cicflowmeter", "legacy")
+PARSER_BACKENDS = ("darkflow", "scapy")
+DARKFLOW_API_VERSION = 1
 UNLABELED_ID = -1
 CLASS_NAMES = (
     "Browsing",
@@ -166,6 +168,7 @@ class PcapOptions:
     unlabeled: bool = False
     include_udp: bool = True
     flow_mode: str = "cicflowmeter"
+    parser_backend: str = "darkflow"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -189,6 +192,8 @@ class PacketRecord:
     cic_fin_trigger: bool = False
     # IP + TCP headers, including options. Zero means unknown/unsafe to merge.
     tcp_header_bytes: int = 0
+    # Rust returns the canonical 15-field row; flow policy fills direction/time.
+    sequence_fields: tuple[int, ...] | None = None
 
 
 @dataclasses.dataclass
@@ -243,6 +248,7 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "idle_timeout": float(options.idle_timeout),
         "include_udp": bool(options.include_udp),
         "flow_mode": options.flow_mode,
+        "parser_backend": options.parser_backend,
     }
 
 
@@ -508,7 +514,107 @@ def _deduplicate(root: Path, records: list[dict[str, Any]], cache: Path, enabled
     return sorted(kept, key=lambda item: item["path"]), duplicates
 
 
+def _update_capture_stats(capture, time_ns: int) -> None:
+    if capture is None:
+        return
+    capture["packet_count"] += 1
+    lo, hi = capture["first_ns"], capture["last_ns"]
+    capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
+    capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
+    previous = capture.get("_last_seen_ns")
+    if previous is not None and time_ns < previous:
+        capture["timestamp_regressions"] += 1
+        capture["max_backward_ns"] = max(capture["max_backward_ns"], previous - time_ns)
+    capture["_last_seen_ns"] = time_ns
+
+
+def _load_darkflow_native():
+    # Lazy import: existing raw/view cache hits and non-PCAP workflows need
+    # neither Rust nor the extension installed.
+    try:
+        import darkflow_native
+    except ImportError as exc:
+        raise RuntimeError(
+            "DarkFlow Python extension is required for PCAP extraction. "
+            "Run scripts/install_darkflow_binding.sh from the Hypertor checkout "
+            "(or explicitly use --pcap_backend=scapy for the legacy decoder)."
+        ) from exc
+    if (
+        getattr(darkflow_native, "API_VERSION", None) != DARKFLOW_API_VERSION
+        or tuple(getattr(darkflow_native, "FEATURE_NAMES", ())) != FEATURE_NAMES
+    ):
+        raise RuntimeError("Incompatible darkflow_native ABI/schema; rebuild the binding")
+    return darkflow_native
+
+
+def _iter_darkflow_packet_records(
+    path, capture, *, include_udp, flow_mode, with_native, progress_callback
+):
+    reader = _load_darkflow_native().PcapReader(
+        str(path), include_udp=include_udp, flow_mode=flow_mode, with_native=with_native
+    )
+    if with_native:
+        # Only native-byte baselines need Scapy objects. Raw cache misses do not.
+        from scapy.all import conf
+        from scapy.utils import EDecimal
+
+    packet_count = 0
+    while batch := reader.read_batch():
+        for time_ns, decoded, native in batch:
+            packet_count += 1
+            _update_capture_stats(capture, time_ns)
+            if progress_callback is not None:
+                progress_callback(packet_count)
+            if decoded is None:
+                continue
+            (version, protocol, src, dst, sport, dport, flags, sequence,
+             tcp_headers, row) = decoded
+            record = PacketRecord(
+                time_ns=time_ns, version=version, protocol=protocol,
+                src=src, dst=dst, sport=sport, dport=dport,
+                length=row[1], flags=flags, sequence=sequence, window=row[3],
+                ttl=row[12], df=row[13], mf=row[14],
+                # CIC's packet-level flags are the IPv4 flags (MF/DF/evil),
+                # not TCP FIN. Do not accidentally switch to FIN-based GC.
+                cic_fin_trigger=False,
+                tcp_header_bytes=tcp_headers, sequence_fields=tuple(row),
+            )
+            if with_native:
+                linktype, wirelen, frame = native
+                decoder = conf.l2types.get(linktype)
+                if decoder is None:
+                    raise RuntimeError(f"Scapy cannot replay PCAP linktype {linktype}")
+                packet = decoder(frame)
+                packet.time = EDecimal(time_ns) / EDecimal(1_000_000_000)
+                packet.wirelen = wirelen
+                yield record, packet
+            else:
+                yield record
+
+
 def _iter_packet_records(
+    path: Path,
+    capture: dict[str, Any] | None = None,
+    *,
+    include_udp: bool = True,
+    flow_mode: str = "cicflowmeter",
+    parser_backend: str = "darkflow",
+    with_native: bool = False,
+    progress_callback=None,
+) -> Iterator[PacketRecord | tuple[PacketRecord, Any]]:
+    if parser_backend == "darkflow":
+        decoder = _iter_darkflow_packet_records
+    elif parser_backend == "scapy":
+        decoder = _iter_scapy_packet_records
+    else:
+        raise ValueError(f"Unknown PCAP parser backend: {parser_backend}")
+    yield from decoder(
+        path, capture, include_udp=include_udp, flow_mode=flow_mode,
+        with_native=with_native, progress_callback=progress_callback,
+    )
+
+
+def _iter_scapy_packet_records(
     path: Path,
     capture: dict[str, Any] | None = None,
     *,
@@ -528,19 +634,8 @@ def _iter_packet_records(
         for packet in packets:
             packet_count += 1
             time_ns = int(packet.time * 1_000_000_000)
-            # Collection period includes all captured packets, even non-TCP/UDP traffic
-            if capture is not None:
-                capture["packet_count"] += 1
-                lo, hi = capture["first_ns"], capture["last_ns"]
-                capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
-                capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
-                previous_capture_ns = capture.get("_last_seen_ns")
-                if previous_capture_ns is not None and time_ns < previous_capture_ns:
-                    capture["timestamp_regressions"] += 1
-                    capture["max_backward_ns"] = max(
-                        capture["max_backward_ns"], previous_capture_ns - time_ns
-                    )
-                capture["_last_seen_ns"] = time_ns
+            # Include all captured packets, even non-TCP/UDP traffic.
+            _update_capture_stats(capture, time_ns)
             if progress_callback is not None:
                 progress_callback(packet_count)
 
@@ -800,8 +895,17 @@ def _feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
         flow.elapsed_ns += delta_ns
         flow.previous_packet_ns = current_ns
 
+    direction = 1 if (packet.src, packet.sport) == flow.origin else -1
+    if packet.sequence_fields is not None:
+        row = list(packet.sequence_fields)
+        # Direction and monotonic sub-microsecond time belong to the existing
+        # HyperTor partition policy. All packet-derived fields come from Rust.
+        row[0] = direction
+        row[2] = flow.elapsed_ns / 1000.0
+        return row
+
     return [
-        1 if (packet.src, packet.sport) == flow.origin else -1,
+        direction,
         packet.length,
         flow.elapsed_ns / 1000.0,
         packet.window,
@@ -874,10 +978,11 @@ def _extract_to_sqlite(
         last_report_packet = packet_count
 
     LOG.info(
-        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | udp=%s | packet_limit=%d",
+        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | backend=%s | udp=%s | packet_limit=%d",
         path.name,
         initial_stat["size"] / (1024 * 1024),
         options.flow_mode,
+        options.parser_backend,
         options.include_udp,
         options.packet_limit,
     )
@@ -932,6 +1037,7 @@ def _extract_to_sqlite(
             capture,
             include_udp=options.include_udp,
             flow_mode=options.flow_mode,
+            parser_backend=options.parser_backend,
             progress_callback=report_progress,
         )
         for flow, packet, _ in _flow_events(((p, None) for p in packets), options):
@@ -1031,7 +1137,8 @@ def _replay_selected_flows(
         **{
             k: parser_options[k]
             for k in ("packet_limit", "idle_timeout", "include_udp", "flow_mode")
-        }
+        },
+        parser_backend=parser_options.get("parser_backend", "scapy"),
     )
     pending, result = {}, {}
     count = processed = 0
@@ -1132,6 +1239,7 @@ def _replay_selected_flows(
         path,
         include_udp=options.include_udp,
         flow_mode=options.flow_mode,
+        parser_backend=options.parser_backend,
         with_native=True,
         progress_callback=report_progress,
     )
@@ -1880,11 +1988,12 @@ def load_pcap_dataset(
         or not np.isfinite(options.idle_timeout)
         or options.idle_timeout < 0
         or options.flow_mode not in FLOW_MODES
+        or options.parser_backend not in PARSER_BACKENDS
         or options.sampling_seed < 0
         or not isinstance(options.include_udp, bool)
     ):
         raise ValueError(
-            "Invalid PCAP fingerprint/timeout/flow_mode/sampling_seed/include_udp option"
+            "Invalid PCAP fingerprint/timeout/flow_mode/backend/sampling_seed/include_udp option"
         )
 
     height, width = map(int, flows_shape)

@@ -290,7 +290,7 @@ def test_real_capture_ipv4_tcp_udp_only(tmp_path, extension):
             for packet in packets:
                 writer.write(packet)
     output = tmp_path / "raw.sqlite3"
-    pc._extract_to_sqlite(source, output, pc.PcapOptions(), {"stat": pc._stat(source)})
+    pc._extract_to_sqlite(source, output, pc.PcapOptions(parser_backend="scapy"), {"stat": pc._stat(source)})
     with pc._read_db(output) as db:
         assert db.execute(
             "SELECT packet_count,protocol FROM flow_stats ORDER BY id"

@@ -1,0 +1,114 @@
+# DarkFlow native PCAP cache integration
+
+## Architecture and compatibility
+
+`data/darkflow/python` is a separate Cargo/PyO3 extension project, using the
+DarkFlow submodule's shared streaming capture reader, `PacketFeatures` wire
+parser and 15-column sequence field function. It does not run the DarkFlow CLI
+or use CSV/Parquet intermediates. It does not build eBPF. The extension is
+installed as `darkflow_native` via maturin.
+
+`hypertor/core/pcap_cache.py` continues to own flow partitioning. This is
+intentional: DarkFlow CLI `BasicFlow` expiry/FIN/RST behaviour is different
+from HyperTor's default CICFlowMeter 0.4.2 offline partitioning. Replacing it
+would change flow identities, episode pools and replay-based baselines.
+Both `cicflowmeter` and `legacy` flow modes are retained. The Python partitioner
+sets direction and cumulative relative microseconds using the capture timestamp
+high-water mark (including sub-microsecond gaps). All other sequence columns
+come from the Rust DarkFlow implementation. The CLI's existing flow lifecycle
+and timestamp conventions are not changed by the binding.
+
+Rust reads a fixed-size capture buffer and returns bounded ordered batches
+(default 4096 capture records, with an additional roughly 8 MiB bound for
+replay frame batches); rejected records carry only a timestamp for
+collection statistics. GIL release covers the file read and decode. No Scapy
+packet objects are created during ordinary raw-cache extraction. Native byte
+baseline replay requests original frames on the same backend and reconstructs
+Scapy packets only for that path. Raw rows never travel through text serialization.
+
+## Cache contract
+
+- Raw SQLite schema stays `flows(id, n, x, tcp_headers)`, `flow_stats`, `meta`,
+  and `capture_stats`. `x` is a C-order, feature-major little-endian float64
+  array of shape `(15, n)`, with `n <= packet_limit`. `tcp_headers` remains
+  one byte per cached packet, zero if unknown or unsafe for TCP merging.
+- Flow statistics include **all accepted packets**, not only the saved prefix.
+  Capture statistics include all framed records, even filtered traffic.
+- HyperTor views still select direction, IP length and time and normalize into
+  float32 `(N, 1, 3, T)`. Other baselines retain all 15 raw fields.
+- The raw-cache version is bumped from 5 to 6, and `parser_backend` is included
+  in raw and derived NPZ cache identity. Old caches are not overwritten or
+  mixed with native results. Changing packet limit/idle timeout/flow mode/UDP
+  policy or parser backend rebuilds the relevant caches; changing augmentation,
+  sample counts or RNG settings continues to reuse raw data when appropriate.
+- Existing atomic publication, source fingerprint/stat checks, file locks,
+  labeling, deduplication, sampling and split logic are retained. A missing or
+  incompatible extension, unsupported linktype or capture read error fails
+  explicitly on cache misses; there is no automatic Scapy fallback. Cache hits
+  do not import the binding. Old raw-cache versions require rebuilding before
+  native replay. The backend is read from the cache metadata on replay.
+- Bump `RAW_CACHE_VERSION` on any subsequent semantic change to Rust decoding;
+  bump `DARKFLOW_API_VERSION` and Rust `API_VERSION` together for ABI changes.
+  No code/package hash is added to cache keys.
+
+## Decoder scope
+
+Supported linktypes: Ethernet (1), Linux cooked v1/v2 (113/276), raw IP
+(12/101), IPv4/IPv6 (228/229), and loopback/null (108/0). PCAPNG uses each
+interface's linktype, time resolution, signed timestamp offset and snapshot
+length. Timestamps are kept as signed nanoseconds (sub-nanosecond resolutions
+are truncated). A malformed/truncated capture record raises an error, rather
+than publishing a partial raw cache. Unsupported linktypes raise an error.
+
+The CIC mode accepts directly encapsulated IPv4 TCP/UDP, excludes VLAN traffic,
+and permits decodable first fragments; legacy accepts IPv4/IPv6 TCP/UDP,
+including VLAN, but excludes fragmented packets. Both honor `include_udp`.
+The native decoder intentionally uses DarkFlow's wire field semantics, not
+Scapy's recursive protocol dissections. Unusual encapsulations, malformed or
+truncated IP/transport headers, IPv6 DF interpretation and capture formats may
+therefore differ from the reference Scapy backend. Existing capture/time/flow
+policies are preserved for ordinary supported captures; byte-for-byte parity
+for all possible captures is not claimed. Compare on real datasets before
+reusing scientific results. `--pcap_backend=scapy` is available for explicit
+reference runs with separate cache keys.
+
+## Build and verify
+
+From the HyperTor root, with both repository patches applied:
+
+```sh
+./scripts/install_darkflow_binding.sh
+poetry run python -c 'import darkflow_native as d; assert d.API_VERSION == 1; print(d.FEATURE_NAMES)'
+DARKFLOW_REQUIRE_NATIVE=1 poetry run pytest -q tests/test_darkflow_native.py
+poetry run pytest -q tests/test_pcap_cache.py tests/test_cic_flow_partition.py tests/test_baseline_flow_replay.py
+```
+
+The tests check ordered batch reading, pcap/pcapng, nanosecond timestamps,
+15 columns, TCP options and IP flags, prefix truncation vs full statistics,
+backend-separated cache keys, no decoder on cache hits, replay agreement and
+atomic failure. `DARKFLOW_REQUIRE_NATIVE=1` makes a missing extension a test
+failure instead of a skip. Tests requiring Scapy need the normal Poetry
+runtime dependencies.
+
+Use the existing `python -m hypertor.build_pcap_cache` or your training script
+with existing arguments; optionally add `--pcap_backend=darkflow` explicitly.
+On the first run expect `[RAW MISS]` and `[RAW BUILD START] ... backend=darkflow`;
+on the second identical run expect a view or raw cache hit. Changing only
+augmentation should not trigger a new native decode. Check dataset flow counts,
+class counts and raw samples against a reference run before comparing models.
+
+To verify the Rust CLI is unaffected, run from `data/darkflow`:
+
+```sh
+cargo fmt --all
+cargo fmt --manifest-path python/Cargo.toml
+cargo check --locked -p darkflow
+cargo test --locked -p darkflow
+cargo check --manifest-path python/Cargo.toml
+```
+
+The binding has its own Cargo.lock (generated at first build; commit it to the
+submodule for reproducible installs). The main DarkFlow Cargo.lock and HyperTor
+Poetry lock are intentionally unchanged. Build the binding locally from the
+submodule checkout, not a standalone source distribution containing only the
+`python` directory.

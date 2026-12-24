@@ -131,7 +131,7 @@ def test_real_decoder_tcp_header_sizes(tmp_path):
         scapy.Ether()/scapy.IP(flags="MF")/scapy.TCP(flags="A")/b"fragment",
     ]
     scapy.wrpcap(str(path), packets)
-    rows = list(pc._iter_packet_records(path))
+    rows = list(pc._iter_packet_records(path, parser_backend="scapy"))
     assert len(rows) == 3
     assert [r.tcp_header_bytes for r in rows] == [40, 52, 0]
     assert rows[1].length == 57
@@ -825,3 +825,15 @@ def test_validate_episode_uses_classwise_support_query_capacities():
     data[1] = np.zeros((3, 3, 32), dtype=np.float32)
     with pytest.raises(ValueError, match="Per-class PCAP episode pools are too small"):
         pc.validate_episode(cfg, model, data)
+
+
+def test_parser_backend_separates_raw_and_view_cache(setup_data):
+    config, calls = setup_data
+    load(config)
+    config.pcap_options["parser_backend"] = "scapy"
+    load(config)
+    assert len(calls) == 4
+    assert len(list(Path(config.cache_path).rglob("*.sqlite3"))) == 4
+    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
+    load(config)
+    assert len(calls) == 4

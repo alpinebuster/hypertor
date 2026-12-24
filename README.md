@@ -70,6 +70,32 @@ We design a hypernetwork that generates task-conditioned CNN parameters from a s
    └───────────────────────────────┘
 ```
 
+### Native DarkFlow PCAP extraction
+
+For direct `.pcap`/`.pcapng` input, HyperTor uses the Rust DarkFlow submodule
+(`data/darkflow`) through a local PyO3 extension named `darkflow_native`.
+Install it into the **same Python environment** that runs training/evaluation:
+
+```sh
+git submodule update --init data/darkflow
+poetry install
+./scripts/install_darkflow_binding.sh
+poetry run python -c 'import darkflow_native as d; print(d.API_VERSION, d.FEATURE_NAMES)'
+```
+
+The submodule must contain the binding implementation (`python/Cargo.toml`).
+The installer builds from that checkout using its pinned stable Rust toolchain.
+No `bpf-linker`, nightly Rust, eBPF program or DarkFlow CLI invocation is needed
+for this offline binding. If not using Poetry, set `PYTHON` to the absolute
+path of your virtual environment's Python executable. Reinstall after updating
+shared Rust decoder code.
+
+PCAP jobs use `--pcap_backend=darkflow` by default. `--pcap_backend=scapy`
+explicitly selects the reference Python decoder for comparisons. Existing
+training commands, flow mode, packet prefix limit and augmentation options
+otherwise stay the same. See [native PCAP cache integration](docs/darkflow-pcap-cache.md)
+for the cache contract, supported linktypes and verification commands.
+
 ### Running Examples
 
 Folder `scripts` contains several training scripts for chosen datasets. They can be executed as follows:
