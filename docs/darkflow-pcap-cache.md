@@ -8,11 +8,12 @@ parser and 15-column sequence field function. It does not run the DarkFlow CLI
 or use CSV/Parquet intermediates. It does not build eBPF. The extension is
 installed as `darkflow_native` via maturin.
 
-`hypertor/core/pcap_cache.py` continues to own flow partitioning. This is
+For `cicflowmeter` and `legacy`, `hypertor/core/pcap_cache.py` continues to own flow partitioning. This is
 intentional: DarkFlow CLI `BasicFlow` expiry/FIN/RST behaviour is different
 from HyperTor's default CICFlowMeter 0.4.2 offline partitioning. Replacing it
 would change flow identities, episode pools and replay-based baselines.
-Both `cicflowmeter` and `legacy` flow modes are retained. The Python partitioner
+Both `cicflowmeter` and `legacy` flow modes are retained. The additional
+`darkflow` flow mode instead uses the Rust-native FlowTable (see below). The Python partitioner
 sets direction and cumulative relative microseconds using the capture timestamp
 high-water mark (including sub-microsecond gaps). All other sequence columns
 come from the Rust DarkFlow implementation. The CLI's existing flow lifecycle
@@ -36,7 +37,7 @@ Scapy packets only for that path. Raw rows never travel through text serializati
   Capture statistics include all framed records, even filtered traffic.
 - HyperTor views still select direction, IP length and time and normalize into
   float32 `(N, 1, 3, T)`. Other baselines retain all 15 raw fields.
-- The raw-cache version is bumped from 5 to 6, and `parser_backend` is included
+- The existing raw-cache version is 6, and `parser_backend` is included
   in raw and derived NPZ cache identity. Old caches are not overwritten or
   mixed with native results. Changing packet limit/idle timeout/flow mode/UDP
   policy or parser backend rebuilds the relevant caches; changing augmentation,
@@ -112,3 +113,70 @@ submodule for reproducible installs). The main DarkFlow Cargo.lock and HyperTor
 Poetry lock are intentionally unchanged. Build the binding locally from the
 submodule checkout, not a standalone source distribution containing only the
 `python` directory.
+
+## Native DarkFlow flow-level mode
+
+The native mode is opt-in, so existing CICFlowMeter experiments and their
+cache keys remain unchanged:
+
+```sh
+--pcap_backend=darkflow --pcap_flow_mode=darkflow --pcap_idle_timeout=240
+```
+
+`darkflow + cicflowmeter` and `darkflow + legacy` still use the existing
+packet-level binding and Python flow policies. `scapy + darkflow` is invalid.
+
+`FlowReader` directly reuses the Rust CLI's `FlowTable` and `Darkflow` sequence
+implementation, with an in-memory typed export adapter. It returns feature-
+major float64 BLOBs for complete finalized flows. `pcap_cache.py` writes these
+bytes to the existing `flows.x` column without recomputing any of the 15
+features. `pcap_packet_limit` caps the retained prefix, not the actual flow
+lifetime or its full packet count. The existing `flow_stats`, `capture_stats`,
+`meta`, SQLite atomic publish, NPZ view, split, and sampling logic are retained.
+The flow API has its own version; previous bindings must be rebuilt to use it.
+
+Native mode adds `native_flow_meta(id, first_us, last_us, expire_cause,
+ordinals)` only to native raw databases. IDs are first capture-record ordinals,
+so expiration export order does not affect IDs. Ordinals are stored through
+`max(packet_limit, 5)` packets (or actual flow length), enabling NetMamba-style
+raw-frame replay of the exact same native membership without Python splitting.
+The replay validates source stat, optional SHA256, prefix lengths, ordinal
+order/uniqueness, and relative timestamps. It does not recompute the whole
+flow or its statistics; it trusts the native metadata in the published DB.
+Only raw-byte baselines need Scapy to reconstruct selected frames.
+
+Cache identity in native mode includes the native flow API version,
+`active_timeout=3600`, `expiration_check_interval=60`, and the existing idle
+option. Active/check settings are fixed to CLI defaults in Hypertor, but can
+be configured in the standalone `FlowReader` API. Native idle timeout must be
+a whole nonnegative number of seconds; zero is not disabled, as the native
+CLI uses a strict whole-second `>` comparison. Hypertor keeps its usual idle
+default of 240; use 120 if matching the default DarkFlow CLI. Raw/View cache
+versions are unchanged because the new mode has a new identity and the old
+modes retain their semantics. Cache hits do not load the Rust extension.
+
+Native semantics differ from CICFlowMeter: five-tuple keys including protocol,
+TCP RST/FIN completion, active/idle expiration, inferred initiator from an
+initial SYN-ACK, IPv4/IPv6, and microsecond relative timestamps based on first
+arrival. TCP/UDP only (the CLI also supports ICMP). Strict linktype-aware
+capture decoding can differ from the CLI on unusual/truncated encapsulations.
+Native raw elapsed timestamps may regress or be negative. SQLite retains the
+exact values; the model and TCP augmentation receive the existing nonnegative
+high-water time representation. Model input stays `(N, 1, 3, T)`.
+
+### Rebuild and test
+
+```sh
+cd data/darkflow
+cargo check --manifest-path python/Cargo.toml --locked
+cargo fmt --manifest-path python/Cargo.toml
+cd ../..
+./scripts/install_darkflow_binding.sh
+DARKFLOW_REQUIRE_NATIVE=1 poetry run pytest -q tests/test_darkflow_native.py
+# Optional actual CLI sequence parity check (TCP/UDP capture):
+DARKFLOW_REQUIRE_NATIVE=1 DARKFLOW_CLI="$PWD/data/darkflow/target/release/darkflow" \
+  poetry run pytest -q tests/test_darkflow_native.py -k matches_cli
+```
+
+For direct binding use and the complete binary contract, see
+`data/darkflow/python/README.md`.

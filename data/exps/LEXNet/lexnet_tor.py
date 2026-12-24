@@ -1160,7 +1160,7 @@ def parser():
     )
     p.add_argument(
         "--pcap-flow-mode",
-        choices=("cicflowmeter", "legacy"),
+        choices=("cicflowmeter", "legacy", "darkflow"),
         default="cicflowmeter",
         help="Shared HyperTor raw-flow partitioning policy",
     )

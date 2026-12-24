@@ -93,7 +93,10 @@ shared Rust decoder code.
 PCAP jobs use `--pcap_backend=darkflow` by default. `--pcap_backend=scapy`
 explicitly selects the reference Python decoder for comparisons. Existing
 training commands, flow mode, packet prefix limit and augmentation options
-otherwise stay the same. See [native PCAP cache integration](docs/darkflow-pcap-cache.md)
+otherwise stay the same. To use complete Rust-native flows instead of Python
+CICFlowMeter partitioning, explicitly set both `--pcap_backend=darkflow` and
+`--pcap_flow_mode=darkflow` (rebuild the binding first).
+See [native PCAP cache integration](docs/darkflow-pcap-cache.md)
 for the cache contract, supported linktypes and verification commands.
 
 ### Running Examples

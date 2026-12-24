@@ -21,8 +21,8 @@ flags.DEFINE_integer(
 flags.DEFINE_enum(
     "pcap_flow_mode",
     "cicflowmeter",
-    ["cicflowmeter", "legacy"],
-    "CICFlowMeter 0.4.2 offline partitioning, or the former HyperTor session rules.",
+    ["cicflowmeter", "legacy", "darkflow"],
+    "CICFlowMeter, legacy HyperTor sessions, or native DarkFlow FlowTable (requires darkflow backend).",
 )
 flags.DEFINE_enum(
     "pcap_backend",
@@ -33,7 +33,7 @@ flags.DEFINE_enum(
 flags.DEFINE_float(
     "pcap_idle_timeout",
     240.0,
-    "Idle expiry in seconds. Zero disables idle expiry, not CIC duration-based GC.",
+    "Idle expiry in seconds. Native DarkFlow requires whole seconds and uses its own strict timeout rule (zero is not disabled). Other modes: zero disables idle expiry, not CIC GC.",
 )
 flags.DEFINE_bool(
     "include_udp",

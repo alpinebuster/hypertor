@@ -191,6 +191,24 @@ def capture_arrays(
     options = pc.PcapOptions(
         idle_timeout=idle_timeout, include_udp=include_udp, flow_mode=flow_mode
     )
+    if flow_mode == "darkflow":
+        # Use the same native flow membership as the shared cache path, even
+        # for standalone capture encoding. No Python partitioning fallback.
+        path = Path(path)
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "native.sqlite3"
+            identity = pc._raw_cache_identity(path.parent, {"path": path.name, **pc._stat(path)}, options)
+            pc._extract_to_sqlite(path, db, options, identity)
+            with pc._read_db(db) as connection:
+                wanted = [row[0] for row in connection.execute(
+                    "SELECT id FROM flow_stats WHERE packet_count >= ? ORDER BY id", (min_packets,)
+                )]
+            def encode(flow, raw, prefix, lengths, times):
+                return packet_prefix_to_array([_native_packet_part(pkt) for pkt in prefix])
+            result = pc._replay_selected_flows(path, db, wanted, encode)
+            for fid in wanted:
+                yield result[fid]
+        return
     parts = {}
     packets = pc._iter_packet_records(
         path, include_udp=include_udp, flow_mode=flow_mode, with_native=True
@@ -1370,7 +1388,7 @@ def parser():
     )
     p.add_argument(
         "--pcap-flow-mode",
-        choices=("cicflowmeter", "legacy"),
+        choices=("cicflowmeter", "legacy", "darkflow"),
         default="cicflowmeter",
         help="Shared HyperTor raw-flow partitioning policy",
     )

@@ -42,7 +42,11 @@ CIC_IDLE_TIMEOUT = 240.0
 CIC_PACKETS_PER_GC = 1000
 CIC_GC_DURATION_NS = 90 * 1_000_000_000
 CIC_TRIGGER_DURATION_NS = 120 * 1_000_000_000
-FLOW_MODES = ("cicflowmeter", "legacy")
+PYTHON_FLOW_MODES = ("cicflowmeter", "legacy")
+FLOW_MODES = (*PYTHON_FLOW_MODES, "darkflow")
+DARKFLOW_FLOW_API_VERSION = 1
+DARKFLOW_ACTIVE_TIMEOUT = 3600
+DARKFLOW_EXPIRATION_CHECK_INTERVAL = 60
 PARSER_BACKENDS = ("darkflow", "scapy")
 DARKFLOW_API_VERSION = 1
 UNLABELED_ID = -1
@@ -243,13 +247,21 @@ def _file_sha256(path: Path) -> str:
 
 def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
     """Only settings that can change the SQLite raw-flow extraction."""
-    return {
+    settings = {
         "packet_limit": int(options.packet_limit),
         "idle_timeout": float(options.idle_timeout),
         "include_udp": bool(options.include_udp),
         "flow_mode": options.flow_mode,
         "parser_backend": options.parser_backend,
     }
+    if options.flow_mode == "darkflow":
+        _validate_native_options(options)
+        settings.update(
+            native_flow_api_version=DARKFLOW_FLOW_API_VERSION,
+            active_timeout=DARKFLOW_ACTIVE_TIMEOUT,
+            expiration_check_interval=DARKFLOW_EXPIRATION_CHECK_INTERVAL,
+        )
+    return settings
 
 
 def _effective_augmentation_config(augmentation) -> dict[str, Any]:
@@ -736,7 +748,7 @@ def _flow_events(packets, options: PcapOptions):
     the flow state is live, not a snapshot. IDs are allocated on first sight.
     """
     if (
-        options.flow_mode not in FLOW_MODES
+        options.flow_mode not in PYTHON_FLOW_MODES
         or not math.isfinite(options.idle_timeout)
         or options.idle_timeout < 0
         or options.packet_limit < 1
@@ -916,6 +928,83 @@ def _feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
     ]
 
 
+def _validate_native_options(options):
+    if options.parser_backend != "darkflow":
+        raise ValueError("pcap_flow_mode=darkflow requires pcap_backend=darkflow")
+    idle = options.idle_timeout
+    if not math.isfinite(idle) or idle < 0 or idle != int(idle) or idle >= 2**64:
+        raise ValueError("DarkFlow native idle_timeout must be whole nonnegative seconds")
+    if options.packet_limit < 1:
+        raise ValueError("DarkFlow native packet_limit must be positive")
+
+
+def _load_darkflow_flow_native():
+    module = _load_darkflow_native()
+    if (
+        getattr(module, "FLOW_API_VERSION", None) != DARKFLOW_FLOW_API_VERSION
+        or not hasattr(module, "FlowReader")
+        or not hasattr(module, "FrameReader")
+    ):
+        raise RuntimeError("DarkFlow flow-level ABI missing/incompatible; rebuild the binding")
+    return module
+
+
+def _native_flow_reader(path, options):
+    _validate_native_options(options)
+    return _load_darkflow_flow_native().FlowReader(
+        str(path),
+        active_timeout=DARKFLOW_ACTIVE_TIMEOUT,
+        idle_timeout=int(options.idle_timeout),
+        expiration_check_interval=DARKFLOW_EXPIRATION_CHECK_INTERVAL,
+        include_udp=options.include_udp,
+        packet_limit=options.packet_limit,
+    )
+
+
+def _native_flow_values(flow, packet_limit):
+    """Validate the flow ABI and return the native feature BLOB unchanged."""
+    fid, protocol, full_n, first, last, cause, data, headers, ordinals = flow
+    n = min(full_n, packet_limit)
+    index = np.frombuffer(ordinals, dtype="<u8")
+    if (
+        full_n < 1 or fid < 0 or protocol not in (6, 17) or last < first
+        or len(data) != LEN_FEATURES * n * 8 or len(headers) != n
+        or len(index) != min(full_n, max(packet_limit, 5))
+        or index[0] != fid or np.any(index[1:] <= index[:-1])
+    ):
+        raise RuntimeError(f"Invalid DarkFlow native flow: {fid}")
+    return fid, n, data, headers, full_n, (last - first) * 1000, protocol, first, last, cause, ordinals
+
+
+def _extract_native_flows(connection, path, options, capture, progress):
+    """Persist finalized Rust flows; never invoke the Python partitioner."""
+    connection.execute(
+        "CREATE TABLE native_flow_meta (id INTEGER PRIMARY KEY, "
+        "first_us INTEGER NOT NULL, last_us INTEGER NOT NULL, "
+        "expire_cause TEXT NOT NULL, ordinals BLOB NOT NULL)"
+    )
+    reader = _native_flow_reader(path, options)
+    count = processed = 0
+    done = False
+    while not done:
+        flows, stats, done = reader.read_batch()
+        for flow in flows:
+            fid, n, data, headers, full_n, duration, protocol, first, last, cause, ordinals = (
+                _native_flow_values(flow, options.packet_limit)
+            )
+            connection.execute("INSERT INTO flows VALUES (?, ?, ?, ?)", (fid, n, data, headers))
+            connection.execute("INSERT INTO flow_stats VALUES (?, ?, ?, ?)", (fid, full_n, duration, protocol))
+            connection.execute("INSERT INTO native_flow_meta VALUES (?, ?, ?, ?, ?)", (fid, first, last, cause, ordinals))
+            processed += full_n
+            count += 1
+        (capture["packet_count"], capture["accepted_packet_count"], capture["first_ns"],
+         capture["last_ns"], capture["timestamp_regressions"], capture["max_backward_ns"]) = stats
+        progress(capture["packet_count"], capture["accepted_packet_count"], count)
+    if processed != capture["accepted_packet_count"]:
+        raise RuntimeError("DarkFlow flow/packet inventory mismatch; no cache published")
+    return count, processed
+
+
 def _extract_to_sqlite(
     path: Path,
     output: Path,
@@ -955,7 +1044,7 @@ def _extract_to_sqlite(
     last_report_at = started_at
     last_report_packet = 0
 
-    def report_progress(packet_count: int) -> None:
+    def report_progress(packet_count: int, native_processed=None, native_count=None) -> None:
         nonlocal last_report_at, last_report_packet
         now = time.monotonic()
         if (
@@ -969,8 +1058,8 @@ def _extract_to_sqlite(
             "completed_flows=%d | elapsed=%.1fs | speed=%.0f pkt/s",
             path.name,
             packet_count,
-            processed,
-            count,
+            processed if native_processed is None else native_processed,
+            count if native_count is None else native_count,
             elapsed,
             packet_count / elapsed,
         )
@@ -1032,25 +1121,30 @@ def _extract_to_sqlite(
                 ),
             )
 
-        packets = _iter_packet_records(
-            path,
-            capture,
-            include_udp=options.include_udp,
-            flow_mode=options.flow_mode,
-            parser_backend=options.parser_backend,
-            progress_callback=report_progress,
-        )
-        for flow, packet, _ in _flow_events(((p, None) for p in packets), options):
-            if packet is None:
-                finish(flow)
-                count += 1
-            else:
-                processed += 1
-                if flow.rows is not None:
-                    flow.rows.append(_feature_row(flow, packet))
-                    flow.tcp_headers.append(packet.tcp_header_bytes)
-                    if len(flow.rows) >= options.packet_limit:
-                        flush(flow)
+        if options.flow_mode == "darkflow":
+            count, processed = _extract_native_flows(
+                connection, path, options, capture, report_progress
+            )
+        else:
+            packets = _iter_packet_records(
+                path,
+                capture,
+                include_udp=options.include_udp,
+                flow_mode=options.flow_mode,
+                parser_backend=options.parser_backend,
+                progress_callback=report_progress,
+            )
+            for flow, packet, _ in _flow_events(((p, None) for p in packets), options):
+                if packet is None:
+                    finish(flow)
+                    count += 1
+                else:
+                    processed += 1
+                    if flow.rows is not None:
+                        flow.rows.append(_feature_row(flow, packet))
+                        flow.tcp_headers.append(packet.tcp_header_bytes)
+                        if len(flow.rows) >= options.packet_limit:
+                            flush(flow)
 
         capture["flow_count"] = count
         capture["accepted_packet_count"] = processed
@@ -1094,6 +1188,84 @@ def _read_db(path: Path):
     return contextlib.closing(
         sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     )
+
+
+def _replay_darkflow_selected(path, database, wanted, encode, options, identity, expected_stats):
+    """Replay the exact native flow membership recorded when SQLite was built.
+
+    IDs are first capture-record ordinals, not hash-map/export order. Scan only
+    once; decode Scapy objects only for selected prefixes. No Python repartition.
+    """
+    from scapy.all import conf
+    from scapy.utils import EDecimal
+
+    _validate_native_options(options)
+    if identity.get("sha256") and _file_sha256(path) != identity["sha256"]:
+        raise RuntimeError(f"Raw cache/source SHA256 mismatch: {path}")
+    requests, pending = {}, {}
+    with _read_db(database) as db:
+        for fid in sorted(wanted):
+            row = db.execute(
+                "SELECT first_us,last_us,ordinals FROM native_flow_meta WHERE id=?", (fid,)
+            ).fetchone()
+            if row is None:
+                raise RuntimeError(f"Missing DarkFlow replay metadata: {fid}")
+            first, last, blob = row
+            full_n, duration, protocol = expected_stats[fid]
+            raw, stored_protocol = _load_sequence_and_protocol(database, fid)
+            indices = np.frombuffer(blob, dtype="<u8")
+            n = min(full_n, options.packet_limit)
+            if (
+                last < first or (last - first) * 1000 != duration or protocol != stored_protocol
+                or raw.shape[1] != n or len(indices) != min(full_n, max(options.packet_limit, 5))
+                or not len(indices) or int(indices[0]) != fid or np.any(indices[1:] <= indices[:-1])
+            ):
+                raise RuntimeError(f"Invalid DarkFlow replay metadata: {fid}")
+            # Keep only the first five decoded frames and scalar lengths/times.
+            pending[fid] = (raw, [], [], [], len(indices), full_n, protocol, first, last)
+            for position, ordinal in enumerate(indices):
+                ordinal = int(ordinal)
+                if ordinal in requests:
+                    raise RuntimeError(f"Duplicate DarkFlow packet ordinal: {ordinal}")
+                requests[ordinal] = (fid, position)
+    reader = _load_darkflow_flow_native().FrameReader(str(path))
+    result = {}
+    indices = sorted(requests)
+    LOG.info("[RAW NATIVE REPLAY START] %s | flows=%d | frames=%d", path.name, len(wanted), len(indices))
+    for start in range(0, len(indices), 256):
+        batch = indices[start:start + 256]
+        frames = reader.read_selected(batch)
+        if [frame[0] for frame in frames] != batch:
+            raise RuntimeError("DarkFlow native replay frame inventory mismatch")
+        for ordinal, ns, linktype, wirelen, frame in frames:
+            fid, position = requests[ordinal]
+            raw, prefix, lengths, times, total, full_n, protocol, first, last = pending[fid]
+            decoder = conf.l2types.get(linktype)
+            if decoder is None:
+                raise RuntimeError(f"Scapy cannot replay PCAP linktype {linktype}")
+            packet = decoder(frame)
+            packet.time = EDecimal(ns) / EDecimal(1_000_000_000)
+            packet.wirelen = wirelen
+            if position < raw.shape[1]:
+                lengths.append(len(packet))
+                times.append(packet.time)
+                # Native sequence time is relative to the first arrival in us,
+                # not the minimum timestamp of the flow. Verify membership.
+                if raw[2, position] != ns // 1000 - math.floor(times[0] * 1_000_000):
+                    raise RuntimeError(f"DarkFlow replay timestamp mismatch: {fid}")
+            if position < 5:
+                prefix.append(packet)
+            if position + 1 == total:
+                flow = _Flow(
+                    fid, ("", 0), first * 1000, last * 1000, None, protocol,
+                    full_n=full_n, min_packet_ns=first * 1000, max_packet_ns=last * 1000,
+                )
+                result[fid] = encode(flow, raw, prefix, lengths, times)
+                del pending[fid]
+    if pending or set(result) != wanted or _stat(path) != identity["stat"]:
+        raise RuntimeError(f"DarkFlow native replay inventory mismatch: {path}")
+    LOG.info("[RAW NATIVE REPLAY DONE] %s | flows=%d", path.name, len(result))
+    return result
 
 
 def _replay_selected_flows(
@@ -1140,6 +1312,10 @@ def _replay_selected_flows(
         },
         parser_backend=parser_options.get("parser_backend", "scapy"),
     )
+    if options.flow_mode == "darkflow":
+        if parser_options != _raw_parse_options(options):
+            raise RuntimeError("DarkFlow native cache policy changed; rebuild before replay")
+        return _replay_darkflow_selected(path, database, wanted, encode, options, identity, expected_stats)
     pending, result = {}, {}
     count = processed = 0
 
@@ -1320,6 +1496,8 @@ def _raw_cache(
                         is None
                     ):
                         raise ValueError("missing capture statistics")
+                    if options.flow_mode == "darkflow":
+                        connection.execute("SELECT id,ordinals FROM native_flow_meta LIMIT 1").fetchall()
                     LOG.info("[RAW HIT] %s", source["path"])
                     return output
         except (sqlite3.DatabaseError, ValueError):
@@ -1538,6 +1716,8 @@ def _dataset_statistics(
             "original_flows": (
                 "One flow per offline CICFlowMeter-style four-tuple segment"
                 if flow_mode == "cicflowmeter"
+                else "DarkFlow native bidirectional five-tuple flows"
+                if flow_mode == "darkflow"
                 else "Legacy bidirectional transport sessions"
             )
             + "; after inventory/deduplication (if enabled), before length filtering",
@@ -1590,6 +1770,18 @@ def _fit(sequence: np.ndarray, length: int) -> np.ndarray:
     n = min(length, sequence.shape[1])
     output[:, :n] = sequence[:, :n]
     return output
+
+
+def _sequence_for_view(sequence: np.ndarray) -> np.ndarray:
+    """Adapt native signed/regressing relative timestamps only for model/simulation.
+
+    SQLite and the public raw sequence accessor retain the exact DarkFlow values.
+    """
+    elapsed = sequence[2]
+    if np.any(elapsed < 0) or np.any(elapsed[1:] < elapsed[:-1]):
+        sequence = sequence.copy()
+        sequence[2] = np.maximum.accumulate(np.maximum(elapsed, 0.0))
+    return sequence
 
 
 def _normalize_features(sequence: np.ndarray) -> np.ndarray:
@@ -1681,7 +1873,7 @@ def _build_arrays(selected, augmentation, simulator_class, *, view_index=0):
         loaded = [
             _load_sequence_and_protocol(db, identity) for db, identity, _ in references
         ]
-        sequences = [sequence for sequence, _ in loaded]
+        sequences = [_sequence_for_view(sequence) for sequence, _ in loaded]
         protocols = [protocol for _, protocol in loaded]
         # Include the full resolved capture path: equal PCAP basenames in
         # different subdirectories must never collapse into one source Flow.
@@ -1995,6 +2187,9 @@ def load_pcap_dataset(
         raise ValueError(
             "Invalid PCAP fingerprint/timeout/flow_mode/backend/sampling_seed/include_udp option"
         )
+
+    if options.flow_mode == "darkflow":
+        _validate_native_options(options)
 
     height, width = map(int, flows_shape)
     if height != len(HYPERTOR_FEATURE_NAMES) or width != target:

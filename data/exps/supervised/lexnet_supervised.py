@@ -53,7 +53,7 @@ def parse_args():
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--pcap-flow-mode", choices=("cicflowmeter", "legacy"), default="cicflowmeter"
+        "--pcap-flow-mode", choices=("cicflowmeter", "legacy", "darkflow"), default="cicflowmeter"
     )
     p.add_argument("--idle-timeout", type=float, default=240.0)
     p.add_argument("--packet-limit", type=int, default=256)
