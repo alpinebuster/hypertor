@@ -10,10 +10,10 @@ installed as `darkflow_native` via maturin.
 
 For `cicflowmeter` and `legacy`, `hypertor/core/pcap_cache.py` continues to own flow partitioning. This is
 intentional: DarkFlow CLI `BasicFlow` expiry/FIN/RST behaviour is different
-from HyperTor's default CICFlowMeter 0.4.2 offline partitioning. Replacing it
+from HyperTor's historical CICFlowMeter 0.4.2 offline partitioning. Replacing it
 would change flow identities, episode pools and replay-based baselines.
-Both `cicflowmeter` and `legacy` flow modes are retained. The additional
-`darkflow` flow mode instead uses the Rust-native FlowTable (see below). The Python partitioner
+Both `cicflowmeter` and `legacy` flow modes are retained. The default CLI
+`darkflow` flow mode uses the Rust-native FlowTable (see below). The Python partitioner
 sets direction and cumulative relative microseconds using the capture timestamp
 high-water mark (including sub-microsecond gaps). All other sequence columns
 come from the Rust DarkFlow implementation. The CLI's existing flow lifecycle
@@ -39,21 +39,20 @@ not the default parser. Raw rows never travel through text serialization.
   Capture statistics include all framed records, even filtered traffic.
 - HyperTor views still select direction, IP length and time and normalize into
   float32 `(N, 1, 3, T)`. Other baselines retain all 15 raw fields.
-- The existing raw-cache version is 6, and `parser_backend`/`flow_mode` are
-  included in raw cache identity. The fallback policy is included in derived
-  view identity (view version 9), so views created when incompatible captures
-  were skipped are rebuilt. Successful DarkFlow raw caches remain reusable.
+- Raw cache version 8 and view cache version 11 invalidate caches created
+  before native TCP generation splitting and format-error fallback.
+  `parser_backend`/`flow_mode` remain part of the raw cache identity; the
+  fallback policy remains part of the derived view identity.
   A Scapy fallback cache has its own `parser_backend=scapy` and effective
   `flow_mode` identity; it is never confused with a native DarkFlow cache.
 - Existing atomic publication, source fingerprint/stat checks, file locks,
-  labeling, deduplication, sampling and split logic are retained. A missing or
-  incompatible extension, I/O, configuration or genuine corruption error
-  fails explicitly. For an unsupported linktype or obsolete pcapng Packet
-  Block only, `pcap_fallback_backend=scapy` retries that one PCAP with Scapy;
-  `none` disables this compatibility fallback. A missing/incompatible Rust
-  extension is still an error, not a reason to silently switch parsers. Cache
-  hits do not import the binding. The backend and flow mode are read from raw
-  cache metadata on replay.
+  labeling, deduplication, sampling and split logic are retained.
+  `pcap_fallback_backend=scapy` retries only the capture with a recognized
+  format error; `none` disables this retry. In native flow mode a missing or
+  incompatible binding is a setup error (no dataset-wide Scapy downgrade).
+  Other optional packet-decoder modes retain their binding fallback. I/O,
+  configuration and unexpected errors propagate. Cache hits do not import the
+  binding. The effective backend and mode are read from raw cache metadata on replay.
 - Bump `RAW_CACHE_VERSION` on any subsequent semantic change to Rust decoding;
   bump `DARKFLOW_API_VERSION` and Rust `API_VERSION` together for ABI changes.
   No code/package hash is added to cache keys.
@@ -64,12 +63,13 @@ Supported native linktypes: Ethernet (1), Linux cooked v1/v2 (113/276), raw IP
 (12/101), IPv4/IPv6 (228/229), and loopback/null (108/0). PCAPNG uses each
 interface's linktype, time resolution, signed timestamp offset and snapshot
 length. Timestamps are kept as signed nanoseconds (sub-nanosecond resolutions
-are truncated). Unsupported linktypes and obsolete pcapng Packet Blocks are
-retried with Scapy when the fallback is enabled. A truncated final record is
+are truncated). Recognized format errors (including unsupported linktypes,
+obsolete pcapng Packet Blocks and corrupt records) are retried with Scapy when
+fallback is enabled. A truncated final record is
 different: the native reader has already recovered all preceding complete
 records, so those flows are retained and `truncated_tail_offset` is recorded.
-Corruption in the middle of a capture remains fatal for that PCAP; the code
-does not publish a partial cache after a mid-file parse failure.
+Corruption in the middle of a capture remains fatal for the native attempt;
+its unpublished temporary DB is discarded before any Scapy retry.
 
 The CIC mode accepts directly encapsulated IPv4 TCP/UDP, excludes VLAN traffic,
 and permits decodable first fragments; legacy accepts IPv4/IPv6 TCP/UDP,
@@ -161,14 +161,18 @@ option. Active/check settings are fixed to CLI defaults in Hypertor, but can
 be configured in the standalone `FlowReader` API. Native idle timeout must be
 a whole nonnegative number of seconds; zero is not disabled, as the native
 CLI uses a strict whole-second `>` comparison. Hypertor keeps its usual idle
-default of 240; use 120 if matching the default DarkFlow CLI. Raw/View cache
-versions are unchanged because the new mode has a new identity and the old
-modes retain their semantics. Cache hits do not load the Rust extension.
+default of 240; use 120 if matching the default DarkFlow CLI. Native Flow API
+v2, raw cache version 8 and view cache version 11 prevent reuse of v1 flow
+membership. Cache hits do not load the Rust extension.
 
 Native semantics differ from CICFlowMeter: five-tuple keys including protocol,
-TCP RST/FIN completion, active/idle expiration, inferred initiator from an
-initial SYN-ACK, IPv4/IPv6, and microsecond relative timestamps based on first
-arrival. TCP/UDP only (the CLI also supports ICMP). Strict linktype-aware
+TCP RST/FIN completion, active/idle expiration, TCP generation splitting on
+new bare SYN (different ISN/direction), inferred initiator from an initial
+SYN-ACK, IPv4/IPv6, and microsecond relative timestamps based on first arrival.
+A same-direction SYN with the same ISN is treated as a retransmission, and an
+initial SYN-ACK can identify a reordered initiating SYN. Each PCAP has its
+own FlowTable and each finalized flow gets a capture-local first record ordinal;
+its global identity is the raw DB path plus that ordinal, never the five-tuple. TCP/UDP only (the CLI also supports ICMP). Strict linktype-aware
 capture decoding can differ from the CLI on unusual/truncated encapsulations.
 Native raw elapsed timestamps may regress or be negative. SQLite retains the
 exact values; the model and TCP augmentation receive the existing nonnegative
@@ -234,8 +238,9 @@ identical flow IDs or an exactly matched cross-model test set.
 
 ### Damaged capture policy
 
-Hypertor keeps DarkFlow as the primary parser. Unsupported linktypes and
-obsolete pcapng Packet Blocks are retried per file with Scapy. When the requested
+Hypertor keeps DarkFlow as the primary parser. All recognized `PcapReadError`
+format failures (including corrupt oversized records) are retried per file
+with Scapy. When the requested
 flow mode is native `darkflow`, this fallback uses the legacy bidirectional
 Scapy partitioner, which supports IPv4 and IPv6; when the requested mode is
 `cicflowmeter` or `legacy`, that mode is preserved. Consequently, a dataset may
@@ -247,7 +252,10 @@ used native flow partitioning when this list is nonempty.
 A truncated final record is recovered differently: all complete preceding
 records and their finalized flows are retained, while the offset and retained
 packet count are recorded in `truncated_tail_pcaps`. No record boundary is
-guessed and the source PCAP is never rewritten. Corrupt middle records, I/O,
+guessed and the source PCAP is never rewritten. A corrupt middle record
+invalidates the native attempt; Scapy then reads the original file from the
+start. A successful fallback is marked as Scapy/legacy, not native. The
+fallback does not guarantee recovery of corrupted records. I/O, native
 binding/ABI, configuration, flow-inventory and SQLite errors are not converted
 into a fallback or silently accepted. The byte-only NetMamba path continues to
 use its existing Scapy/CICFlowMeter path.
@@ -259,5 +267,19 @@ the selected fallback policy. Failed sources are retried during subsequent raw
 collections. Views include fallback/truncation metadata and log it on cache
 hits without loading the parser. If all captures fail, the report is still
 written and training fails clearly. Normal input inventory changes invalidate
-views; view version 9 prevents reusing views made under the old whole-file
-truncation/skip policy. Existing successful DarkFlow raw caches remain usable.
+views; raw version 8 / view version 11 invalidate the old data and view keys.
+Use a new experiment result root to avoid reusing model checkpoints from the
+old flow population.
+
+### Diagnostics
+
+`[PCAP VIEW HASH]` is emitted for HyperTor and the six comparison adapters,
+with their actual model-specific cache identities, on both cache hits and
+misses. `[PCAP FILE FLOW DISTRIBUTION]` reports original/eligible counts for
+one PCAP; `[PCAP NATIVE FLOW CAUSES]` gives original/eligible counts by native
+expiration reason, including `TCP New SYN`; `[PCAP FLOW DISTRIBUTION]` reports
+class-wide original/eligible/retained totals. Compare these logs against an
+explicit Scapy reference run (same inventory, labels, deduplication, idle
+240 s and minimum 5 packets). Native flows also differ from the historical
+CICFlowMeter 90/120 s duration GC and FIN behavior, so equal idle timeouts do
+not imply equal counts. Do not force native counts to match the old table.

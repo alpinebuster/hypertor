@@ -22,14 +22,14 @@ def _native_module():
     return pytest.importorskip("darkflow_native")
 
 
-def _tcp(reverse=False, flags=0x12, df=True, mf=False, options=False):
+def _tcp(reverse=False, flags=0x12, df=True, mf=False, options=False, seq=10):
     src, dst = b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02"
     sport, dport = 12345, 443
     if reverse:
         src, dst, sport, dport = dst, src, dport, sport
     tcp_options = b"\x01\x01\x01\x01" if options else b""
     transport = struct.pack(
-        "!HHIIBBHHH", sport, dport, 10, 0,
+        "!HHIIBBHHH", sport, dport, seq, 0,
         (5 + len(tcp_options) // 4) << 4, flags, 4096, 0, 0,
     ) + tcp_options
     ip = struct.pack(
@@ -272,7 +272,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
             return 54
 
     module = SimpleNamespace(API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
-                             FLOW_API_VERSION=1, FlowReader=Reader, FrameReader=Frames)
+                             FLOW_API_VERSION=2, FlowReader=Reader, FrameReader=Frames)
     monkeypatch.setitem(sys.modules, "darkflow_native", module)
     monkeypatch.setitem(sys.modules, "scapy.all", SimpleNamespace(conf=SimpleNamespace(l2types={1: Packet})))
     monkeypatch.setitem(sys.modules, "scapy.utils", SimpleNamespace(EDecimal=Decimal))
@@ -315,7 +315,10 @@ def test_native_flow_rejects_unsupported_options_and_old_binding(monkeypatch):
         pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))
     with pytest.raises(ValueError, match="whole nonnegative"):
         pc._raw_parse_options(dataclasses.replace(options, idle_timeout=0.5))
-    monkeypatch.setitem(sys.modules, "darkflow_native", SimpleNamespace(API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES))
+    monkeypatch.setitem(sys.modules, "darkflow_native", SimpleNamespace(
+        API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
+        FLOW_API_VERSION=1, FlowReader=object, FrameReader=object,
+    ))
     with pytest.raises(RuntimeError, match="flow-level ABI"):
         pc._load_darkflow_flow_native()
 
@@ -645,7 +648,7 @@ def test_native_corrupt_middle_file_isolated(tmp_path, monkeypatch):
             return [flow], (1, 1, 100_000, 100_000, 0, 0), not self.bad
 
     monkeypatch.setattr(pc, "_native_flow_reader", lambda path, options: Reader(path))
-    options = pc.PcapOptions(flow_mode="darkflow")
+    options = pc.PcapOptions(flow_mode="darkflow", fallback_backend="none")
     cache = tmp_path / "cache"
     ready, errors = pc._collect_raw_sources(tmp_path, sources, cache, options)
     assert [source["path"] for source, _ in ready] == ["a.pcap", "c.pcap"]
@@ -697,3 +700,96 @@ def test_non_format_native_errors_propagate(message):
     with pytest.raises(RuntimeError) as error:
         pc._read_native_capture("test.pcap", fail)
     assert not isinstance(error.value, pc.PcapReadError)
+
+
+def test_native_reused_tuple_has_independent_generations_and_pcaps(tmp_path, caplog):
+    """The new SYN starts another eligible flow, but its retransmit does not."""
+    _native_module()
+    module = pc._load_darkflow_flow_native()
+    frames = []
+    for isn in (100, 900):
+        frames += [
+            _tcp(flags=2, seq=isn), _tcp(flags=2, seq=isn),
+            _tcp(reverse=True, flags=0x12, seq=isn + 10),
+            _tcp(flags=0x10, seq=isn + 1),
+            _tcp(flags=0x18, seq=isn + 1),
+        ]
+    # Third instance starts after idle expiry, even with the same ISN.
+    timed = [(i * 1_000_000, frame) for i, frame in enumerate(frames)]
+    timed += [(300_000_000_000 + i * 1_000_000, frame)
+              for i, frame in enumerate(frames[5:])]
+    options = pc.PcapOptions(flow_mode="darkflow", packet_limit=5)
+    sources = []
+    for name in ("a.pcap", "b.pcap"):
+        path = _pcap(tmp_path / name, timed)
+        flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=240, packet_limit=5))
+        assert [f[:3] for f in flows] == [(0, 6, 5), (5, 6, 5), (10, 6, 5)]
+        assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout", "Exporter Shutdown"]
+        assert stats[:2] == (15, 15)
+        assert [np.frombuffer(f[8], dtype="<u8").tolist() for f in flows] == [list(range(i,i+5)) for i in (0,5,10)]
+        sources.append({"path": name, "label": 1, **pc._stat(path)})
+    # Bypass file deduplication for the deliberate identical test captures.
+    ready, errors = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
+    assert not errors
+    with caplog.at_level("INFO"):
+        selected, counts = pc._select_flows(ready, 0, 5, 2026)
+    assert counts == {1: 6}
+    assert len({(db, fid) for db, fid, _ in selected[1]}) == 6
+    assert "TCP New SYN" in caplog.text
+    assert "[PCAP FILE FLOW DISTRIBUTION]" in caplog.text
+
+
+def test_corrupt_capture_retries_only_that_file_with_scapy(tmp_path, monkeypatch, caplog):
+    # Two healthy captures intentionally share local flow ID zero.
+    names = ["a.pcap", "b.pcap", "c.pcap"]
+    for name in names:
+        (tmp_path / name).write_bytes(name.encode())
+    sources = [{"path": name, "label": 1, **pc._stat(tmp_path / name)} for name in names]
+    raw = np.zeros((15, 5), dtype="<f8")
+    flow = (0, 6, 5, 100, 100, "Exporter Shutdown", raw.tobytes(), b"\x28" * 5,
+            np.arange(5, dtype="<u8").tobytes())
+    calls = []
+
+    class Reader:
+        def __init__(self, path):
+            self.path = path
+            self.calls = 0
+            calls.append((path.name, "darkflow"))
+        def read_batch(self):
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("corrupt record at offset 80965912: longer than 1048576 bytes")
+            return [flow], (5, 5, 100_000, 100_000, 0, 0), self.path.name != "b.pcap"
+
+    def scapy_packets(path, capture, *, parser_backend, flow_mode, **kwargs):
+        assert (path.name, parser_backend, flow_mode) == ("b.pcap", "scapy", "legacy")
+        calls.append((path.name, "scapy"))
+        for i in range(5):
+            record = pc.PacketRecord(time_ns=i * 1000, version=4, protocol=6,
+                src="10.0.0.1", dst="10.0.0.2", sport=12345, dport=443,
+                length=40, flags=16, sequence=i, window=100, ttl=64, df=0, mf=0)
+            pc._update_capture_stats(capture, record.time_ns)
+            yield record
+
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda path, options: Reader(path))
+    monkeypatch.setattr(pc, "_iter_packet_records", scapy_packets)
+    options = pc.PcapOptions(flow_mode="darkflow")
+    with caplog.at_level("INFO"):
+        ready, errors = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
+        selected, counts = pc._select_flows(ready, 0, 5, 2026)
+    assert calls == [("a.pcap", "darkflow"), ("b.pcap", "darkflow"), ("b.pcap", "scapy"), ("c.pcap", "darkflow")]
+    assert not errors and counts == {1: 3}
+    assert [source["_effective_flow_mode"] for source, _ in ready] == ["darkflow", "legacy", "darkflow"]
+    assert [fid for _, fid, _ in selected[1]] == [0, 0, 0]
+    assert len({db for db, _, _ in selected[1]}) == 3
+    assert len(list((tmp_path / "cache").rglob("*.sqlite3"))) == 3
+    assert not list((tmp_path / "cache").rglob("*.tmp"))
+    assert "[PCAP FALLBACK] b.pcap" in caplog.text
+    assert "[PCAP FLOW DISTRIBUTION]" in caplog.text
+
+
+def test_view_hash_logs_actual_identity_on_every_call(caplog, tmp_path):
+    with caplog.at_level("INFO"):
+        for _ in range(2):
+            pc.log_pcap_view_hash("a" * 64, "tcub", "maml/train-test", tmp_path / "cache.npz")
+    assert caplog.text.count("[PCAP VIEW HASH] hash=" + "a" * 64) == 2

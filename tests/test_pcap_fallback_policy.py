@@ -25,7 +25,7 @@ def test_missing_darkflow_extension_raises_typed_fallback_error(monkeypatch):
         pc._load_darkflow_native()
 
 
-def test_collect_raw_sources_retries_missing_darkflow_with_scapy(tmp_path, monkeypatch):
+def test_collect_raw_sources_retries_missing_packet_decoder_with_scapy(tmp_path, monkeypatch):
     import json
     import sqlite3
     import struct
@@ -37,7 +37,7 @@ def test_collect_raw_sources_retries_missing_darkflow_with_scapy(tmp_path, monke
     )
     options = pc.PcapOptions(
         parser_backend="darkflow",
-        flow_mode="darkflow",
+        flow_mode="legacy",
         fallback_backend="scapy",
     )
     records = [{"path": capture.name, **pc._stat(capture)}]
@@ -102,3 +102,17 @@ def test_netmambaplus_sequence_source_records_darkflow_scapy_fallback():
     assert choose("darkflow", native) == "darkflow_native_flow"
     assert choose("darkflow", fallback) == "scapy_legacy_fallback"
     assert choose("darkflow", mixed) == "darkflow_native_flow_with_scapy_fallback"
+
+
+def test_missing_native_flow_binding_does_not_downgrade_dataset(tmp_path, monkeypatch):
+    path = tmp_path / "a.pcap"
+    path.write_bytes(b"test")
+    calls = []
+    def fail(root, source, cache, options):
+        calls.append(options.parser_backend)
+        raise pc.DarkFlowUnavailableError("rebuild the binding")
+    monkeypatch.setattr(pc, "_raw_cache", fail)
+    with pytest.raises(pc.DarkFlowUnavailableError, match="rebuild the binding"):
+        pc._collect_raw_sources(tmp_path, [{"path": path.name, **pc._stat(path)}],
+                                tmp_path / "cache", pc.PcapOptions(flow_mode="darkflow"))
+    assert calls == ["darkflow"]

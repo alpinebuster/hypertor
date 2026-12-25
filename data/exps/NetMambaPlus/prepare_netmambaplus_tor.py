@@ -522,6 +522,7 @@ def prepare(args):
     )
     if out.suffix != ".npz":
         raise ValueError("--output must end with .npz")
+    pc.log_pcap_view_hash(key, args.dataset, f"netmambaplus/{pool}", out)
 
     # An explicit output still has its full fingerprint checked, unlike a shell file-exists check
     with pc._build_lock(out.with_suffix(".lock")):

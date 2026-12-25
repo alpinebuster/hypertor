@@ -35,8 +35,8 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 7
-VIEW_CACHE_VERSION = 10  # Rebuild views for the expanded DarkFlow->Scapy fallback contract.
+RAW_CACHE_VERSION = 8
+VIEW_CACHE_VERSION = 11  # New native TCP generation semantics and per-PCAP fallback.
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -45,7 +45,7 @@ CIC_GC_DURATION_NS = 90 * 1_000_000_000
 CIC_TRIGGER_DURATION_NS = 120 * 1_000_000_000
 PYTHON_FLOW_MODES = ("cicflowmeter", "legacy")
 FLOW_MODES = (*PYTHON_FLOW_MODES, "darkflow")
-DARKFLOW_FLOW_API_VERSION = 1
+DARKFLOW_FLOW_API_VERSION = 2
 DARKFLOW_ACTIVE_TIMEOUT = 3600
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 60
 PARSER_BACKENDS = ("darkflow", "scapy")
@@ -176,7 +176,7 @@ class PcapOptions:
     flow_mode: str = "cicflowmeter"
     parser_backend: str = "darkflow"
     # DarkFlow remains primary. Scapy is used only for recognized DarkFlow
-    # container/linktype compatibility failures, never as a silent default.
+    # capture-format failures, never as a silent default.
     fallback_backend: str = "scapy"
 
 
@@ -1551,6 +1551,12 @@ def _replay_selected_flows(
     return result
 
 
+def log_pcap_view_hash(identity, dataset, view, path):
+    """Log the actual model-specific cache key, on hits and misses alike."""
+    LOG.info("[PCAP VIEW HASH] hash=%s | dataset=%s | view=%s | path=%s",
+             identity, dataset, view, path)
+
+
 def _raw_cache(
     root: Path,
     source: dict[str, Any],
@@ -1599,14 +1605,13 @@ def _log_skipped_pcap(error):
 
 
 def _darkflow_fallback_reason(error: Exception) -> str | None:
-    """Return a reason only for known DarkFlow compatibility failures.
+    """Retry typed capture-format failures with Scapy, never arbitrary errors.
 
-    Scapy fallback is safe for recognized capture/linktype incompatibilities
-    and for a missing/incompatible optional DarkFlow binding.  It must not hide
-    corrupt packet records, I/O errors, or arbitrary parser bugs.
+    Missing bindings are handled separately: native-flow mode must not
+    silently downgrade the whole dataset to Scapy.
     """
     message = str(error)
-    if isinstance(error, DarkFlowUnavailableError):
+    if isinstance(error, (PcapReadError, DarkFlowUnavailableError)):
         return message
     if re.search(r"unsupported PCAP linktype \d+", message):
         return message
@@ -1644,13 +1649,11 @@ def _log_fallback_pcap(fallback):
 
 
 def _collect_raw_sources(root, sources, cache, options):
-    """Build/reuse each raw cache independently, with narrow Scapy fallback.
+    """Build/reuse independent per-PCAP caches, retrying format errors only.
 
-    DarkFlow remains the primary parser. Recognized linktype/pcapng block
-    incompatibilities and a missing/incompatible DarkFlow binding are retried
-    with Scapy. Corrupt records and I/O failures are not hidden. A failed
-    fallback is reported and the file is skipped; successful per-PCAP caches
-    remain independently reusable.
+    In native-flow mode a missing/incompatible binding is a setup error, not
+    a broken capture. Other modes keep their optional decoder fallback.
+    A failed Scapy retry is reported; healthy captures stay native.
     """
     ready, errors, fallbacks = [], [], []
     report = _pcap_error_report_path(root, cache, options)
@@ -1666,6 +1669,8 @@ def _collect_raw_sources(root, sources, cache, options):
                     "_fallback_reason": None,
                 }
             except (PcapReadError, DarkFlowUnavailableError) as exc:
+                if options.flow_mode == "darkflow" and isinstance(exc, DarkFlowUnavailableError):
+                    raise  # Binding v2 must be installed; never switch all captures.
                 # Do not silently exclude a file changed during extraction.
                 if _stat(root / source["path"]) != {
                     k: source[k] for k in ("size", "mtime_ns")
@@ -1790,6 +1795,7 @@ def _select_flows(raw_sources, limit: int, minimum: int, seed: int):
         raise ValueError("samples_per_label must be nonnegative (0 means all)")
     selected: dict[int, list[tuple[Path, int, str]]] = defaultdict(list)
     counts: dict[int, int] = defaultdict(int)
+    original: dict[int, int] = defaultdict(int)
     rngs = {
         label: np.random.default_rng(
             np.random.SeedSequence(
@@ -1801,6 +1807,27 @@ def _select_flows(raw_sources, limit: int, minimum: int, seed: int):
     for source, database in raw_sources:
         label = source["label"]
         with _read_db(database) as connection:
+            total, eligible = connection.execute(
+                "SELECT COUNT(*), COUNT(CASE WHEN n >= ? THEN 1 END) FROM flows",
+                (minimum,),
+            ).fetchone()
+            original[label] += total
+            # The native ID is a capture-local first packet ordinal. Never
+            # group by five-tuple or merge IDs from separate databases.
+            LOG.info("[PCAP FILE FLOW DISTRIBUTION] %s | label=%s | original=%d | "
+                     "eligible=%d | minimum_packets=%d | parser=%s | mode=%s",
+                     source["path"], label, total, eligible, minimum,
+                     source.get("_effective_parser_backend", "unknown"),
+                     source.get("_effective_flow_mode", "unknown"))
+            if source.get("_effective_flow_mode") == "darkflow":
+                causes = connection.execute(
+                    "SELECT m.expire_cause, COUNT(*), "
+                    "COUNT(CASE WHEN f.n >= ? THEN 1 END) "
+                    "FROM native_flow_meta m JOIN flows f ON m.id=f.id "
+                    "GROUP BY m.expire_cause ORDER BY m.expire_cause", (minimum,)
+                ).fetchall()
+                LOG.info("[PCAP NATIVE FLOW CAUSES] %s | original/eligible=%s",
+                         source["path"], {cause: (n, e) for cause, n, e in causes})
             for (identity,) in connection.execute(
                 "SELECT id FROM flows WHERE n >= ? ORDER BY id", (minimum,)
             ):
@@ -1813,6 +1840,10 @@ def _select_flows(raw_sources, limit: int, minimum: int, seed: int):
                     position = int(rngs[label].integers(counts[label]))
                     if position < limit:
                         group[position] = reference
+    LOG.info("[PCAP FLOW DISTRIBUTION] minimum_packets=%d | original=%s | eligible=%s | retained=%s",
+             minimum, dict(sorted(original.items())),
+             {label: counts.get(label, 0) for label in sorted(original)},
+             {label: len(selected.get(label, ())) for label in sorted(original)})
     if limit == 0:
         mismatched = {
             label: (len(selected.get(label, ())), count)

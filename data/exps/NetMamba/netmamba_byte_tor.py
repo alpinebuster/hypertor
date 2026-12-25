@@ -527,6 +527,7 @@ def prepare_data(args, netmamba_root):
         / args.dataset
         / f"{cache_key}.npz"
     )
+    pc.log_pcap_view_hash(cache_key, args.dataset, "netmamba_byte/train-test", split_cache)
 
     cached = (
         None if args.rebuild_cache else _read_byte_split_cache(split_cache, cache_key)

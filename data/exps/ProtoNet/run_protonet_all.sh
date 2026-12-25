@@ -45,7 +45,7 @@ fi
 : "${SAMPLES_PER_LABEL:=0}"
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
-: "${PCAP_FLOW_MODE:=cicflowmeter}"
+: "${PCAP_FLOW_MODE:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${IDLE_TIMEOUT:=240}"
 : "${RECURSIVE:=1}"

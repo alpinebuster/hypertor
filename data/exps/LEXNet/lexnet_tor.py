@@ -164,6 +164,7 @@ def load_pool(args, augment):
         ]
     )
     out = Path(args.cache_dir) / "lexnet" / args.dataset / (key + ".npz")
+    pc.log_pcap_view_hash(key, args.dataset, "lexnet/flow-pool", out)
     if out.is_file():
         with np.load(out, allow_pickle=False) as f:
             return {
@@ -1165,7 +1166,7 @@ def parser():
     p.add_argument(
         "--pcap-flow-mode",
         choices=("cicflowmeter", "legacy", "darkflow"),
-        default="cicflowmeter",
+        default="darkflow",
         help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--tcp-aug", action="store_true")

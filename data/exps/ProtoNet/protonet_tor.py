@@ -409,6 +409,7 @@ def load_split_data(args):
         / args.dataset
         / f"{cache_key}.npz"
     )
+    pc.log_pcap_view_hash(cache_key, args.dataset, "protonet/train-test", split_cache)
 
     cached = _read_protonet_split_cache(
         split_cache, cache_key, args.height, args.seq_len
@@ -761,7 +762,7 @@ def parser():
     p.add_argument(
         "--pcap-flow-mode",
         choices=("cicflowmeter", "legacy", "darkflow"),
-        default="cicflowmeter",
+        default="darkflow",
         help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--train-fraction", type=float, default=0.8)

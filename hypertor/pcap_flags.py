@@ -20,7 +20,7 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_enum(
     "pcap_flow_mode",
-    "cicflowmeter",
+    "darkflow",
     ["cicflowmeter", "legacy", "darkflow"],
     "CICFlowMeter, legacy HyperTor sessions, or native DarkFlow FlowTable (requires darkflow backend).",
 )
@@ -34,7 +34,7 @@ flags.DEFINE_enum(
     "pcap_fallback_backend",
     "scapy",
     ["none", "scapy"],
-    "Fallback for recognized DarkFlow container/linktype failures or an unavailable/incompatible DarkFlow binding.",
+    "Fallback for per-capture DarkFlow format failures. Native flow mode requires a compatible binding.",
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
