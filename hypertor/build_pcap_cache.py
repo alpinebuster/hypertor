@@ -29,7 +29,15 @@ def main(argv):
             raise app.UsageError(
                 "`--data_unlabeled_pcap_dir` is required with `--use_unlabeled`"
             )
-    elif FLAGS.data_unlabeled_pcap_dir or FLAGS.test_unlabeled_pcap_dir:
+        if FLAGS.test_unlabeled_pcap_dir or FLAGS.test_unlabeled_pcap_label_map:
+            raise app.UsageError(
+                "Test-time auxiliary flows are disabled; only the Train auxiliary pool is cached"
+            )
+    elif FLAGS.test_unlabeled_pcap_dir or FLAGS.test_unlabeled_pcap_label_map:
+        raise app.UsageError(
+            "Test-time auxiliary flows are disabled; only Train auxiliary PCAPs may be cached"
+        )
+    elif FLAGS.data_unlabeled_pcap_dir:
         raise app.UsageError("Pass `--use_unlabeled` to build auxiliary PCAP caches")
 
     config = DatasetConfig(
@@ -70,28 +78,19 @@ def main(argv):
         del data, array  # Release labeled arrays before loading auxiliary pools
 
     if FLAGS.use_unlabeled:
-        for role, path, label_map in (
-            ("train", FLAGS.data_unlabeled_pcap_dir, FLAGS.unlabeled_pcap_label_map),
-            (
-                "test",
-                FLAGS.test_unlabeled_pcap_dir,
-                FLAGS.test_unlabeled_pcap_label_map,
-            ),
-        ):
-            if not path:
-                continue
-
-            pool = load_unlabeled_pcap_dataset(
-                config, path, flows_shape, label_map=label_map
-            )
-            logging.info(
-                "role=%s label=%d class=Unlabeled shape=%s dtype=%s",
-                role,
-                UNLABELED_ID,
-                pool.shape,
-                pool.dtype,
-            )
-            del pool
+        pool = load_unlabeled_pcap_dataset(
+            config,
+            FLAGS.data_unlabeled_pcap_dir,
+            flows_shape,
+            label_map=FLAGS.unlabeled_pcap_label_map,
+        )
+        logging.info(
+            "role=train label=%d class=Unlabeled shape=%s dtype=%s",
+            UNLABELED_ID,
+            pool.shape,
+            pool.dtype,
+        )
+        del pool
 
 
 if __name__ == "__main__":

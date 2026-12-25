@@ -723,7 +723,9 @@ def choose_classes(train_data, test_data, args):
             args,
             {c: len(train_data[c]) for c in labels},
             {c: len(test_data[c]) for c in labels},
-            val_fraction=args.capacity_val_fraction if args.val_episodes else 0.0,
+            # Validation episodes use the complete outer Train pool; there is
+            # no second Fit/Validation split to reserve capacity for.
+            val_fraction=0.0,
         )
 
     k_by_class = getattr(args, "k_shot_by_class", None) or args.k_shot
@@ -1442,8 +1444,11 @@ def parser():
     p.add_argument(
         "--capacity-val-fraction",
         type=float,
-        default=0.1,
-        help="Fractional Train-capacity reserve used by the per-class adaptive K/Q planner; validation episodes use outer Train.",
+        default=0.0,
+        help=(
+            "Deprecated compatibility flag. Validation episodes use the full outer "
+            "Train pool, so this must remain 0."
+        ),
     )
     p.add_argument(
         "--val-episodes",
@@ -1538,6 +1543,12 @@ def main():
         or args.weight_decay < 0
     ):
         raise ValueError("Invalid preprocessing, split or optimizer configuration")
+    if not 0 <= args.capacity_val_fraction < 1:
+        raise ValueError("--capacity-val-fraction must be in [0, 1)")
+    if args.val_episodes and args.capacity_val_fraction != 0:
+        raise ValueError(
+            "--capacity-val-fraction must be 0: validation episodes use the full outer Train pool"
+        )
 
     netmamba_root = setup_upstream(args.netmamba_root)
     if not args.cuda_smoke_test:

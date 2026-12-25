@@ -203,7 +203,7 @@ for dataset in $DATASETS; do
 
   class_tag="${class_labels//,/+}"
   class_tag="${class_tag//-/_}"
-  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v1"
+  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v2"
 
   echo
   echo "========== dataset=$dataset labels=$class_labels classes=$nb_classes =========="
@@ -314,7 +314,7 @@ for dataset in $DATASETS; do
 
   if want_method netmambaplus; then
     plus_split_tag="$split_tag"
-    if [[ "$PCAP_FLOW_MODE" == darkflow ]]; then plus_split_tag="${split_tag}_seqdarkflow_v2"; fi
+    if [[ "$PCAP_FLOW_MODE" == darkflow ]]; then plus_split_tag="${split_tag}_seqdarkflow_v3"; fi
     data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$plus_split_tag"
     prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$plus_split_tag"
     rebuild_args=()
@@ -339,6 +339,7 @@ for dataset in $DATASETS; do
       --packet-limit "$PACKET_LIMIT" \
       --idle-timeout "$IDLE_TIMEOUT" \
       --pcap-backend darkflow \
+      --pcap-fallback-backend scapy \
       --pcap-flow-mode "$PCAP_FLOW_MODE" \
       --fingerprint "$FINGERPRINT" \
       --size-key "$SIZE_KEY" \

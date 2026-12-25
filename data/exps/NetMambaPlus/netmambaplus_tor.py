@@ -42,6 +42,53 @@ def parse_labels(text):
     return out
 
 
+def validate_sequence_source(meta):
+    if meta.get("byte_backend") != "scapy" or meta.get("byte_source") != "scapy_packet_decoder":
+        raise ValueError("NetMamba+ byte inputs must be decoded by Scapy")
+    if meta.get("pcap_flow_mode") == "darkflow" and meta.get("pcap_backend") != "darkflow":
+        raise ValueError("DarkFlow sequence extraction requires the DarkFlow PCAP backend")
+    captures = meta.get("effective_capture_modes")
+    if not isinstance(captures, list) or not captures:
+        raise ValueError("Paired cache is missing its effective per-PCAP parser manifest")
+    if any(row.get("fallback_reason") for row in captures) and meta.get(
+        "pcap_fallback_backend"
+    ) != "scapy":
+        raise ValueError("Cache records a Scapy fallback that is not enabled in its metadata")
+    if meta.get("pcap_flow_mode") == "darkflow":
+        if any(
+            not isinstance(row, dict)
+            or row.get("flow_mode") not in {"darkflow", "legacy"}
+            or (
+                row.get("flow_mode") == "darkflow"
+                and (
+                    row.get("parser_backend") != "darkflow"
+                    or row.get("fallback_reason") is not None
+                )
+            )
+            or (
+                row.get("flow_mode") == "legacy"
+                and (
+                    row.get("parser_backend") != "scapy"
+                    or not row.get("fallback_reason")
+                )
+            )
+            for row in captures
+        ):
+            raise ValueError("Invalid effective parser mode in DarkFlow fallback manifest")
+        modes = {row["flow_mode"] for row in captures}
+        expected_source = (
+            "darkflow_native_flow"
+            if modes == {"darkflow"}
+            else "scapy_legacy_fallback"
+            if modes == {"legacy"}
+            else "darkflow_native_flow_with_scapy_fallback"
+        )
+        if meta.get("sequence_source") != expected_source:
+            raise ValueError("Sequence-source label does not match the effective parser manifest")
+    elif meta.get("sequence_source") != "legacy_frame_replay":
+        raise ValueError("Unexpected sequence source for the selected PCAP flow mode")
+
+
 def load_data(path, pool="test"):
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"].item()))
@@ -59,14 +106,10 @@ def load_data(path, pool="test"):
             ]
         )
 
-    if (
-        meta.get("pcap_flow_mode") == "darkflow"
-        and meta.get("sequence_source") != "darkflow_native_flow"
-    ):
-        raise ValueError("Old native-mode sequence cache; rerun prepare_netmambaplus_tor.py")
+    validate_sequence_source(meta)
 
     if (
-        meta.get("schema") != 7
+        meta.get("schema") != 8
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -76,14 +119,15 @@ def load_data(path, pool="test"):
         ]
         or meta.get("sequence_source_features")
         != ["pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq"]
-        or not isinstance(meta.get("aug_variants"), int)
-        or meta.get("aug_variants", -1) < 0
+        or meta.get("aug_variants") != 0
+        or meta.get("support_augmented_samples") != 0
         or meta.get("test_augmented_samples") != 0
+        or meta.get("augmentation_protocol") != "disabled_clean_support_clean_query"
         or meta.get("pool") != pool
         or meta.get("split_protocol") != "hypertor_flow_level_class_stratified"
     ):
         raise ValueError(
-            "Expected a current HyperTor split cache with optional Support-only views; "
+            "Expected a current HyperTor clean-only split cache; "
             "rerun prepare_netmambaplus_tor.py"
         )
     manifest = meta["split_manifest"]
@@ -116,7 +160,7 @@ def load_data(path, pool="test"):
 
     m = len(y)
     if (
-        meta.get("schema") != 7
+        meta.get("schema") != 8
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -126,8 +170,9 @@ def load_data(path, pool="test"):
         ]
         or meta.get("sequence_source_features")
         != ["pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq"]
-        or sa.shape[1] != meta.get("aug_variants")
+        or sa.shape[1] != 0
         or meta.get("test_augmented_samples") != 0
+        or meta.get("support_augmented_samples") != 0
         or meta["seq_len"] != 20
         or b.shape != (m, 1600)
         or b.dtype != np.uint8
@@ -135,7 +180,7 @@ def load_data(path, pool="test"):
         or t.shape != (m, 20)
         or sa.ndim != 3
         or sa.shape[0] != m
-        or sa.shape[1] != meta.get("aug_variants")
+        or sa.shape[1] != 0
         or sa.shape[2] != 20
         or sa.shape != ta.shape
         or ids.shape != (m,)
@@ -201,6 +246,8 @@ def make_episode(data, labels, n, k, q, rng, disjoint=True):
 
 
 def tensors(data, idx, labels, device, include_aug=False):
+    if include_aug:
+        raise ValueError("Augmented views are prohibited in Validation/Test episodes")
     b = (
         torch.as_tensor(data["bytes"][idx], device=device)
         .float()
@@ -214,16 +261,7 @@ def tensors(data, idx, labels, device, include_aug=False):
     tcp_mask = torch.as_tensor(
         data["protocols"][idx] == 6, device=device, dtype=torch.bool
     )
-    sa = (
-        torch.as_tensor(data["aug_sizes"][idx], device=device, dtype=torch.float32)
-        if include_aug
-        else None
-    )
-    ta = (
-        torch.as_tensor(data["aug_intervals"][idx], device=device, dtype=torch.float32)
-        if include_aug
-        else None
-    )
+    sa = ta = None
     return b, s, t, y, sa, ta, tcp_mask
 
 
@@ -326,42 +364,11 @@ def logits(model, b, s, t):
 def run_episode(model, groups, initial, support, query, args, device):
     b, s, t, y, sa, ta, tcp_mask = support
     qb, qs, qt, qy, _, _, _ = query
-    augmented_count = 0
     original_count = len(y)
     clean_b, clean_s, clean_t, clean_y = b, s, t, y
     weights = torch.ones(original_count, device=device)
-    if args.tcp_aug:
-        if sa is None or ta is None or sa.shape[1] < 1:
-            raise ValueError(
-                "--tcp-aug requires a cache prepared with --aug-variants >= 1"
-            )
-        if sa.shape != ta.shape or sa.shape[0] != len(y):
-            raise ValueError("invalid Support augmentation tensors")
-        # Augment only TCP Support rows. Query is always created without views.
-        use_aug = (torch.rand(len(y), device=device) < args.aug_probability) & tcp_mask
-        augmented_count = int(use_aug.sum().item())
-        if augmented_count:
-            row = torch.arange(len(y), device=device)
-            variant = torch.randint(sa.shape[1], (len(y),), device=device)
-            chosen_s = sa[row, variant]
-            chosen_t = ta[row, variant]
-            # Keep clean Support in every update; the selected simulated view
-            # is an additional training view, not a replacement or Query row.
-            aug_b, aug_s, aug_t, aug_y = (
-                b[use_aug],
-                chosen_s[use_aug],
-                chosen_t[use_aug],
-                y[use_aug],
-            )
-            b = torch.cat((b, aug_b))
-            s = torch.cat((s, aug_s))
-            t = torch.cat((t, aug_t))
-            y = torch.cat((y, aug_y))
-            weights[use_aug] = 0.5
-            weights = torch.cat((weights, weights[use_aug]))
-    elif sa is not None or ta is not None:
-        # No-Aug arms deliberately ignore cached Support views.
-        sa = ta = None
+    if sa is not None or ta is not None:
+        raise ValueError("Validation/Test Support tensors must not contain augmented views")
 
     # Include restore, fresh head, optimizer construction, and all support-only updates
     model.zero_grad(set_to_none=True)
@@ -434,8 +441,8 @@ def run_episode(model, groups, initial, support, query, args, device):
     return {
         "accuracy_pct": 100 * (out.argmax(1) == qy).float().mean().item(),
         "support_accuracy_pct": support_acc,
-        "support_augmented_count": augmented_count,
-        "support_augmented_fraction": augmented_count / max(1, original_count),
+        "support_augmented_count": 0,
+        "support_augmented_fraction": 0.0,
         "adaptation_ms": elapsed,
         "query_ms_per_episode": q_ms,
         "adaptation_peak_memory_gb": mem,
@@ -464,8 +471,8 @@ def evaluate(data, args, model, groups, device):
     ):
         raise ValueError(f"Invalid N-way or requested labels: {labels}, N={n}")
 
-    # NetMamba+ uses a held-out Support/Query pool. Source Flow IDs must be
-    # disjoint even when Support views are augmented.
+    # NetMamba+ uses a held-out clean Support/Query pool. Source Flow IDs must
+    # be disjoint; no augmented views are present in either pool.
     k_by_class = getattr(args, "k_shot_by_class", None) or args.k_shot
     q_by_class = getattr(args, "q_query_by_class", None) or args.q_query
     required_by_class = {
@@ -482,8 +489,8 @@ def evaluate(data, args, model, groups, device):
     }
     if small:
         raise ValueError(f"Insufficient classwise base-flow capacity: {small}")
-    if args.tcp_aug and data["aug_sizes"].shape[1] == 0:
-        raise ValueError("--tcp-aug requires --aug-variants >= 1 in the prepared cache")
+    if args.tcp_aug or data["aug_sizes"].shape[1] != 0:
+        raise ValueError("Validation/Test episodes must use clean, unaugmented inputs")
     if not args.disjoint:
         raise ValueError("Support/Query overlap is disabled; use --disjoint")
 
@@ -507,7 +514,7 @@ def evaluate(data, args, model, groups, device):
                 np.random.SeedSequence([args.seed, phase, idx]).generate_state(1)[0]
             )
             seed_all(seed)
-            support = tensors(data, si, sy, device, include_aug=args.tcp_aug)
+            support = tensors(data, si, sy, device)
             query = tensors(data, qi, qy, device, include_aug=False)
             row = run_episode(model, groups, initial, support, query, args, device)
 
@@ -585,22 +592,18 @@ def evaluate(data, args, model, groups, device):
             else None
         ),
         episode_plan=getattr(args, "episode_plan", None),
-        tcp_aug=bool(args.tcp_aug),
+        tcp_aug=False,
         train_tcp_aug=None,  # external official checkpoint; pretraining augmentation is unknown here
         test_tcp_aug=False,
         test_augmented_samples=0,
-        test_support_augmented=bool(args.tcp_aug),
+        test_support_augmented=False,
         test_query_augmented=False,
         support_augmented_views=int(data["meta"].get("support_augmented_samples", 0)),
-        support_aug_probability=float(args.aug_probability) if args.tcp_aug else 0.0,
+        support_aug_probability=0.0,
         mean_support_augmented_per_episode=summarize(
             rows, "support_augmented_count", np.mean
         ),
-        augmentation_protocol=(
-            "support_only_tcp_aug_clean_query_pretrained_checkpoint"
-            if args.tcp_aug
-            else "none_clean_support_clean_query_pretrained_checkpoint"
-        ),
+        augmentation_protocol="disabled_clean_support_clean_query_pretrained_checkpoint",
         include_udp=bool(data["meta"].get("include_udp", False)),
         pcap_flow_mode=data["meta"].get("pcap_flow_mode", "legacy"),
         pcap_backend=data["meta"].get("pcap_backend", "unknown"),
@@ -703,8 +706,11 @@ def main():
     p.add_argument(
         "--capacity-val-fraction",
         type=float,
-        default=0.1,
-        help="Fractional Train-capacity reserve used by the per-class adaptive K/Q planner; adaptation validation uses a separate Train cache.",
+        default=0.0,
+        help=(
+            "Deprecated compatibility flag. Adaptation-validation episodes use the "
+            "full outer Train cache, so this must remain 0."
+        ),
     )
     p.add_argument("--val-episodes", type=int, default=16)
     p.add_argument(
@@ -731,8 +737,17 @@ def main():
         default=True,
         help="Require distinct original Flow IDs for Support and Query (always enabled)",
     )
-    p.add_argument("--tcp-aug", action="store_true")
-    p.add_argument("--aug-probability", type=float, default=0.5)
+    p.add_argument(
+        "--tcp-aug",
+        action="store_true",
+        help="Deprecated; rejected because Validation/Test Support and Query must remain clean",
+    )
+    p.add_argument(
+        "--aug-probability",
+        type=float,
+        default=0.0,
+        help="Deprecated compatibility flag; augmentation is disabled for Validation/Test",
+    )
     p.add_argument("--ft-steps", type=int, default=20)
     p.add_argument("--ft-batch-size", type=int, default=16)
     p.add_argument("--query-batch-size", type=int, default=0)
@@ -775,9 +790,18 @@ def main():
         or a.query_batch_size < 0
         or a.warmup < 0
         or not 0 <= a.aug_probability <= 1
+        or not 0 <= a.capacity_val_fraction < 1
         or a.ft_lr <= 0
     ):
         p.error("invalid experiment settings")
+    if a.val_episodes and a.capacity_val_fraction != 0:
+        p.error(
+            "--capacity-val-fraction must be 0: validation episodes use the full outer Train cache"
+        )
+    if a.tcp_aug or a.aug_probability != 0:
+        p.error(
+            "NetMamba+ few-shot augmentation is disabled: Validation/Test Support and Query must remain clean"
+        )
     if a.smoke_test:
         import tempfile
 
@@ -789,6 +813,7 @@ def main():
         a.eval_episodes = 2
         a.warmup = 1
         a.tcp_aug = False
+        a.aug_probability = 0.0
         a.log_every = 1
         labels = [0, 1, 2, 3, 5, 6, 7]
         a.n_way = 7
@@ -804,12 +829,25 @@ def main():
             "aug_intervals": np.empty((m, 0, 20), dtype="f"),
             "protocols": np.asarray([6] * m, dtype=np.uint8),
             "meta": {
-                "schema": 5,
+                "schema": 8,
                 "pool": "test",
                 "split_protocol": "synthetic_reference",
                 "aug_variants": 0,
                 "test_augmented_samples": 0,
                 "support_augmented_samples": 0,
+                "augmentation_protocol": "disabled_clean_support_clean_query",
+                "byte_backend": "scapy",
+                "byte_source": "scapy_packet_decoder",
+                "pcap_flow_mode": "darkflow",
+                "sequence_source": "darkflow_native_flow",
+                "effective_capture_modes": [
+                    {
+                        "path": "synthetic",
+                        "parser_backend": "darkflow",
+                        "flow_mode": "darkflow",
+                        "fallback_reason": None,
+                    }
+                ],
                 "size_key": "sizes",
                 "seq_len": 20,
             },
@@ -835,22 +873,6 @@ def main():
                 data, a, model, lambda: [{"params": model.parameters()}], device
             )
             assert result["target_params_m"] == 21 / 1e6 and result["gpu_hours"] is None
-
-            # Exercise the Support-only augmentation branch. Every synthetic
-            # source is TCP and aug_probability=1, so each Support row must use
-            # one cached view while Query remains on its clean tensors.
-            data["aug_sizes"] = rng.uniform(0, 1500, (m, 1, 20)).astype("f")
-            data["aug_intervals"] = rng.uniform(0.5, 1, (m, 1, 20)).astype("f")
-            data["meta"].update(aug_variants=1, support_augmented_samples=m)
-            a.tcp_aug = True
-            a.aug_probability = 1.0
-            a.output_dir = str(Path(d) / "support_aug")
-            aug_result = evaluate(
-                data, a, model, lambda: [{"params": model.parameters()}], device
-            )
-            assert aug_result["tcp_aug"] is True
-            assert aug_result["test_query_augmented"] is False
-            assert aug_result["mean_support_augmented_per_episode"] == 14.0
         print("CPU reference smoke test passed (not official Mamba)")
         return
 
@@ -901,7 +923,9 @@ def main():
             a,
             {c: len(manifest["train"].get(str(c), [])) for c in labels},
             {c: int(np.sum(data["labels"] == c)) for c in labels},
-            val_fraction=a.capacity_val_fraction if a.val_episodes else 0.0,
+            # Adaptation-validation episodes draw from the complete outer
+            # Train cache; no inner Fit/Validation split is performed.
+            val_fraction=0.0,
         )
 
     model, groups = official_model(a, n, data["meta"]["size_key"], device)
@@ -954,7 +978,7 @@ def main():
                     model,
                     groups,
                     initial,
-                    tensors(val, si, sy, device, include_aug=a.tcp_aug),
+                    tensors(val, si, sy, device),
                     tensors(val, qi, qy, device),
                     opts,
                     device,

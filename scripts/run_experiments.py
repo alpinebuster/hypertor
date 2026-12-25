@@ -398,11 +398,10 @@ def comparison_commands(args, cfg):
                     "--val-episodes",
                     str(args.val_episodes if args.val_fraction else 0),
                     "--capacity-val-fraction",
-                    str(args.val_fraction),
+                    "0.0",
                 ]
                 if model == "NetMambaPlus":
                     netmambaplus_python = pyenv_python("netmambaplus")
-                    aug_flags = set(AUGMENTATION_FLAGS[args.full_aug])
                     env.update(
                         # The cache/preparation adapter imports HyperTor and
                         # must run in Poetry; only the upstream NetMamba+ model
@@ -412,10 +411,10 @@ def comparison_commands(args, cfg):
                         NETMAMBAPLUS_PYTHON=netmambaplus_python,
                         NETMAMBA_PYTHON=netmambaplus_python,  # legacy launcher alias
                         PACKET_LIMIT="256",
-                        AUG_VARIANTS=str(args.comparison_aug_variants),
-                        AUG_NAGLE=str(int("--nagle" in aug_flags)),
-                        AUG_PACKET_SHIFT=str(int("--shift" in aug_flags)),
-                        AUG_PACKET_LOSS=str(int("--loss" in aug_flags)),
+                        # This adapter has no independent Train-only fine-tune
+                        # stage. Its Support/Query pools are Validation/Test, so
+                        # the clean-only protocol makes augmentation N/A.
+                        AUGS="no_aug",
                     )
                 else:
                     netmamba_python = pyenv_python("netmamba")
@@ -574,11 +573,11 @@ def comparison_split_tag(args, model):
     train = str(args.train_fraction).replace(".", "p")
     idle = str(args.idle_timeout).replace(".", "p")
     if model == "NetMamba":
-        protocol_suffix = "backendscapy_heldout_val_v6"
+        protocol_suffix = "backendscapy_heldout_val_v7"
     elif model == "NetMambaPlus":
-        protocol_suffix = "flow_disjoint_support_query_val_v6"
+        protocol_suffix = "flow_disjoint_support_query_val_v7"
         if args.pcap_flow_mode == "darkflow":
-            protocol_suffix = "seqdarkflow_v2_" + protocol_suffix
+            protocol_suffix = "seqdarkflow_v3_" + protocol_suffix
     else:
         protocol_suffix = "clean_support_query_val_v6"
 
@@ -651,7 +650,11 @@ def collect_comparison_results(args):
 
     for dataset in args.datasets:
         for model in COMPARISON_LAUNCHERS:
-            augments = ("no_aug",) if model == "NetMamba" else ("no_aug", "aug")
+            augments = (
+                ("no_aug",)
+                if model in ("NetMamba", "NetMambaPlus")
+                else ("no_aug", "aug")
+            )
             for shot in shots:
                 for aug in augments:
                     group = []
@@ -696,6 +699,29 @@ def collect_comparison_results(args):
                             else:
                                 summary[metric] = None
                         values[model, dataset, shot, aug] = summary
+            if model == "NetMambaPlus":
+                for shot in shots:
+                    for seed in args.seeds:
+                        rows.append(
+                            {
+                                "kind": "baseline",
+                                "table": "main",
+                                "row": f"{shot}-aug",
+                                "column": dataset,
+                                "dataset": dataset,
+                                "model": model,
+                                "k": shot,
+                                "aug": "aug",
+                                "vp": "native",
+                                "seed": seed,
+                                "status": "not_applicable",
+                                "reason": (
+                                    "The native few-shot adapter has no Train-only "
+                                    "augmentation stage; Validation/Test Support and Query stay clean."
+                                ),
+                                "run_dir": "",
+                            }
+                        )
     return values, rows
 
 
@@ -958,7 +984,11 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
     for dataset in args.datasets:
         command_file = str(command_by_dataset.get(dataset, ""))
         for model in COMPARISON_LAUNCHERS:
-            augments = ("no_aug",) if model == "NetMamba" else ("no_aug", "aug")
+            augments = (
+                ("no_aug",)
+                if model in ("NetMamba", "NetMambaPlus")
+                else ("no_aug", "aug")
+            )
             for shot in comparison_shots:
                 for aug in augments:
                     for seed in args.seeds:
@@ -996,6 +1026,37 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                                     and shot == EFFICIENCY_SHOT
                                     and aug == "no_aug"
                                 ),
+                            }
+                        )
+
+            if model == "NetMambaPlus":
+                for shot in comparison_shots:
+                    for seed in args.seeds:
+                        records.append(
+                            {
+                                "kind": "baseline",
+                                "table": "main",
+                                "row": f"{shot}-aug",
+                                "column": dataset,
+                                "dataset": dataset,
+                                "model": model,
+                                "k": shot,
+                                "seq_len": args.seq_len,
+                                "aug": "aug",
+                                "vp": "native",
+                                "aux": "",
+                                "u": 0,
+                                "profile": False,
+                                "seed": seed,
+                                "status": "not_applicable",
+                                "reason": (
+                                    "The native few-shot adapter has no Train-only "
+                                    "augmentation stage; Validation/Test Support and Query stay clean."
+                                ),
+                                "run_dir": "",
+                                "command_file": command_file,
+                                "gpu": gpu_assignments.get(("baseline", dataset, model)),
+                                "reuse_efficiency": False,
                             }
                         )
 
@@ -1529,7 +1590,9 @@ def boolean(name, value):
 
 
 def base_flags(args, config, run):
-    pcap, labels, label_map, aux_train, aux_test = path_for(args, config, run)
+    pcap, labels, label_map, aux_train, _aux_test = path_for(args, config, run)
+    if not run.u:
+        aux_train = ""
     label_ids = parse_label_spec(labels)
     n = args.n_way if args.n_way is not None else len(label_ids)
     if not 2 <= n <= len(label_ids):
@@ -1631,7 +1694,6 @@ def base_flags(args, config, run):
         boolean("use_unlabeled", bool(run.u)),
         f"--unlabeled_samples_per_class={run.u}",
         f"--data_unlabeled_pcap_dir={aux_train}",
-        f"--test_unlabeled_pcap_dir={aux_test}",
         f"--num_task_evals={args.eval_episodes}",
         "--num_eval_batches=1",
         f"--profile_episodes={args.profile_episodes}",
@@ -1838,7 +1900,7 @@ def collect(args, cells, jobs):
         model = "NetMambaPlus" if method == "NetMamba+" else method
         if method == "HyperTransformer":
             return "--"
-        if method == "NetMamba" and aug == "aug":
+        if method in ("NetMamba", "NetMamba+", "NetMambaPlus") and aug == "aug":
             return "N/A"
         x = comparison_values.get((model, dataset, shot, aug), {}).get(
             "accuracy_pct"

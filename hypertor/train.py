@@ -674,26 +674,16 @@ def train(
                 pcap_query_per_class=query_map,
             )
 
-    train_batch_provider, test_batch_provider = (
+    train_batch_provider, val_batch_provider = (
         multi_flow_context.build_batch_providers(
             numpy_arr,
             model_config,
             dataset_config,
-            test_dataset_config,
-            test_numpy_arr=test_numpy_arr,
+            validation_dataset_config=test_dataset_config,
+            validation_numpy_arr=test_numpy_arr,
             enabled=FLAGS.use_unlabeled,
             train_path=FLAGS.data_unlabeled_pcap_dir,
-            test_path=(
-                FLAGS.data_unlabeled_pcap_dir
-                if FLAGS.test_unlabeled_pcap_dir and train_config.validation_every
-                else ""
-            )
-            if dataset_config.pcap_train_fraction
-            else FLAGS.test_unlabeled_pcap_dir,
             train_label_map=FLAGS.unlabeled_pcap_label_map,
-            test_label_map=FLAGS.unlabeled_pcap_label_map
-            if dataset_config.pcap_train_fraction
-            else FLAGS.test_unlabeled_pcap_label_map,
             validation_fraction=FLAGS.pcap_val_fraction
             if dataset_config.pcap_train_fraction and train_config.validation_every
             else 0.0,
@@ -894,7 +884,7 @@ def train(
             variable_proto_config=variable_proto_config,
             default_optimizer_config=optimizer_config,
             state=state,
-            batch_provider=(train_batch_provider, test_batch_provider),
+            batch_provider=(train_batch_provider, val_batch_provider),
         )
         updating_vp = True
         del state

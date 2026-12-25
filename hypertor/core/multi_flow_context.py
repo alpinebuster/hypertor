@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import random
-from pathlib import Path
 from typing import Optional
 
 from absl import logging
@@ -57,7 +55,7 @@ def load_context(data_config, path, flows_shape, *, label_map=""):
     )
 
 
-def append_context(batch, pool, n_way, count, data_config):
+def append_context(batch, pool, n_way, count, data_config, *, augment_context=True):
     """Append exactly count unlabeled samples to support only; queries unchanged."""
     if count <= 0 or len(pool) < count:
         raise ValueError(f"Need {count} distinct auxiliary rows; available={len(pool)}")
@@ -74,17 +72,19 @@ def append_context(batch, pool, n_way, count, data_config):
 
     indices = np.random.choice(len(pool), size=count, replace=False)
     selected = torch.from_numpy(np.asarray(pool[indices], dtype=np.float32))
-    # The auxiliary pool is one unknown group; no class-conditioned augmentation
-    config = datasets.AugmentationConfig(
-        random_config=datasets.RandomizedAugmentationConfig(
-            smooth_probability=data_config.smooth_probability,
-            negate_probability=data_config.negate_probability,
+    # Only Train context may receive randomized feature augmentation.  The
+    # Validation context is drawn from its own Train-only pool but stays clean.
+    if augment_context:
+        config = datasets.AugmentationConfig(
+            random_config=datasets.RandomizedAugmentationConfig(
+                smooth_probability=data_config.smooth_probability,
+                negate_probability=data_config.negate_probability,
+            )
         )
-    )
-    config.randomize()
-    selected = config.process(
-        selected, augment_individually=data_config.augment_individually
-    )
+        config.randomize()
+        selected = config.process(
+            selected, augment_individually=data_config.augment_individually
+        )
     selected = selected.to(batch.transformer_samples)
     if selected.shape[1:] != batch.transformer_samples.shape[1:]:
         raise ValueError("Labeled and unlabeled flow feature shapes differ")
@@ -118,13 +118,16 @@ def build_batch_providers(
     test_numpy_arr=None,
     enabled=False,
     train_path="",
-    test_path="",
     train_label_map="",
-    test_label_map="",
     pretrain_shared_feature=False,
     validation_fraction=0.0,
 ):
-    """Construct providers once; the disabled branch performs no auxiliary I/O."""
+    """Build Train/Validation providers from the Train-only auxiliary pool.
+
+    Auxiliary flows are split into disjoint Train and Validation pools.  The
+    returned Test provider is always labeled-only; test-time auxiliary context
+    is intentionally not part of this API.
+    """
     if test_numpy_arr is None:
         test_numpy_arr = numpy_arr
     if not enabled:
@@ -154,16 +157,18 @@ def build_batch_providers(
     count = n * u_per_class
     train_cfg = dataclasses.replace(dataset_config, num_unlabeled_per_class=0)
     test_cfg = dataclasses.replace(test_dataset_config, num_unlabeled_per_class=0)
-    if test_path and not test_cfg.balanced_batches:
-        raise ValueError(
-            "Unlabeled auxiliary-context test requires `balanced_batches=True`"
-        )
+    if not 0.0 <= validation_fraction < 1.0:
+        raise ValueError("validation_fraction must be in [0, 1)")
 
     train_pool = load_context(
         train_cfg, train_path, model_config.flows_shape, label_map=train_label_map
     )
-    test_pool: Optional[np.ndarray] = None
-    if test_path and validation_fraction:
+    validation_pool: Optional[np.ndarray] = None
+    if validation_fraction:
+        if not test_cfg.balanced_batches:
+            raise ValueError(
+                "Unlabeled auxiliary-context Validation requires `balanced_batches=True`"
+            )
         if len(train_pool) < 2 * count:
             raise ValueError(
                 f"Need at least {2 * count} independent Train auxiliary rows for Fit/Validation"
@@ -176,34 +181,22 @@ def build_batch_providers(
             len(train_pool) - count,
             max(count, round(len(train_pool) * validation_fraction)),
         )
-        test_pool, train_pool = train_pool[order[:nv]], train_pool[order[nv:]]
-    elif test_path:
-        if (
-            Path(test_path).expanduser().resolve()
-            == Path(train_path).expanduser().resolve()
-        ):
-            if not train_cfg.pcap_train_fraction:
-                logging.warning(
-                    "[UNLABELED] Train/test context directory is identical; verify the split before reporting results"
-                )
-        test_pool = load_context(
-            test_cfg, test_path, model_config.flows_shape, label_map=test_label_map
-        )
+        validation_pool, train_pool = train_pool[order[:nv]], train_pool[order[nv:]]
 
-    for name, pool in (("train", train_pool), ("test", test_pool)):
+    for name, pool in (("train", train_pool), ("validation", validation_pool)):
         if pool is not None and len(pool) < count:
             raise ValueError(
                 f"{name} context requires {count} rows; available={len(pool)}"
             )
     logging.info(
-        "[UNLABELED] N=%d labeled=%d train_context=%d test_context=%d",
+        "[UNLABELED] N=%d labeled=%d train_context=%d validation_context=%d test_context=0",
         n,
         labeled_count,
         count,
-        count if test_pool is not None else 0,
+        count if validation_pool is not None else 0,
     )
 
-    def provider(arr, cfg, pool):
+    def provider(arr, cfg, pool, *, augment_context):
         # Copy only the episode-size config; keep all live model/prototype settings intact
         labeled_model_cfg = dataclasses.replace(
             model_config, num_transformer_samples=labeled_count
@@ -212,51 +205,41 @@ def build_batch_providers(
         if pool is None:
             return dataclasses.replace(batch, real_class_min=None, real_class_max=None)
 
-        return append_context(batch, pool, n, count, cfg)
+        return append_context(
+            batch, pool, n, count, cfg, augment_context=augment_context
+        )
 
-    return lambda: provider(numpy_arr, train_cfg, train_pool), lambda: provider(
-        test_numpy_arr, test_cfg, test_pool
+    return (
+        lambda: provider(
+            numpy_arr, train_cfg, train_pool, augment_context=True
+        ),
+        lambda: provider(
+            test_numpy_arr, test_cfg, validation_pool, augment_context=False
+        ),
     )
 
 
 def evaluation_provider(
     arr, model_config, cfg, path, label_map="", *, context_seed=2027
 ):
-    """Use real auxiliary flows in evaluation, never masked labeled examples."""
+    """Create a labeled-only Test provider.
+
+    ``path`` and ``label_map`` remain for CLI compatibility, but non-empty
+    values are rejected: auxiliary flows are a Train/Validation resource and
+    must never enter Test episodes.
+    """
+    if path or label_map:
+        raise ValueError(
+            "Test-time unlabeled auxiliary flows are disabled; clear "
+            "test_unlabeled_pcap_dir and test_unlabeled_pcap_label_map."
+        )
     u = cfg.num_unlabeled_per_class
     labeled = _validate_enabled(model_config, cfg, u)
     cfg = dataclasses.replace(cfg, num_unlabeled_per_class=0)
     labeled_cfg = dataclasses.replace(model_config, num_transformer_samples=labeled)
-    count = model_config.num_labels * u
-    pool = (
-        load_context(cfg, path, model_config.flows_shape, label_map=label_map)
-        if path
-        else None
-    )
-    if pool is not None and len(pool) < count:
-        raise ValueError(
-            f"Evaluation needs {count} auxiliary rows; available={len(pool)}"
-        )
-
-    # Context sampling must not advance the labeled episode RNGs.
-    context_rng = np.random.default_rng(context_seed)
 
     def provider():
         batch = train_lib.make_dataset(arr, labeled_cfg, cfg)
-        if pool is None:
-            return dataclasses.replace(batch, real_class_min=None, real_class_max=None)
-        py_state, np_state = random.getstate(), np.random.get_state()
-        torch_state = torch.get_rng_state()
-        seed = int(context_rng.integers(0, 2**32 - 1))
-
-        try:
-            random.seed(seed)
-            np.random.seed(seed)
-            torch.random.default_generator.manual_seed(seed)
-            return append_context(batch, pool, model_config.num_labels, count, cfg)
-        finally:
-            random.setstate(py_state)
-            np.random.set_state(np_state)
-            torch.set_rng_state(torch_state)
+        return dataclasses.replace(batch, real_class_min=None, real_class_max=None)
 
     return provider

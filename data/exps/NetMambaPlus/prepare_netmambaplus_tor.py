@@ -3,7 +3,7 @@ Run in HyperTor's Python environment; no fused Mamba imports.
 Every row is one original test Flow ID and its paired native byte/size/IAT views.
 """
 
-import argparse, contextlib, dataclasses, hashlib, json, logging, os, random, sys, tempfile
+import argparse, contextlib, dataclasses, hashlib, json, logging, os, sys, tempfile
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -15,7 +15,6 @@ from scapy.all import IP, IPv6, TCP, UDP
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from hypertor.core.episode_capacity import required_test_flows
 from hypertor.core import pcap_cache as pc
-from hypertor.aug.tcp import tor
 from hypertor.core.episode_capacity import rebalance_split_counts
 
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
@@ -23,7 +22,6 @@ L = 20
 MTU = 1500
 DIRECTION_INDEX = pc.FEATURE_INDEX["pkt_dir_seq"]
 PACKET_LENGTH_INDEX = pc.FEATURE_INDEX["pkt_len_seq"]
-ELAPSED_TIME_INDEX = pc.FEATURE_INDEX["pkt_usec_seq"]
 NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_dir_seq",
     "pkt_len_seq",
@@ -51,35 +49,6 @@ def native_sequence(lengths, iat, size_key):
     times = np.ones(L, dtype=np.float32)
     times[: len(iat)] = 1.0 - 1.0 / (2.0 + iat)
     return size, times
-
-
-def augmented_sequence(raw, simulator, size_key, seed, **kwargs):
-    state, ns = random.getstate(), np.random.get_state()
-    random.seed(seed)
-    np.random.seed(seed)
-    try:
-        y = simulator.augment_tcp_sequence(raw, **kwargs)
-    finally:
-        random.setstate(state)
-        np.random.set_state(ns)
-    if y.ndim != 2 or y.shape[0] != raw.shape[0] or not np.isfinite(y).all():
-        raise ValueError("unexpected TCP simulator result")
-    # Direction 0 is padding, not a real packet. Valid zero IATs must be retained.
-    y = y[:, y[DIRECTION_INDEX] != 0]
-    if (
-        not y.shape[1]
-        or not np.isin(y[DIRECTION_INDEX], [-1, 1]).all()
-        or (y[PACKET_LENGTH_INDEX] < 0).any()
-    ):
-        raise ValueError("invalid augmented packet sequence")
-    # Some synthetic timestamps can become non-monotonic; clamp without reordering packets.
-    elapsed = np.maximum.accumulate(
-        np.maximum(y[ELAPSED_TIME_INDEX].astype(np.float64), 0)
-    )
-    iat = np.diff(elapsed, prepend=elapsed[0]) / 1e6
-    return native_sequence(
-        y[DIRECTION_INDEX] * y[PACKET_LENGTH_INDEX], iat, size_key
-    )
 
 
 def upstream_paths(root):
@@ -229,7 +198,12 @@ def make_encoder(args):
 
 
 def replay_test_flows(path, database, wanted_ids, args, pc, encode):
-    """Replay exact flow IDs for bytes; keep DarkFlow-native sequence values."""
+    """Replay exact Flow IDs for Scapy bytes and clean raw-flow sequences.
+
+    In DarkFlow mode the raw sequence comes from the DarkFlow flow table, or
+    from the schema-compatible Scapy legacy fallback recorded in the cache.
+    Byte prefixes are always decoded by Scapy in either replay path.
+    """
     native_flow = getattr(args, "pcap_flow_mode", "cicflowmeter") == "darkflow"
 
     def paired(flow, expected, prefix, lengths, times):
@@ -239,8 +213,8 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
             )
         raw = expected.copy()
         if native_flow:
-            # Sequence input is the original DarkFlow feature matrix, not
-            # Scapy frame length or timestamps. Normalize only the model view.
+            # Preserve the raw flow feature matrix (DarkFlow native or its
+            # Scapy fallback), not replayed Ethernet frame lengths.
             time_index = pc.FEATURE_INDEX["pkt_usec_seq"]
             raw = pc._sequence_for_view(raw)
             elapsed = raw[time_index]
@@ -267,7 +241,7 @@ def expected_rows(manifest, pool="test"):
     )
 
 
-def read_valid_cache(path, key, manifest, args):
+def read_valid_cache(path, key, manifest, args, signature=None):
     """Check the cache identity and exact ordered Test Flow IDs before reuse."""
     if not path.is_file():
         return False
@@ -276,7 +250,7 @@ def read_valid_cache(path, key, manifest, args):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 7
+                meta.get("schema") != 8
                 or meta.get("input_features") != [
                     "native_packet_bytes",
                     "signed_packet_size_sequence"
@@ -286,11 +260,26 @@ def read_valid_cache(path, key, manifest, args):
                 ]
                 or meta.get("sequence_source_features")
                 != list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES)
-                or (args.pcap_flow_mode == "darkflow"
-                    and meta.get("sequence_source") != "darkflow_native_flow")
-                or meta.get("aug_variants") != args.aug_variants
+                or (
+                    args.pcap_flow_mode == "darkflow"
+                    and meta.get("sequence_source") not in {
+                        "darkflow_native_flow",
+                        "darkflow_native_flow_with_scapy_fallback",
+                        "scapy_legacy_fallback",
+                    }
+                )
+                or meta.get("aug_variants") != 0
                 or meta.get("test_augmented_samples") != 0
-                or meta.get("support_augmented_samples", -1) < 0
+                or meta.get("support_augmented_samples") != 0
+                or meta.get("augmentation_protocol")
+                != "disabled_clean_support_clean_query"
+                or meta.get("byte_backend") != "scapy"
+                or (
+                    signature is not None
+                    and meta.get("effective_capture_modes")
+                    != signature.get("effective_capture_modes")
+                )
+                or (signature is not None and meta.get("signature") != signature)
                 or meta.get("cache_key") != key
                 or meta.get("split_manifest") != manifest
                 or meta.get("pool") != getattr(args, "pool", "test")
@@ -310,8 +299,7 @@ def read_valid_cache(path, key, manifest, args):
                 or not np.isin(protocols, [0, 6, 17]).all()
             ):
                 return False
-            expected_support_views = int(np.sum(protocols == 6) * args.aug_variants)
-            if meta.get("support_augmented_samples") != expected_support_views:
+            if meta.get("support_augmented_samples") != 0:
                 return False
             if z["bytes"].shape != (m, 1600) or z["bytes"].dtype != np.uint8:
                 return False
@@ -320,8 +308,8 @@ def read_valid_cache(path, key, manifest, args):
             for name, shape, lower, upper in (
                 ("sizes", (m, L), 0, lim),
                 ("intervals", (m, L), 0.5, 1),
-                ("aug_sizes", (m, args.aug_variants, L), 0, lim),
-                ("aug_intervals", (m, args.aug_variants, L), 0.5, 1),
+                ("aug_sizes", (m, 0, L), 0, lim),
+                ("aug_intervals", (m, 0, L), 0.5, 1),
             ):
                 a = z[name]
                 if (
@@ -336,7 +324,68 @@ def read_valid_cache(path, key, manifest, args):
         return False
 
 
+def effective_capture_manifest(raw_sources):
+    """Describe the parser and flow mode actually used for every source PCAP."""
+    rows = [
+        {
+            "path": str(source.get("path", "")),
+            "parser_backend": source.get("_effective_parser_backend"),
+            "flow_mode": source.get("_effective_flow_mode"),
+            "fallback_reason": source.get("_fallback_reason"),
+        }
+        for source, _database in raw_sources
+    ]
+    return sorted(rows, key=lambda row: row["path"])
+
+
+def sequence_source_from_manifest(requested_flow_mode, capture_modes):
+    if requested_flow_mode != "darkflow":
+        return "legacy_frame_replay"
+    modes = {row.get("flow_mode") for row in capture_modes}
+    if modes == {"darkflow"}:
+        if any(row.get("parser_backend") != "darkflow" for row in capture_modes):
+            raise ValueError("DarkFlow flow extraction must use the DarkFlow parser")
+        return "darkflow_native_flow"
+    if modes == {"legacy"}:
+        if any(
+            row.get("parser_backend") != "scapy" or not row.get("fallback_reason")
+            for row in capture_modes
+        ):
+            raise ValueError("DarkFlow fallback must use Scapy for legacy flow extraction")
+        return "scapy_legacy_fallback"
+    if modes and modes <= {"darkflow", "legacy"}:
+        if any(
+            (
+                row.get("flow_mode") == "darkflow"
+                and (
+                    row.get("parser_backend") != "darkflow"
+                    or row.get("fallback_reason") is not None
+                )
+            )
+            or (
+                row.get("flow_mode") == "legacy"
+                and (
+                    row.get("parser_backend") != "scapy"
+                    or not row.get("fallback_reason")
+                )
+            )
+            for row in capture_modes
+        ):
+            raise ValueError("DarkFlow fallback must use Scapy for legacy flow extraction")
+        return "darkflow_native_flow_with_scapy_fallback"
+    raise ValueError(
+        "Unexpected effective flow modes for DarkFlow sequence extraction: "
+        f"{sorted(map(str, modes))}"
+    )
+
+
 def prepare(args):
+    if int(args.aug_variants) != 0:
+        raise ValueError(
+            "NetMamba+ few-shot preparation is clean-only: its outer Train cache "
+            "is used for Validation and its outer Test cache for Support/Query. "
+            "Augmented views are therefore prohibited."
+        )
     root = Path(args.data_pcap_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(root)
@@ -356,12 +405,7 @@ def prepare(args):
         include_udp=args.include_udp,
         flow_mode=args.pcap_flow_mode,
         parser_backend=getattr(args, "pcap_backend", "darkflow"),
-    )
-    length_definition = (
-        "DarkFlow pkt_len_seq" if options.flow_mode == "darkflow" else "native len(packet)"
-    )
-    sequence_source = (
-        "darkflow_native_flow" if options.flow_mode == "darkflow" else "legacy_frame_replay"
+        fallback_backend=getattr(args, "pcap_fallback_backend", "scapy"),
     )
     records = pc._inventory(root, options)
     raw_cache_version = pc.RAW_CACHE_VERSION
@@ -371,6 +415,10 @@ def prepare(args):
         )
         raw_sources, skipped_pcaps = pc._collect_raw_sources(
             root, unique, raw_cache, options
+        )
+        capture_modes = effective_capture_manifest(raw_sources)
+        sequence_source = sequence_source_from_manifest(
+            options.flow_mode, capture_modes
         )
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, candidates = pc._select_flows(
@@ -405,20 +453,11 @@ def prepare(args):
     pool = getattr(args, "pool", "test")
     active = tr if pool == "train" else te
     digest = pc._digest(manifest)
-    aug_config = None
-    if args.aug_variants:
-        aug_config = tor.TCPAugmentationConfig(
-            simulate_nagle=args.nagle,
-            simulate_packet_shift=args.packet_shift,
-            simulate_packet_loss=args.packet_loss,
-            simulate_packet_duplication=args.packet_duplication,
-            target_seq_len=L,
-            drop_seq_len=args.min_flow_packets,
-            seed=None,
-            max_rate=args.max_rate,
-            max_rtt=args.max_rtt,
-            mss=args.mss,
-        )
+    length_definition = (
+        "DarkFlow pkt_len_seq; Scapy fallback preserves the HyperTor pkt_len_seq feature"
+        if options.flow_mode == "darkflow"
+        else "native len(packet)"
+    )
     encoder_root = upstream_paths(args.netmamba_root)
     encoder_files = {
         str(f.relative_to(encoder_root)): pc._file_sha256(f)
@@ -426,12 +465,13 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-support-views-v4-method-native-features",
+        "schema": "netmambaplus-hypertor-clean-paired-v5-effective-parser-modes",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
         "skipped_pcaps": skipped_pcaps,
+        "effective_capture_modes": capture_modes,
         "duplicates": duplicates,
         "raw_cache_version": raw_cache_version,
         "numpy_version": np.__version__,
@@ -462,16 +502,16 @@ def prepare(args):
             "debias": args.debias,
             "seq_len": L,
             "byte_length": 1600,
+            "byte_backend": "scapy",
             "length_definition": length_definition,
             "sequence_source": sequence_source,
         },
-        "aug_config": dataclasses.asdict(aug_config) if aug_config else None,
-        "aug_variants": int(args.aug_variants),
-        "support_augmentation": bool(args.aug_variants),
+        "byte_backend": "scapy",
+        "augmentation_protocol": "disabled_clean_support_clean_query",
+        "aug_variants": 0,
+        "support_augmentation": False,
         "query_augmentation": False,
-        "aug_seed": args.aug_seed,
         "encoder_files": encoder_files,
-        "simulator_sha256": pc._file_sha256(Path(tor.__file__)),
         "adapter_sha256": pc._file_sha256(Path(__file__)),
     }
     key = pc._digest(signature)
@@ -485,10 +525,11 @@ def prepare(args):
 
     # An explicit output still has its full fingerprint checked, unlike a shell file-exists check
     with pc._build_lock(out.with_suffix(".lock")):
-        if not args.rebuild_cache and read_valid_cache(out, key, manifest, args):
+        if not args.rebuild_cache and read_valid_cache(
+            out, key, manifest, args, signature
+        ):
             print(f"[NETMAMBAPLUS CACHE HIT] {out}")
             return out
-        simulator = tor.TCPSequenceSimulator(aug_config) if aug_config else None
         encode = make_encoder(args)
         wanted = defaultdict(set)
         for refs in active.values():
@@ -505,47 +546,23 @@ def prepare(args):
         bs, ss, ts, avs, avt, protocols = [], [], [], [], [], []
         for c, refs in sorted(active.items()):
             for db, identity, _ in refs:
-                fid = f"{Path(db).resolve()}:{int(identity)}"
                 b, raw, iat, protocol = paired[Path(db)][int(identity)]
                 s, t = native_sequence(
                     raw[DIRECTION_INDEX] * raw[PACKET_LENGTH_INDEX],
                     iat,
                     args.size_key,
                 )
-                aa, tt = [], []
-                for j in range(args.aug_variants):
-                    if protocol == 6 and simulator is not None:
-                        seed = int.from_bytes(
-                            hashlib.sha256(
-                                f"{args.aug_seed + j}:{fid}".encode()
-                            ).digest()[:4],
-                            "little",
-                        )
-                        sa, ta = augmented_sequence(
-                            raw, simulator, args.size_key, seed,
-                            **({"tcp_header_bytes": pc._load_tcp_headers(db, identity)}
-                               if aug_config.simulate_nagle else {}),
-                        )
-                    else:
-                        # UDP/mixed flows are retained as observed; no TCP-specific simulation
-                        sa, ta = s.copy(), t.copy()
-                    aa.append(sa)
-                    tt.append(ta)
                 bs.append(b)
                 ss.append(s)
                 ts.append(t)
                 protocols.append(protocol)
-                avs.append(
-                    np.asarray(aa, dtype=np.float32).reshape(args.aug_variants, L)
-                )
-                avt.append(
-                    np.asarray(tt, dtype=np.float32).reshape(args.aug_variants, L)
-                )
+                avs.append(np.empty((0, L), dtype=np.float32))
+                avt.append(np.empty((0, L), dtype=np.float32))
         if pc._inventory(root, options) != records:
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 7,
+            "schema": 8,
             "dataset": args.dataset,
             "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -570,37 +587,43 @@ def prepare(args):
             "input_features": signature["input_features"],
             "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
             "byte_length": 1600,
+            "byte_backend": "scapy",
+            "byte_source": "scapy_packet_decoder",
             "length_definition": length_definition,
             "sequence_source": sequence_source,
             "iat_unit": "seconds",
             "direction_definition": (
-                "DarkFlow bidirectional endpoint origin" if options.flow_mode == "darkflow"
+                "DarkFlow bidirectional endpoint origin; Scapy fallback uses the same "
+                "first-observed bidirectional endpoint convention" if options.flow_mode == "darkflow"
                 else "HyperTor bidirectional endpoint origin"
             ),
+            "effective_capture_modes": capture_modes,
+            "effective_parser_backends": sorted(
+                {str(row.get("parser_backend")) for row in capture_modes}
+            ),
+            "effective_flow_modes": sorted(
+                {str(row.get("flow_mode")) for row in capture_modes}
+            ),
+            "fallback_pcaps": [
+                row for row in capture_modes if row.get("fallback_reason")
+            ],
             "byte_augmentation": False,
-            "aug_variants": int(args.aug_variants),
-            # Views are stored beside each original Test Flow but are consumed
-            # only for the labeled Support subset. Query always uses clean data.
-            "support_augmented_samples": int(
-                sum(protocol == 6 for protocol in protocols) * args.aug_variants
-            ),
+            "aug_variants": 0,
+            "support_augmented_samples": 0,
             "test_augmented_samples": 0,
-            "augmentation_protocol": (
-                "support_only_tcp_aug_clean_query"
-                if args.aug_variants
-                else "clean_support_clean_query"
-            ),
+            "augmentation_protocol": "disabled_clean_support_clean_query",
             "byte_debias": args.debias,
             "include_udp": bool(args.include_udp),
             "pcap_flow_mode": options.flow_mode,
             "pcap_backend": options.parser_backend,
+            "pcap_fallback_backend": options.fallback_backend,
             "idle_timeout": args.idle_timeout,
             "deduplicate": args.deduplicate,
             "protocol_counts": {
                 str(proto): int(np.sum(np.asarray(protocols) == proto))
                 for proto in (0, 6, 17)
             },
-            "tcp_config": dataclasses.asdict(aug_config) if aug_config else None,
+            "tcp_config": None,
         }
         out.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(
@@ -621,7 +644,7 @@ def prepare(args):
                 aug_intervals=np.stack(avt),
                 metadata=np.asarray(json.dumps(meta, allow_nan=False)),
             )
-            if not read_valid_cache(tmp, key, manifest, args):
+            if not read_valid_cache(tmp, key, manifest, args, signature):
                 raise RuntimeError("Paired cache validation failed before publish")
             os.replace(tmp, out)
         finally:
@@ -665,8 +688,20 @@ def main():
     p.add_argument(
         "--pcap-flow-mode",
         choices=("cicflowmeter", "legacy", "darkflow"),
-        default="cicflowmeter",
-        help="Shared HyperTor raw-flow partitioning policy",
+        default="darkflow",
+        help="Sequence-flow extractor; DarkFlow is the default and falls back to Scapy when compatible",
+    )
+    p.add_argument(
+        "--pcap-backend",
+        choices=("darkflow", "scapy"),
+        default="darkflow",
+        help="PCAP parser for flow/sequence extraction; NetMamba+ byte decoding always uses Scapy",
+    )
+    p.add_argument(
+        "--pcap-fallback-backend",
+        choices=("none", "scapy"),
+        default="scapy",
+        help="Fallback for supported DarkFlow compatibility/binding failures",
     )
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
@@ -730,7 +765,7 @@ def main():
         "--aug-variants",
         type=int,
         default=0,
-        help="Number of TCP views stored per held-out flow for Support-only augmentation (0 disables)",
+        help="Deprecated compatibility flag; must be 0 because Validation/Test pools are clean-only",
     )
     p.add_argument("--aug-seed", type=int, default=2000)
     for flag in ("nagle", "packet-shift", "packet-loss", "packet-duplication"):
@@ -743,12 +778,12 @@ def main():
     p.add_argument("--max-rtt", type=float, default=0.011)
     p.add_argument("--mss", type=int, default=1460)
     a = p.parse_args()
-    if a.aug_variants > 4:
-        p.error("--aug-variants must be between 0 and 4; keep Support views bounded")
-    if a.aug_variants and not any(
-        [a.nagle, a.packet_shift, a.packet_loss, a.packet_duplication]
-    ):
-        p.error("--aug-variants requires at least one TCP simulation operation")
+    if a.aug_variants != 0:
+        p.error(
+            "--aug-variants must be 0: this adapter uses clean Validation/Test pools"
+        )
+    if a.pcap_flow_mode == "darkflow" and a.pcap_backend != "darkflow":
+        p.error("DarkFlow sequence extraction requires --pcap-backend=darkflow")
     if (
         not 0 < a.train_fraction < 1
         or min(

@@ -34,8 +34,8 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 6
-VIEW_CACHE_VERSION = 9  # Rebuild views to retry unsupported-linktype fallback and retain valid truncated prefixes.
+RAW_CACHE_VERSION = 7
+VIEW_CACHE_VERSION = 10  # Rebuild views for the expanded DarkFlow->Scapy fallback contract.
 # Offline partitioning rules from the supplied Python CICFlowMeter 0.4.2
 # (FlowSession, commit 5916fdd). See THIRD_PARTY_NOTICES.md.
 CIC_IDLE_TIMEOUT = 240.0
@@ -548,6 +548,10 @@ class PcapReadError(RuntimeError):
     """A capture-format failure, not an ABI, configuration or storage error."""
 
 
+class DarkFlowUnavailableError(RuntimeError):
+    """The optional DarkFlow binding is missing or has an incompatible ABI."""
+
+
 def _read_native_capture(path, read, *args, **kwargs):
     """Translate only the CaptureReader format errors exposed as PyRuntimeError."""
     try:
@@ -585,7 +589,7 @@ def _load_darkflow_native():
     try:
         import darkflow_native
     except ImportError as exc:
-        raise RuntimeError(
+        raise DarkFlowUnavailableError(
             "DarkFlow Python extension is required for PCAP extraction. "
             "Run scripts/install_darkflow_binding.sh from the Hypertor checkout "
             "(or explicitly use --pcap_backend=scapy for the legacy decoder)."
@@ -594,7 +598,9 @@ def _load_darkflow_native():
         getattr(darkflow_native, "API_VERSION", None) != DARKFLOW_API_VERSION
         or tuple(getattr(darkflow_native, "FEATURE_NAMES", ())) != FEATURE_NAMES
     ):
-        raise RuntimeError("Incompatible darkflow_native ABI/schema; rebuild the binding")
+        raise DarkFlowUnavailableError(
+            "Incompatible darkflow_native ABI/schema; rebuild the binding"
+        )
     return darkflow_native
 
 
@@ -998,7 +1004,9 @@ def _load_darkflow_flow_native():
         or not hasattr(module, "FlowReader")
         or not hasattr(module, "FrameReader")
     ):
-        raise RuntimeError("DarkFlow flow-level ABI missing/incompatible; rebuild the binding")
+        raise DarkFlowUnavailableError(
+            "DarkFlow flow-level ABI missing/incompatible; rebuild the binding"
+        )
     return module
 
 
@@ -1589,9 +1597,16 @@ def _log_skipped_pcap(error):
     LOG.warning("[PCAP ERROR SKIP] %s | %s", error["path"], error["error"])
 
 
-def _darkflow_fallback_reason(error: PcapReadError) -> str | None:
-    """Only fall back for valid container/linktype variants DarkFlow rejects."""
+def _darkflow_fallback_reason(error: Exception) -> str | None:
+    """Return a reason only for known DarkFlow compatibility failures.
+
+    Scapy fallback is safe for recognized capture/linktype incompatibilities
+    and for a missing/incompatible optional DarkFlow binding.  It must not hide
+    corrupt packet records, I/O errors, or arbitrary parser bugs.
+    """
     message = str(error)
+    if isinstance(error, DarkFlowUnavailableError):
+        return message
     if re.search(r"unsupported PCAP linktype \d+", message):
         return message
     if re.search(r"unsupported obsolete pcapng Packet Block at offset \d+", message):
@@ -1630,10 +1645,11 @@ def _log_fallback_pcap(fallback):
 def _collect_raw_sources(root, sources, cache, options):
     """Build/reuse each raw cache independently, with narrow Scapy fallback.
 
-    DarkFlow remains the primary parser. Only recognized linktype/pcapng block
-    compatibility failures are retried with Scapy. Corrupt records and I/O
-    failures are not hidden. A failed fallback is reported and the file is
-    skipped; successful per-PCAP caches remain independently reusable.
+    DarkFlow remains the primary parser. Recognized linktype/pcapng block
+    incompatibilities and a missing/incompatible DarkFlow binding are retried
+    with Scapy. Corrupt records and I/O failures are not hidden. A failed
+    fallback is reported and the file is skipped; successful per-PCAP caches
+    remain independently reusable.
     """
     ready, errors, fallbacks = [], [], []
     report = _pcap_error_report_path(root, cache, options)
@@ -1648,7 +1664,7 @@ def _collect_raw_sources(root, sources, cache, options):
                     "_effective_flow_mode": options.flow_mode,
                     "_fallback_reason": None,
                 }
-            except PcapReadError as exc:
+            except (PcapReadError, DarkFlowUnavailableError) as exc:
                 # Do not silently exclude a file changed during extraction.
                 if _stat(root / source["path"]) != {
                     k: source[k] for k in ("size", "mtime_ns")
@@ -1668,7 +1684,7 @@ def _collect_raw_sources(root, sources, cache, options):
                     )
                     try:
                         database = _raw_cache(root, source, cache, fallback_options)
-                    except PcapReadError as fallback_exc:
+                    except (PcapReadError, DarkFlowUnavailableError) as fallback_exc:
                         if _stat(root / source["path"]) != {
                             k: source[k] for k in ("size", "mtime_ns")
                         }:

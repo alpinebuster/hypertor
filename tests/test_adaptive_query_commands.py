@@ -795,3 +795,12 @@ def test_native_hypertor_plans_per_class_from_realistic_flow_counts():
         "6": 20,
         "7": 20,
     }
+
+
+def test_adaptive_kq_uses_full_train_pool_when_no_inner_validation_split():
+    full = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.0, True)
+    reserved = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.1, True)
+    assert full.k_shot_by_class == {"0": 5}
+    assert full.q_query_by_class == {"0": 5}
+    assert reserved.k_shot_by_class == {"0": 4}
+    assert reserved.q_query_by_class == {"0": 1}

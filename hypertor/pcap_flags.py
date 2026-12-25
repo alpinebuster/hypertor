@@ -34,7 +34,7 @@ flags.DEFINE_enum(
     "pcap_fallback_backend",
     "scapy",
     ["none", "scapy"],
-    "Fallback used only for recognized DarkFlow container/linktype compatibility failures.",
+    "Fallback for recognized DarkFlow container/linktype failures or an unavailable/incompatible DarkFlow binding.",
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
@@ -104,7 +104,7 @@ flags.DEFINE_string("data_unlabeled_pcap_dir", "", "Training auxiliary PCAP dire
 flags.DEFINE_string(
     "test_unlabeled_pcap_dir",
     "",
-    "Evaluation auxiliary PCAP directory; empty means labeled-only evaluation.",
+    "Deprecated and required to be empty: test episodes are labeled-only; auxiliary flows are Train/Validation-only.",
 )
 flags.DEFINE_string(
     "unlabeled_pcap_label_map",
@@ -114,5 +114,5 @@ flags.DEFINE_string(
 flags.DEFINE_string(
     "test_unlabeled_pcap_label_map",
     "",
-    "Optional label-map JSON for evaluation auxiliary PCAPs.",
+    "Deprecated and required to be empty: test episodes cannot load auxiliary PCAPs.",
 )
