@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from statistics import mean, median
 import hashlib
 import importlib
+import itertools
 import json
 import logging
 import math
@@ -36,15 +37,18 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 14
-VIEW_CACHE_VERSION = 17  # TCP activity gaps do not terminate a connection prefix.
+RAW_CACHE_VERSION = 16
+VIEW_CACHE_VERSION = 19  # Exclude flows with extreme capture timestamp outliers.
 # Single flow contract: CIC-style bidirectional transport flows, with native
 # DarkFlow lifecycle semantics also implemented by the Scapy fallback.
 CIC_IDLE_TIMEOUT = 5.0
 FLOW_MODE = "cicflowmeter"
-DARKFLOW_FLOW_API_VERSION = 7
+DARKFLOW_FLOW_API_VERSION = 9
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
+TIMESTAMP_DAY_NS = 86_400_000_000_000
+TIMESTAMP_OUTLIER_DAYS = 180
+TIMESTAMP_REFERENCE_PACKETS = 4096
 PARSER_BACKENDS = ("darkflow", "scapy")
 FALLBACK_BACKENDS = ("none", "scapy")
 DARKFLOW_API_VERSION = 1
@@ -200,6 +204,7 @@ class PacketRecord:
     payload_length: int = 0
     ordinal: int | None = None
     sweep_ns: int | None = None
+    timestamp_outlier: bool = False
 
 
 @dataclasses.dataclass
@@ -259,6 +264,9 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "expiration_check_interval": DARKFLOW_EXPIRATION_CHECK_INTERVAL,
         "reopen_policy": "new-tcp-handshake-or-udp-idle-v2",
         "tcp_idle_policy": "activity-gap-not-expiration",
+        "timestamp_policy": "stream-prefix-median-day-verified-quarantine-v2",
+        "timestamp_reference_packets": TIMESTAMP_REFERENCE_PACKETS,
+        "timestamp_outlier_days": TIMESTAMP_OUTLIER_DAYS,
     }
     _validate_pcap_options(options)
     if options.parser_backend == "darkflow":
@@ -530,13 +538,16 @@ def _deduplicate(root: Path, records: list[dict[str, Any]], cache: Path, enabled
     return sorted(kept, key=lambda item: item["path"]), duplicates
 
 
-def _update_capture_stats(capture, time_ns: int) -> None:
+def _update_capture_stats(capture, time_ns: int, *, outlier=False) -> None:
     if capture is None:
         return
     capture["packet_count"] += 1
     lo, hi = capture["first_ns"], capture["last_ns"]
-    capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
-    capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
+    if outlier:
+        capture["timestamp_outlier_packet_count"] = capture.get("timestamp_outlier_packet_count", 0) + 1
+    else:
+        capture["first_ns"] = time_ns if lo is None else min(lo, time_ns)
+        capture["last_ns"] = time_ns if hi is None else max(hi, time_ns)
     previous = capture.get("_last_seen_ns")
     if previous is not None and time_ns < previous:
         capture["timestamp_regressions"] += 1
@@ -546,6 +557,10 @@ def _update_capture_stats(capture, time_ns: int) -> None:
 
 class PcapReadError(RuntimeError):
     """A capture-format failure, not an ABI, configuration or storage error."""
+
+
+class TimestampReferenceError(PcapReadError):
+    """Unreliable time reference; reject this capture rather than retrying a decoder."""
 
 
 class DarkFlowUnavailableError(RuntimeError):
@@ -558,6 +573,8 @@ def _read_native_capture(path, read, *args, **kwargs):
         return read(*args, **kwargs)
     except RuntimeError as exc:
         message = str(exc)
+        if message.startswith(("Ambiguous PCAP timestamp eras:", "Unstable PCAP timestamp reference:")):
+            raise TimestampReferenceError(message) from exc
         # Header creation can also wrap pcap-parser's ReadError. Do not
         # classify an explicit I/O failure as damaged capture contents.
         header_error = (
@@ -612,68 +629,143 @@ def _iter_packet_records(path, capture=None, *, include_udp=True,
                                     with_native=with_native, progress_callback=progress_callback)
 
 
-def _checked_scapy_packets(path, reader, capture=None):
-    """Stop at the first unsafe classic-PCAP record, before Scapy decodes it.
-
-    Scapy can treat a damaged record header as a giant frame or invalid time.
-    Keep the structurally valid prefix, with identical record ordinals on replay.
-    No resynchronization guesses; PCAPNG and other formats use Scapy's reader.
-    """
-    formats = {
-        b"\xd4\xc3\xb2\xa1": ("<", 1_000_000),
-        b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
-        b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000),
-        b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
-    }
+def _is_classic_pcap(path):
     with Path(path).open("rb") as stream:
-        header = stream.read(24)
-        fmt = formats.get(header[:4])
-        if fmt is None:
-            yield from reader
-            return
-        if len(header) != 24:
-            raise PcapReadError(f"Incomplete PCAP header: {path}")
-        endian, fraction_limit = fmt
-        unpack = struct.Struct(endian + "IIII").unpack
-        size = os.fstat(stream.fileno()).st_size
-        packets = iter(reader)
-        valid = 0
-        while True:
-            offset = stream.tell()
+        return stream.read(4) in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4",
+                                  b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d")
+
+
+def _checked_scapy_packets(path, reader, capture=None):
+    """Validate each classic record on Scapy's own stream before decoding it.
+
+    No parallel header traversal: peek at the header in the same buffered file
+    that PcapReader consumes. PCAPNG keeps Scapy's own framing.
+    """
+    if not _is_classic_pcap(path):
+        yield from reader
+        return
+    stream = reader.f  # PcapReader has already consumed the global header.
+    unpack = struct.Struct(reader.endian + "IIII").unpack
+    fraction_limit = 1_000_000_000 if reader.nano else 1_000_000
+    size = os.fstat(stream.fileno()).st_size
+    valid = 0
+    while True:
+        offset = stream.tell()
+        # peek() can return fewer than 16 bytes at a buffer boundary; in that
+        # case read/rewind just the header, never traverse payloads twice.
+        record = stream.peek(16)[:16] if hasattr(stream, "peek") else b""
+        if len(record) < 16:
             record = stream.read(16)
-            if not record:
-                return
-            reason = None
-            truncated = len(record) != 16
-            if truncated:
-                reason = "incomplete record header"
-            else:
-                _, fraction, caplen, _ = unpack(record)
-                # Match DarkFlow's classic-PCAP structural bounds.
-                if fraction >= fraction_limit:
-                    reason = "timestamp fraction out of range"
-                elif caplen > 262_144:
-                    reason = f"capture length {caplen} exceeds 262144"
-                elif caplen > size - stream.tell():
-                    reason = "incomplete record payload"
-                    truncated = True
-            if reason is not None:
-                if not valid and not truncated:
-                    raise PcapReadError(f"corrupt record at offset {offset}: {reason}")
-                if capture is not None:
-                    capture["prefix_only"] = True
-                    capture["prefix_stop_reason"] = reason
-                    capture["truncated_tail_offset" if truncated else "corrupt_record_offset"] = offset
-                LOG.warning("[SCAPY PCAP PREFIX ONLY] %s | offset=%d | reason=%s | retained_complete_packets=%d",
-                            path, offset, reason, valid)
-                return
-            stream.seek(caplen, os.SEEK_CUR)
-            try:
-                packet = next(packets)
-            except StopIteration as exc:
-                raise PcapReadError(f"Scapy stopped before complete record at offset {offset}") from exc
-            valid += 1
-            yield packet
+            stream.seek(offset)
+        if not record:
+            return
+        reason = None
+        truncated = len(record) != 16
+        if truncated:
+            reason = "incomplete record header"
+        else:
+            _, fraction, caplen, _ = unpack(record)
+            if fraction >= fraction_limit:
+                reason = "timestamp fraction out of range"
+            elif caplen > 262_144:
+                reason = f"capture length {caplen} exceeds 262144"
+            elif caplen > size - offset - 16:
+                reason = "incomplete record payload"
+                truncated = True
+        if reason is not None:
+            if not valid and not truncated:
+                raise PcapReadError(f"corrupt record at offset {offset}: {reason}")
+            if capture is not None:
+                capture["prefix_only"] = True
+                capture["prefix_stop_reason"] = reason
+                capture["truncated_tail_offset" if truncated else "corrupt_record_offset"] = offset
+            LOG.warning("[SCAPY PCAP PREFIX ONLY] %s | offset=%d | reason=%s | retained_complete_packets=%d",
+                        path, offset, reason, valid)
+            return
+        try:
+            packet = next(reader)
+        except (StopIteration, EOFError) as exc:
+            raise PcapReadError("Scapy stopped before a complete validated record") from exc
+        if stream.tell() != offset + 16 + caplen:
+            raise PcapReadError(f"Scapy record boundary mismatch at offset {offset}")
+        valid += 1
+        yield packet
+
+
+class _TimestampHistogram:
+    """All record dates, not packet payloads: memory O(distinct UTC days)."""
+    def __init__(self):
+        self.days = {}
+        self.total = 0
+
+    def observe(self, ns):
+        day = ns // TIMESTAMP_DAY_NS
+        entry = self.days.get(day)
+        if entry is None:
+            self.days[day] = [1, self.total, ns]
+        else:
+            entry[0] += 1
+        self.total += 1
+
+    def reference(self):
+        if not self.total:
+            return None, None
+        cumulative = 0
+        for day, (count, _, _) in sorted(self.days.items()):
+            cumulative += count
+            if cumulative > (self.total - 1) // 2:
+                break
+        inliers = [v for d, v in self.days.items() if abs(d - day) <= TIMESTAMP_OUTLIER_DAYS]
+        if sum(v[0] for v in inliers) * 2 <= self.total:
+            raise TimestampReferenceError("Ambiguous PCAP timestamp eras: no majority within the trusted window")
+        return day, min(inliers, key=lambda v: v[1])[2]
+
+    def validate(self, initial_day):
+        final_day, _ = self.reference()
+        if any((abs(day - initial_day) <= TIMESTAMP_OUTLIER_DAYS) !=
+               (abs(day - final_day) <= TIMESTAMP_OUTLIER_DAYS) for day in self.days):
+            raise TimestampReferenceError(
+                f"Unstable PCAP timestamp reference: prefix UTC day {initial_day}, "
+                f"full median UTC day {final_day}; classification changed; no cache published")
+
+
+def _timestamp_reference(timestamps):
+    histogram = _TimestampHistogram()
+    for ns in timestamps:
+        histogram.observe(ns)
+    return histogram.reference()
+
+
+def _buffered_timestamp_packets(packets):
+    """Decode once, keep at most 4096 initial packets, verify at EOF.
+
+    Outputs are provisional until the iterator is exhausted successfully.
+    """
+    source = iter(packets)
+    histogram = _TimestampHistogram()
+    prefix = []
+    for packet in itertools.islice(source, TIMESTAMP_REFERENCE_PACKETS):
+        ns = int(packet.time * 1_000_000_000)
+        histogram.observe(ns)
+        prefix.append((packet, ns))
+    reference_day, first_inlier = histogram.reference()
+    for packet, ns in prefix:
+        yield packet, ns, reference_day, first_inlier
+    prefix.clear()
+    for packet in source:
+        ns = int(packet.time * 1_000_000_000)
+        histogram.observe(ns)
+        yield packet, ns, reference_day, first_inlier
+    histogram.validate(reference_day)
+
+
+def _trusted_packet_time(raw_ns, reference_day, first_inlier, capture_clock):
+    """Return (membership time, outlier); raw time is retained only for diagnostics."""
+    outlier = (reference_day is not None and
+               abs(raw_ns // TIMESTAMP_DAY_NS - reference_day) > TIMESTAMP_OUTLIER_DAYS)
+    if not outlier:
+        return raw_ns, False
+    return (capture_clock if capture_clock is not None else first_inlier), True
 
 
 def _iter_scapy_packet_records(
@@ -705,9 +797,12 @@ def _iter_scapy_packet_records(
             next_sweep = None
             pending_sweep = None
             capture_clock = None
-            for packet in _checked_scapy_packets(path, packets, capture):
+            for packet, raw_ns, reference_day, first_inlier in _buffered_timestamp_packets(
+                    _checked_scapy_packets(path, packets, capture)):
                 packet_count += 1
-                time_ns = int(packet.time * 1_000_000_000)
+                # Use trusted time only for membership of quarantined packets.
+                # Never allow their original time to drive the capture clock.
+                time_ns, outlier = _trusted_packet_time(raw_ns, reference_day, first_inlier, capture_clock)
                 clock = time_ns // 1000 * 1000
                 capture_clock = clock if capture_clock is None else max(capture_clock, clock)
                 clock = capture_clock
@@ -715,7 +810,7 @@ def _iter_scapy_packet_records(
                     pending_sweep = clock
                     next_sweep = clock + DARKFLOW_EXPIRATION_CHECK_INTERVAL * 1_000_000_000
                 # Include all captured packets, even non-TCP/UDP traffic.
-                _update_capture_stats(capture, time_ns)
+                _update_capture_stats(capture, raw_ns, outlier=outlier)
                 if progress_callback is not None:
                     progress_callback(packet_count)
     
@@ -813,6 +908,7 @@ def _iter_scapy_packet_records(
                     ordinal=packet_count - 1,
                     sweep_ns=pending_sweep,
                     tcp_header_bytes=tcp_header_bytes,
+                    timestamp_outlier=outlier,
                 )
                 pending_sweep = None
                 yield (record, packet) if with_native else record
@@ -875,6 +971,8 @@ def _flow_events(packets, options: PcapOptions, inventory=None):
     _validate_pcap_options(options)
     active = {}
     history = {}  # Small handshake/timestamp records, never packet arrays.
+    last_instance = {}
+    quarantined = set() if inventory is None else inventory.setdefault("_timestamp_quarantined_ids", set())
     second = 1_000_000_000
     next_check = None
     clock = None
@@ -919,6 +1017,8 @@ def _flow_events(packets, options: PcapOptions, inventory=None):
             flow = None
         if flow is None:
             if not allow_new:
+                if packet.timestamp_outlier and key in last_instance:
+                    quarantined.add(last_instance[key])
                 if tcp:
                     handshake.observe(packet, src, dst, bare_syn, syn_ack)
                 history[key] = (handshake, max(last, now))
@@ -936,6 +1036,9 @@ def _flow_events(packets, options: PcapOptions, inventory=None):
         flow.last_ns = max(flow.last_ns, now)
         flow.min_packet_ns, flow.max_packet_ns = flow.first_ns, flow.last_ns
         flow.full_n += 1
+        last_instance[key] = flow.identity
+        if packet.timestamp_outlier:
+            quarantined.add(flow.identity)
         yield flow, packet, native
         if tcp:
             if packet.flags & 16:
@@ -1065,6 +1168,8 @@ def _extract_native_flows(connection, path, options, capture, progress):
                  completed_packets=processed,
                  pending_flows=getattr(reader, "pending_flow_counts", None))
     connection.execute("DROP TABLE native_prefix_ordinals")
+    capture["timestamp_outlier_packet_count"] = int(getattr(reader, "timestamp_outlier_packet_count", 0))
+    capture["_timestamp_quarantined_ids"] = set(getattr(reader, "timestamp_quarantined_flow_ids", ()))
     if processed != capture["accepted_packet_count"]:
         raise RuntimeError("DarkFlow flow/packet inventory mismatch; no cache published")
     # The native reader has already validated and retained every complete
@@ -1113,6 +1218,7 @@ def _extract_to_sqlite(
         "_last_seen_ns": None,
         "discarded_continuation_packet_count": 0,
         "decoded_transport_packet_count": 0,
+        "timestamp_outlier_packet_count": 0,
     }
     initial_stat = _stat(path)
     if initial_stat != identity["stat"]:
@@ -1237,6 +1343,29 @@ def _extract_to_sqlite(
                         if len(flow.rows) >= options.packet_limit:
                             flush(flow)
 
+        # Quarantine at EOF, including flows finalized before a bad tail packet.
+        # No invalid sample may enter the published raw cache or any model view.
+        invalid_ids = capture.pop("_timestamp_quarantined_ids", set())
+        removed_packets = 0
+        for fid in sorted(invalid_ids):
+            row = connection.execute("SELECT packet_count FROM flow_stats WHERE id=?", (fid,)).fetchone()
+            if row is None:
+                raise RuntimeError(f"Timestamp quarantine references unknown flow: {fid}")
+            removed_packets += row[0]
+            connection.execute("DELETE FROM flows WHERE id=?", (fid,))
+            connection.execute("DELETE FROM flow_stats WHERE id=?", (fid,))
+            if options.parser_backend == "darkflow":
+                connection.execute("DELETE FROM native_flow_meta WHERE id=?", (fid,))
+        count -= len(invalid_ids)
+        processed -= removed_packets
+        capture.update(timestamp_quarantined_flow_count=len(invalid_ids),
+                       timestamp_quarantined_packet_count=removed_packets)
+        if capture["timestamp_outlier_packet_count"]:
+            LOG.warning("[PCAP TIMESTAMP QUARANTINE] %s | outlier_records=%d | removed_flows=%d | "
+                        "removed_flow_packets=%d | sample_ids=%s | tolerance_days=%d",
+                        path.name, capture["timestamp_outlier_packet_count"], len(invalid_ids),
+                        removed_packets, sorted(invalid_ids)[:20], TIMESTAMP_OUTLIER_DAYS)
+
         # Validate the completed inventory before atomically publishing the DB.
         # Full-flow counts and saved prefix counts are different quantities.
         row_count, full_packets, stored_packets, max_packets, max_duration_ns, capped = connection.execute(
@@ -1257,16 +1386,17 @@ def _extract_to_sqlite(
             raise RuntimeError("Native flow metadata inventory mismatch; no cache published")
         discarded = capture["discarded_continuation_packet_count"]
         decoded = capture["decoded_transport_packet_count"]
-        if decoded != processed + discarded or decoded > capture["packet_count"]:
+        if decoded != processed + discarded + removed_packets or decoded > capture["packet_count"]:
             raise RuntimeError("Transport admission inventory mismatch; no cache published")
         capture.update(stored_packet_count=stored_packets, max_flow_packets=max_packets,
                        max_flow_duration_ns=max_duration_ns, prefix_capped_flows=capped)
         capture_span = ((capture["last_ns"] - capture["first_ns"]) / 1e9
                         if capture["first_ns"] is not None else 0.0)
         LOG.info("[RAW FLOW INVENTORY] %s | capture_span_s=%.3f | flows=%d | "
-                 "full_packets=%d | discarded_continuations=%d | decoded_transport=%d | stored_packets=%d | prefix_capped_flows=%d | "
+                 "full_packets=%d | discarded_continuations=%d | timestamp_quarantined_flows=%d | "
+                 "timestamp_quarantined_packets=%d | decoded_transport=%d | stored_packets=%d | prefix_capped_flows=%d | "
                  "max_flow_packets=%d | max_flow_duration_s=%.3f",
-                 path.name, capture_span, count, full_packets, discarded, decoded, stored_packets, capped,
+                 path.name, capture_span, count, full_packets, discarded, len(invalid_ids), removed_packets, decoded, stored_packets, capped,
                  max_packets, max_duration_ns / 1e9)
         capture["flow_count"] = count
         capture["accepted_packet_count"] = processed
@@ -1535,6 +1665,7 @@ def _replay_selected_flows(
         progress_callback=report_progress,
     )
     replay_inventory = {}
+    replay_full_counts = {}
     for flow, record, native in _flow_events(packets, options, replay_inventory):
         fid = flow.identity
         if record is not None:
@@ -1550,6 +1681,7 @@ def _replay_selected_flows(
                 prefix.append(native)
             continue
         count += 1
+        replay_full_counts[fid] = flow.full_n
         if fid not in wanted:
             continue
         rows, prefix, lengths, times = pending.pop(fid)
@@ -1566,6 +1698,15 @@ def _replay_selected_flows(
                 f"Native replay disagrees with raw flow {database.name}:{fid}"
             )
         result[fid] = encode(flow, expected, prefix, lengths, times)
+    invalid_ids = replay_inventory.pop("_timestamp_quarantined_ids", set())
+    if invalid_ids & wanted or not invalid_ids <= replay_full_counts.keys():
+        raise RuntimeError(f"Timestamp quarantine disagrees with raw cache: {path}")
+    removed_packets = sum(replay_full_counts[fid] for fid in invalid_ids)
+    count -= len(invalid_ids)
+    processed -= removed_packets
+    if (len(invalid_ids) != capture.get("timestamp_quarantined_flow_count", 0)
+            or removed_packets != capture.get("timestamp_quarantined_packet_count", 0)):
+        raise RuntimeError(f"Timestamp quarantine inventory mismatch: {path}")
     # The reader invokes callbacks in batches to keep the hot packet loop cheap;
     # use the authoritative capture count for the final 100% report.
     report_progress(total_packets or raw_packets_seen, force=True)
@@ -1653,6 +1794,8 @@ def _log_skipped_pcap(error):
 def _darkflow_fallback_reason(error: Exception) -> str | None:
     """Retry typed capture-format failures; never downgrade a missing binding."""
     message = str(error)
+    if isinstance(error, TimestampReferenceError):
+        return None
     if isinstance(error, PcapReadError):
         return message
     if re.search(r"unsupported PCAP linktype \d+", message):
@@ -1827,12 +1970,16 @@ def _log_raw_flow_inventory(raw_sources, options: PcapOptions) -> dict[str, int]
             )
         counts[source["path"]] = int(capture["flow_count"])
         LOG.info(
-            "[RAW FLOW COUNT] %s: %d | records=%d accepted=%d rejected=%d discarded_continuations=%d | parser=%s mode=%s fallback=%s",
+            "[RAW FLOW COUNT] %s: %d | records=%d accepted=%d rejected=%d discarded_continuations=%d | "
+            "timestamp_outliers=%d quarantined_flows=%d quarantined_packets=%d | parser=%s mode=%s fallback=%s",
             source["path"],
             counts[source["path"]],
             capture["packet_count"], capture["accepted_packet_count"],
             capture["packet_count"] - capture["decoded_transport_packet_count"],
             capture["discarded_continuation_packet_count"],
+            capture.get("timestamp_outlier_packet_count", 0),
+            capture.get("timestamp_quarantined_flow_count", 0),
+            capture.get("timestamp_quarantined_packet_count", 0),
             source.get("_effective_parser_backend", options.parser_backend),
             source.get("_effective_flow_mode", options.flow_mode),
             source.get("_fallback_reason") or "none",
@@ -1996,6 +2143,9 @@ def _dataset_statistics(
                 "transport_packet_count": int(capture.get("accepted_packet_count", 0)),
                 "decoded_transport_packet_count": int(capture.get("decoded_transport_packet_count", 0)),
                 "discarded_continuation_packet_count": int(capture.get("discarded_continuation_packet_count", 0)),
+                "timestamp_outlier_packet_count": int(capture.get("timestamp_outlier_packet_count", 0)),
+                "timestamp_quarantined_flow_count": int(capture.get("timestamp_quarantined_flow_count", 0)),
+                "timestamp_quarantined_packet_count": int(capture.get("timestamp_quarantined_packet_count", 0)),
                 "flow_count": int(capture["flow_count"]),
             }
             if fallback_reason:

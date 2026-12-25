@@ -36,10 +36,22 @@ def test_corrupt_classic_pcap_stops_before_scapy_decodes(tmp_path, endian, magic
     else:
         invalid = struct.pack(endian + 'IIII', 0, 0, 40, 40) + b'data'
     path.write_bytes(header + record + invalid)
-    def reader():
-        yield 'valid'
-        pytest.fail('unsafe record was handed to Scapy')
+    class Reader:
+        def __init__(self, stream):
+            self.f = stream
+            self.endian = endian
+            self.nano = limit == 1_000_000_000
+            self.decoded = 0
+        def __next__(self):
+            self.decoded += 1
+            assert self.decoded == 1, 'unsafe record was handed to Scapy'
+            self.f.read(20)
+            return 'valid'
     capture = {}
-    assert list(pc._checked_scapy_packets(path, reader(), capture)) == ['valid']
+    with path.open('rb') as stream:
+        stream.seek(24)
+        reader = Reader(stream)
+        assert list(pc._checked_scapy_packets(path, reader, capture)) == ['valid']
+        assert reader.decoded == 1
     assert capture['prefix_only']
     assert capture.get('corrupt_record_offset', capture.get('truncated_tail_offset')) == 44
