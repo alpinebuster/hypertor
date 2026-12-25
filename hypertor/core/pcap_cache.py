@@ -43,7 +43,7 @@ VIEW_CACHE_VERSION = 19  # Exclude flows with extreme capture timestamp outliers
 # DarkFlow lifecycle semantics also implemented by the Scapy fallback.
 CIC_IDLE_TIMEOUT = 5.0
 FLOW_MODE = "cicflowmeter"
-DARKFLOW_FLOW_API_VERSION = 9
+DARKFLOW_FLOW_API_VERSION = 1
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
 TIMESTAMP_DAY_NS = 86_400_000_000_000
@@ -813,7 +813,7 @@ def _iter_scapy_packet_records(
                 _update_capture_stats(capture, raw_ns, outlier=outlier)
                 if progress_callback is not None:
                     progress_callback(packet_count)
-    
+
                 # Walk to the outer IP layer, then follow its actual protocol.
                 # Recursive getlayer(TCP) can accidentally pick a quoted or
                 # tunneled inner connection instead of the outer UDP packet.
