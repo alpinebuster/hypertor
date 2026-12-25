@@ -12,6 +12,7 @@ import dataclasses
 from datetime import datetime, timezone
 from statistics import mean, median
 import hashlib
+import importlib
 import json
 import logging
 import math
@@ -587,7 +588,7 @@ def _load_darkflow_native():
     # Lazy import: existing raw/view cache hits and non-PCAP workflows need
     # neither Rust nor the extension installed.
     try:
-        import darkflow_native
+        darkflow_native = importlib.import_module("darkflow_native")
     except ImportError as exc:
         raise DarkFlowUnavailableError(
             "DarkFlow Python extension is required for PCAP extraction. "

@@ -243,7 +243,8 @@ def test_adapter_default_and_legacy_flags(relative):
                 ]
             )
     defaults = parser.parse_args(required)
-    assert defaults.pcap_flow_mode == "cicflowmeter"
+    expected_flow_mode = "darkflow" if relative.startswith("NetMambaPlus/") else "cicflowmeter"
+    assert defaults.pcap_flow_mode == expected_flow_mode
     assert defaults.idle_timeout == 240.0
     assert defaults.include_udp is True and defaults.deduplicate is True
     if relative.startswith(("MAML/", "ProtoNet/", "MetaRockETC/")):

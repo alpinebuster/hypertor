@@ -6,6 +6,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ import platform
 import socket
 import time
 from datetime import datetime
+
+LOG = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASETS = ("cicdarknet", "tcub", "safesurf2025", "sc")

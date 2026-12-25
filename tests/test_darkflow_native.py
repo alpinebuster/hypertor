@@ -532,16 +532,13 @@ def test_dataset_statistics_expose_fallback_and_truncated_tail(tmp_path):
     candidates = {label: 0 for label in range(len(pc.CLASS_NAMES))}
 
     statistics = pc._dataset_statistics(
-        records=[inventory],
-        raw_sources=[(effective_source, database)],
-        selected=empty,
-        candidates=candidates,
-        duplicates=[],
-        root=tmp_path,
-        cache_key="test",
-        fingerprint="stat",
-        drop_seq_len=5,
-        pcap_idle_timeout=30,
+        "sc",
+        [inventory],
+        [(effective_source, database)],
+        empty,
+        candidates,
+        [],
+        "test",
         include_udp=True,
         flow_mode="darkflow",
         parser_backend="darkflow",

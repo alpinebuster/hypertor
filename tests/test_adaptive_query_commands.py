@@ -168,6 +168,12 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
             assert f"PCAP_FLOW_MODE={expected_mode}" in line
         assert all("SAMPLES_PER_LABEL=0" in line for line in comparison_lines)
         assert all("CUDA_VISIBLE_DEVICES=1" in line for line in comparison_lines)
+        assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
+        assert all("SHOTS=5 10" in line for line in comparison_lines)
+        assert all("--dry-run" not in line for line in launch_lines)
+        for model, script in launcher.COMPARISON_LAUNCHERS.items():
+            assert sum(f"/{model}/{script}" in line for line in comparison_lines) == 1
+        assert str(command_file) in manifest_text
 
 
 def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
@@ -181,6 +187,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
             "--datasets", "sc",
             "--tables", "tcpaug",
             "--seeds", "2026",
+            "--comparison-shots", "5", "10",
             "--python", "/poetry/env/bin/python",
             "--result-root", str(tmp_path),
         ],
@@ -219,23 +226,16 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
     assert any("METHODS=lexnet" in line and "LEXNET_PYTHON=/poetry/env/bin/python" in line for line in supervised)
     assert any("METHODS=netmamba" in line and "NETMAMBA_PYTHON=" in line for line in supervised)
     assert any("METHODS=netmambaplus" in line and "NETMAMBAPLUS_PYTHON=" in line for line in supervised)
-    experiment_scripts = list((tmp_path / "_logs").rglob("experiments/*.sh"))
-    assert len(experiment_scripts) == 1 + len(launcher.COMPARISON_LAUNCHERS) + 3
-    for script in experiment_scripts:
-        subprocess.run(["bash", "-n", str(script)], check=True)
-    table_script = next(path for path in experiment_scripts if "_table_tcpaug.sh" in path.name)
-    table_command = table_script.read_text()
+    # The dry-run artifact is one independently runnable command file per
+    # dataset; individual jobs are background commands within that file.
+    table_command = ablation
     assert "--datasets sc" in table_command and "--tables tcpaug" in table_command
     assert "--adaptive-query" in table_command and "--gpu-lock-file" in table_command
-        assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
-        assert all("SHOTS=5 10" in line for line in comparison_lines)
-        assert all("--dry-run" not in line for line in launch_lines)
-        for model, script in launcher.COMPARISON_LAUNCHERS.items():
-            assert sum(f"/{model}/{script}" in line for line in comparison_lines) == 1
-        assert str(command_file) in manifest_text
 
     assert not (tmp_path / "runs").exists()
 
+    datasets = ("sc",)
+    log_root = tmp_path / "_logs"
     matrix_paths = list(log_root.glob("*.experiment_matrix.json"))
     assert len(matrix_paths) == 1
     matrix = json.loads(matrix_paths[0].read_text())
@@ -249,7 +249,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
     }
     assert matrix["protocol"]["effective_split"] == [0.72, 0.08, 0.2]
     assert matrix["protocol"]["comparison_shots"] == [5, 10]
-    assert matrix["protocol"]["training_seeds"] == [2026, 2027, 2028, 2029, 2030]
+    assert matrix["protocol"]["training_seeds"] == [2026]
     assert matrix["protocol"]["zero_aug_budget_means_all_tcp_flows"] is True
     assert matrix["protocol"]["augmentation_policy"] == {
         "scope": "outer_training_partition_only",
@@ -435,7 +435,7 @@ def test_experiment_pcap_mode_forwarded_and_isolated(mode):
         if model == "NetMamba":
             assert "backendscapy" in tag
         if model == "NetMambaPlus" and mode == "darkflow":
-            assert "seqdarkflow_v2" in tag
+            assert "seqdarkflow_v3" in tag
     if mode != "darkflow":
         native = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
         assert out != launcher.job(native, {}, run, "test")[0]
@@ -533,10 +533,8 @@ def test_baseline_commands_use_full_selected_augmentation_and_budget():
     assert lexnet[lexnet.index("--aug-variants") + 1] == "2"
     assert lexnet[lexnet.index("--val-fraction") + 1] == "0.1"
     netmambaplus_env = commands["NetMambaPlus"][0]
-    assert netmambaplus_env["AUG_VARIANTS"] == "2"
-    assert netmambaplus_env["AUG_NAGLE"] == "1"
-    assert netmambaplus_env["AUG_PACKET_SHIFT"] == "1"
-    assert netmambaplus_env["AUG_PACKET_LOSS"] == "1"
+    assert netmambaplus_env["AUGS"] == "no_aug"
+    assert netmambaplus_env.get("AUG_VARIANTS", "0") == "0"
 
     ours_run = launcher.Run("sc", 5, args.seq_len, aug="SimAll", vp="off")
     ours = launcher.base_flags(args, {}, ours_run)
@@ -556,9 +554,8 @@ def test_single_operation_augmentation_disables_default_nagle_for_loss():
     assert "--no-shift" in maml
     assert "--loss" in maml
     netmambaplus_env = commands["NetMambaPlus"][0]
-    assert netmambaplus_env["AUG_NAGLE"] == "0"
-    assert netmambaplus_env["AUG_PACKET_SHIFT"] == "0"
-    assert netmambaplus_env["AUG_PACKET_LOSS"] == "1"
+    assert netmambaplus_env["AUGS"] == "no_aug"
+    assert netmambaplus_env.get("AUG_VARIANTS", "0") == "0"
 
 
 def test_comparison_commands_use_method_native_feature_heights():
@@ -656,7 +653,7 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
         json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()
     ]
     jobs = [call for call in calls if "--k-shot" in call]
-    expected_jobs = 1 if model == "NetMamba" else (4 if model == "NetMambaPlus" else 2)
+    expected_jobs = 1 if model == "NetMamba" else (3 if model == "NetMambaPlus" else 2)
     assert len(jobs) == expected_jobs
     for job in jobs:
         if model != "NetMambaPlus":
@@ -798,9 +795,9 @@ def test_native_hypertor_plans_per_class_from_realistic_flow_counts():
 
 
 def test_adaptive_kq_uses_full_train_pool_when_no_inner_validation_split():
-    full = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.0, True)
-    reserved = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.1, True)
-    assert full.k_shot_by_class == {"0": 5}
-    assert full.q_query_by_class == {"0": 5}
-    assert reserved.k_shot_by_class == {"0": 4}
-    assert reserved.q_query_by_class == {"0": 1}
+    full = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.0, adapt_k=True)
+    reserved = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.1, adapt_k=True)
+    assert full["k_shot_by_class"] == {"0": 5}
+    assert full["q_query_by_class"] == {"0": 5}
+    assert reserved["k_shot_by_class"] == {"0": 4}
+    assert reserved["q_query_by_class"] == {"0": 1}

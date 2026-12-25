@@ -26,6 +26,8 @@ def test_missing_darkflow_extension_raises_typed_fallback_error(monkeypatch):
 
 
 def test_collect_raw_sources_retries_missing_darkflow_with_scapy(tmp_path, monkeypatch):
+    import json
+    import sqlite3
     import struct
     from pathlib import Path
 
@@ -38,10 +40,10 @@ def test_collect_raw_sources_retries_missing_darkflow_with_scapy(tmp_path, monke
         flow_mode="darkflow",
         fallback_backend="scapy",
     )
-    records = [{"path": str(capture)}]
+    records = [{"path": capture.name, **pc._stat(capture)}]
     calls = []
 
-    def fake_raw_cache(_path, cache_dir, requested):
+    def fake_raw_cache(_root, _source, cache_dir, requested):
         calls.append(requested)
         if requested.parser_backend == "darkflow":
             raise pc.DarkFlowUnavailableError("DarkFlow Python extension is required")
@@ -49,7 +51,12 @@ def test_collect_raw_sources_retries_missing_darkflow_with_scapy(tmp_path, monke
         assert requested.flow_mode == "legacy"
         db = Path(cache_dir) / "scapy-fallback.sqlite"
         db.parent.mkdir(parents=True, exist_ok=True)
-        db.touch()
+        with sqlite3.connect(db) as connection:
+            connection.execute("CREATE TABLE capture_stats (json TEXT NOT NULL)")
+            connection.execute(
+                "INSERT INTO capture_stats VALUES (?)",
+                (json.dumps({"flow_count": 1, "packet_count": 3}),),
+            )
         return db
 
     monkeypatch.setattr(pc, "_raw_cache", fake_raw_cache)
