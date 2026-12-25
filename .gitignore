@@ -31,6 +31,6 @@ test
 *-old
 *.run
 *.whl
-cli.tx
+cli.txt
 cli-*.txt
 *result*.csv
