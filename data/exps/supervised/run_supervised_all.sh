@@ -46,7 +46,8 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${LEXNET_DEVICE:=cuda:0}"
 : "${LEXNET_TRAIN_STEPS:=10000}"
 : "${LEXNET_BATCH_SIZE:=64}"
-: "${LEXNET_VAL_EVERY:=250}"
+: "${LEXNET_VAL_EVERY:=0}"
+: "${LEXNET_VAL_PASSES:=10}"
 : "${LEXNET_VAL_PATIENCE:=8}"
 
 : "${NETMAMBA_CHECKPOINT:=}"
@@ -204,14 +205,14 @@ for dataset in $DATASETS; do
 
   class_tag="${class_labels//,/+}"
   class_tag="${class_tag//-/_}"
-  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_backend${PCAP_BACKEND}_flowcicflowmeter_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v2"
+  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_backend${PCAP_BACKEND}_flowcicflowmeter_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v3"
 
   echo
   echo "========== dataset=$dataset labels=$class_labels classes=$nb_classes =========="
 
   if want_method lexnet; then
     for seed in $SEEDS; do
-      out="$RESULT_ROOT/$dataset/lexnet/$split_tag/seed$seed"
+      out="$RESULT_ROOT/$dataset/lexnet/$split_tag/steps${LEXNET_TRAIN_STEPS}_batch${LEXNET_BATCH_SIZE}_ve${LEXNET_VAL_EVERY}_vp${LEXNET_VAL_PASSES//./p}_pat${LEXNET_VAL_PATIENCE}/seed$seed"
       run_logged "$out" env \
         "PYTHONPATH=$LEXNET_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
         "$LEXNET_PYTHON" "$HERE/lexnet_supervised.py" \
@@ -236,6 +237,7 @@ for dataset in $DATASETS; do
         --train-steps "$LEXNET_TRAIN_STEPS" \
         --batch-size "$LEXNET_BATCH_SIZE" \
         --val-every "$LEXNET_VAL_EVERY" \
+        --val-passes "$LEXNET_VAL_PASSES" \
         --val-patience "$LEXNET_VAL_PATIENCE" \
         --seed "$seed" \
         --device "$LEXNET_DEVICE" \

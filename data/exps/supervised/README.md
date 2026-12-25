@@ -31,11 +31,33 @@ outer Train pool.
 
 All splits are class-stratified and deterministic under `SPLIT_SEED`. Keep
 dataset selection, sample cap, and split seed fixed when comparing methods.
-All three models default to DarkFlow's native Rust FlowTable via the
-shared HyperTor raw SQLite cache. `PCAP_BACKEND=scapy` selects the Scapy
-backend for all models, with the same per-PCAP flow lifecycle contract.
+Sequence extraction defaults to DarkFlow's native Rust FlowTable via the
+shared HyperTor raw SQLite cache. `PCAP_BACKEND=scapy` selects Scapy for
+sequences. NetMamba bytes always use Scapy; NetMamba+ bytes are replayed
+with Scapy using the sequence flow's packet ordinals. Both backends use the
+same capture-local lifecycle. `ACTIVE_TIMEOUT=120` ends feature collection;
+subsequent TCP packets do not create another sample without new handshake
+evidence. CICFlowMeter's 5-second activity threshold is not a TCP hard
+idle timeout. `IDLE_TIMEOUT=5` applies to UDP session boundaries only.
+TCP remains active until the active deadline, termination, new handshake or
+EOF. The 5-second expiration sweep interval does not define a new flow.
 Validation is used for checkpoint selection.
 Test metrics are computed only after loading the best Validation checkpoint.
+
+### LEXNet validation schedule
+
+The model, objective, optimizer, batch sampling and prototype schedule are
+unchanged. By default `LEXNET_VAL_EVERY=0`, `LEXNET_VAL_PASSES=10` means
+validate every ten nominal passes over the training pool, plus immediately
+after each prototype push. A nominal pass counts primary random batch draws,
+not actual epochs or head-only updates. `LEXNET_VAL_PATIENCE=8` requires at
+least eight regular intervals without a better validation checkpoint (and at
+least two push intervals), after warm-up/prototype growth has completed.
+Extra push evaluations do not shorten the patience horizon. Selection remains
+highest validation accuracy, then weighted F1. Set `LEXNET_VAL_EVERY=250`
+for a fixed-step cadence or `LEXNET_VAL_PATIENCE=0` to disable early stopping.
+`LEXNET_TRAIN_STEPS=10000` remains the maximum. Native NetMamba and NetMamba+
+epoch schedules and checkpoint selection are unchanged.
 
 The preparation scripts retain the model-specific native inputs:
 

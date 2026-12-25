@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
@@ -90,3 +92,57 @@ def safe_class_name(name: str) -> str:
             out.append("_")
     value = "".join(out).strip("_")
     return value or "class"
+
+
+@dataclass(frozen=True)
+class ValidationSchedule:
+    """Validation/early-stop cadence in primary optimizer updates.
+
+    LEXNet samples random batches, not complete epochs. Automatic cadence
+    therefore uses nominal passes (number of main-batch draws / pool size).
+    Head-only updates after a push are deliberately excluded from this clock.
+    Extra push evaluations do not consume patience faster.
+    """
+    interval: int
+    patience_steps: int
+    phase_end: int
+    push_every: int
+    max_steps: int
+    automatic: bool
+    train_count: int
+    batch_count: int
+
+    @classmethod
+    def build(cls, *, train_count, batch_size, val_every, val_passes,
+              patience, warm_steps, growth_until, grow_source, push_every,
+              max_steps):
+        if (train_count < 1 or batch_size < 1 or max_steps < 1 or
+                val_every < 0 or patience < 0 or push_every < 0 or
+                warm_steps < 0 or growth_until < 0 or
+                not math.isfinite(val_passes) or val_passes <= 0):
+            raise ValueError("Invalid validation schedule")
+        batch_count = min(train_count, batch_size)
+        automatic = val_every == 0
+        interval = (max(1, math.ceil(val_passes * train_count / batch_count))
+                    if automatic else val_every)
+        # Allow multiple prototype push intervals and finish warm/growth phases.
+        # Retain the best validation checkpoint from any phase, but require a
+        # full patience horizon after the final scheduled growth/warm step.
+        last_growth = (min(growth_until, max_steps) // push_every * push_every
+                       if grow_source and push_every else 0)
+        phase_end = min(max_steps, max(warm_steps, last_growth))
+        horizon = max(patience * interval, 2 * push_every) if patience else 0
+        return cls(interval, horizon, phase_end, push_every, max_steps,
+                   automatic, train_count, batch_count)
+
+    def nominal_passes(self, step):
+        return step * self.batch_count / self.train_count
+
+    def due(self, step):
+        return (step == 1 or step == self.max_steps or step % self.interval == 0
+                or (self.automatic and self.push_every > 0 and
+                    step % self.push_every == 0))
+
+    def should_stop(self, step, best_step):
+        return (self.patience_steps > 0 and best_step > 0 and
+                step >= max(self.phase_end, best_step) + self.patience_steps)

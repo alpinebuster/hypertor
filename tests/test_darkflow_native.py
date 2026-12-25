@@ -316,10 +316,10 @@ def test_real_native_flow_splits_and_signed_time(tmp_path):
               (3_000_000_000, _tcp(flags=0x10)), (4_000_000_000, _udp())]
     path = _pcap(tmp_path / "splits.pcap", frames)
     flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=1, expiration_check_interval=1, packet_limit=2))
-    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 1), (5, 17, 1)]
-    assert [f[5] for f in flows] == ["TCP Reset", "Idle Timeout", "Exporter Shutdown"]
+    assert sorted(f[:3] for f in flows) == [(0, 6, 3), (3, 6, 2), (5, 17, 1)]
+    assert {f[0]: f[5] for f in flows} == {0: "TCP Reset", 3: "Exporter Shutdown", 5: "Exporter Shutdown"}
     np.testing.assert_array_equal(_flow_matrix(flows[0])[[0, 2]], [[-1, 1], [0, -5]])
-    assert stats[:2] == (6, 5)
+    assert stats[:2] == (6, 6)
 
 
 def test_real_native_flow_matches_cli(tmp_path):
@@ -651,24 +651,24 @@ def test_native_reused_tuple_has_independent_generations_and_pcaps(tmp_path, cap
     _native_module()
     module = pc._load_darkflow_flow_native()
     frames = []
-    for isn in (100, 900):
+    for isn in (100, 900, 1900):
         frames += [
             _tcp(flags=2, seq=isn), _tcp(flags=2, seq=isn),
             _tcp(reverse=True, flags=0x12, seq=isn + 10, ack=isn + 1),
             _tcp(flags=0x10, seq=isn + 1),
             _tcp(flags=0x18, seq=isn + 1),
         ]
-    # Third instance starts after idle expiry, even with the same ISN.
-    timed = [(i * 1_000_000, frame) for i, frame in enumerate(frames)]
+    # Third instance starts after active expiry, with a genuinely new ISN.
+    timed = [(i * 1_000_000, frame) for i, frame in enumerate(frames[:10])]
     timed += [(300_000_000_000 + i * 1_000_000, frame)
-              for i, frame in enumerate(frames[5:])]
+              for i, frame in enumerate(frames[10:])]
     options = pc.PcapOptions(packet_limit=5)
     sources = []
     for name in ("a.pcap", "b.pcap"):
         path = _pcap(tmp_path / name, timed)
-        flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=240, active_timeout=3600, packet_limit=5))
+        flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=5, active_timeout=120, packet_limit=5))
         assert [f[:3] for f in flows] == [(0, 6, 5), (5, 6, 5), (10, 6, 5)]
-        assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout"]
+        assert [f[5] for f in flows] == ["TCP New SYN", "Active Timeout", "Exporter Shutdown"]
         assert stats[:2] == (15, 15)
         assert [np.frombuffer(f[8], dtype="<u8").tolist() for f in flows] == [list(range(i,i+5)) for i in (0,5,10)]
         sources.append({"path": name, "label": 1, **pc._stat(path)})
@@ -767,9 +767,9 @@ def test_native_synack_restart_and_precise_timeout(tmp_path):
         (1_000_006_000, _tcp(flags=16, seq=21)),
     ])
     flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=1, active_timeout=100))
-    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 3)]
-    assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout"]
-    assert stats[:2] == (7, 6)
+    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 4)]
+    assert [f[5] for f in flows] == ["TCP New SYN", "Exporter Shutdown"]
+    assert stats[:2] == (7, 7)
 
 
 def _cache_test_flow(fid, value, cause="Exporter Shutdown"):
@@ -911,3 +911,33 @@ def test_native_cache_different_ids_cannot_share_retained_packet(tmp_path, monke
     with pytest.raises(sqlite3.IntegrityError, match="native_prefix_ordinals.ordinal"):
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
     assert not output.exists()
+
+
+def test_native_tcp_activity_gap_keeps_prefix_and_udp_still_expires(tmp_path):
+    _native_module()
+    module = pc._load_darkflow_flow_native()
+    frames = [(0, _tcp(flags=2, seq=100)),
+              (1, _tcp(reverse=True, flags=18, seq=500, ack=101)),
+              (2, _udp()), (8, _udp()),
+              (62, _tcp(flags=16)), (63, _tcp(flags=16)),
+              (64, _tcp(flags=16)), (119, _tcp(flags=16)),
+              (121, _tcp(flags=16)), (122, _tcp(flags=16))]
+    source = _pcap(tmp_path / "chat-gap.pcap", [(t * 10**9, frame) for t, frame in frames])
+    reader = module.FlowReader(str(source))
+    flows, stats = _collect_native_flows(reader)
+    assert sorted(f[:3] for f in flows) == [(0, 6, 6), (2, 17, 1), (3, 17, 1)]
+    assert {f[0]: f[5] for f in flows} == {0: "Active Timeout", 2: "Idle Timeout", 3: "Idle Timeout"}
+    assert stats[:2] == (10, 8)
+    assert reader.discarded_continuation_packet_count == 2
+    tcp = next(f for f in flows if f[0] == 0)
+    assert np.frombuffer(tcp[8], dtype="<u8").tolist() == [0, 1, 4, 5, 6, 7]
+    pytest.importorskip("scapy.all")
+    for backend in ("scapy", "darkflow"):
+        options = pc.PcapOptions(parser_backend=backend)
+        output = tmp_path / f"{backend}.sqlite3"
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+        with pc._read_db(output) as db:
+            assert db.execute("SELECT id,packet_count,protocol FROM flow_stats ORDER BY id").fetchall() == [(0, 6, 6), (2, 1, 17), (3, 1, 17)]
+            capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
+            assert capture["discarded_continuation_packet_count"] == 2
+        np.testing.assert_array_equal(pc._load_sequence(output, 0), _flow_matrix(tcp))

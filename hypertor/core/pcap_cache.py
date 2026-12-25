@@ -36,13 +36,13 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 13
-VIEW_CACHE_VERSION = 16  # Connection-only reopening after expiry.
+RAW_CACHE_VERSION = 14
+VIEW_CACHE_VERSION = 17  # TCP activity gaps do not terminate a connection prefix.
 # Single flow contract: CIC-style bidirectional transport flows, with native
 # DarkFlow lifecycle semantics also implemented by the Scapy fallback.
 CIC_IDLE_TIMEOUT = 5.0
 FLOW_MODE = "cicflowmeter"
-DARKFLOW_FLOW_API_VERSION = 6
+DARKFLOW_FLOW_API_VERSION = 7
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
 PARSER_BACKENDS = ("darkflow", "scapy")
@@ -257,7 +257,8 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "flow_mode": options.flow_mode,
         "parser_backend": options.parser_backend,
         "expiration_check_interval": DARKFLOW_EXPIRATION_CHECK_INTERVAL,
-        "reopen_policy": "new-tcp-handshake-or-udp-idle-v1",
+        "reopen_policy": "new-tcp-handshake-or-udp-idle-v2",
+        "tcp_idle_policy": "activity-gap-not-expiration",
     }
     _validate_pcap_options(options)
     if options.parser_backend == "darkflow":
@@ -866,7 +867,10 @@ def _flow_events(packets, options: PcapOptions, inventory=None):
 
     Export stops feature collection. A previously seen TCP tuple can reopen
     only with new handshake evidence, not with DATA/ACK/FIN/RST from its tail.
-    UDP has no handshake: a gap greater than idle_timeout starts a new session.
+    CICFlowMeter activity timeout is not a TCP termination condition.
+    TCP collects through idle gaps until active timeout, actual termination,
+    new handshake, or EOF. UDP has no handshake: a gap greater than
+    idle_timeout starts a new session.
     """
     _validate_pcap_options(options)
     active = {}
@@ -877,7 +881,8 @@ def _flow_events(packets, options: PcapOptions, inventory=None):
 
     def expired(flow, now):
         return (max(0, now - flow.first_ns) > options.active_timeout * second
-                or max(0, now - flow.last_ns) > options.idle_timeout * second)
+                or (flow.protocol == 17
+                    and max(0, now - flow.last_ns) > options.idle_timeout * second))
 
     def acknowledges(ack, expected):
         return ack is not None and ((ack - expected) & 0xffffffff) < 0x80000000
@@ -1152,7 +1157,7 @@ def _extract_to_sqlite(
         last_report_packet = packet_count
 
     LOG.info(
-        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | backend=%s | udp=%s | packet_limit=%d | idle_s=%s | active_s=%s | sweep_s=%s",
+        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | backend=%s | udp=%s | packet_limit=%d | udp_idle_s=%s | active_s=%s | sweep_s=%s | tcp_idle_expiration=disabled",
         path.name,
         initial_stat["size"] / (1024 * 1024),
         options.flow_mode,

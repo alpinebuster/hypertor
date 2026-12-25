@@ -12,6 +12,7 @@ import csv
 import importlib.util
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -26,7 +27,7 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
 )
 
-from supervised_common import atomic_json, train_valid_indices
+from supervised_common import ValidationSchedule, atomic_json, train_valid_indices
 
 
 def parse_args():
@@ -90,8 +91,12 @@ def parse_args():
         default=0.0,
         help="No augmented views are prepared by this baseline; kept for compatibility.",
     )
-    p.add_argument("--val-every", type=int, default=250)
-    p.add_argument("--val-patience", type=int, default=8)
+    p.add_argument("--val-every", type=int, default=0,
+                   help="Validation interval in steps; 0 uses nominal training passes.")
+    p.add_argument("--val-passes", type=float, default=10.0,
+                   help="Nominal training passes between automatic validations.")
+    p.add_argument("--val-patience", type=int, default=8,
+                   help="Regular validation intervals to wait; 0 disables early stopping.")
     p.add_argument("--log-every", type=int, default=100)
     return p.parse_args()
 
@@ -174,8 +179,8 @@ def main():
         datefmt="%Y-%m-%d %H:%M:%S",
         force=True,
     )
-    if args.train_steps < 1 or args.batch_size < 1 or args.val_every < 1:
-        raise ValueError("train-steps, batch-size, and val-every must be positive")
+    if args.train_steps < 1 or args.batch_size < 1 or args.val_every < 0:
+        raise ValueError("train-steps and batch-size must be positive; val-every >= 0")
     if not 0.0 < args.val_fraction < args.train_fraction < 1.0:
         raise ValueError("Require 0 < val-fraction < train-fraction < 1")
     if args.push_every < 0:
@@ -261,7 +266,19 @@ def main():
     best_val_acc = -1.0
     best_val_f1 = -1.0
     best_step = 0
-    bad_validations = 0
+    schedule = ValidationSchedule.build(
+        train_count=len(train_y), batch_size=args.batch_size,
+        val_every=args.val_every, val_passes=args.val_passes,
+        patience=args.val_patience, warm_steps=args.source_warm_steps,
+        growth_until=args.growth_until, grow_source=args.grow_source,
+        push_every=args.push_every, max_steps=args.train_steps,
+    )
+    stop_reason = "max_steps"
+    print(f"[LEXNet VALIDATION POLICY] interval_steps={schedule.interval} "
+          f"interval_passes={schedule.nominal_passes(schedule.interval):.3f} "
+          f"patience_steps={schedule.patience_steps} "
+          f"patience_passes={schedule.nominal_passes(schedule.patience_steps):.3f} "
+          f"phase_end={schedule.phase_end} automatic={schedule.automatic}", flush=True)
     start_time = time.perf_counter()
 
     print(
@@ -319,7 +336,7 @@ def main():
                 flush=True,
             )
 
-        if step == 1 or step % args.val_every == 0 or step == args.train_steps:
+        if schedule.due(step):
             train_metrics = evaluate_split(
                 lx, model, train_data, labels, device, args.batch_size
             )
@@ -328,6 +345,7 @@ def main():
             )
             row = {
                 "step": step,
+                "nominal_passes": schedule.nominal_passes(step),
                 "train_accuracy": train_metrics["accuracy"],
                 "train_loss": train_metrics["loss"],
                 "val_accuracy": val_metrics["accuracy"],
@@ -343,6 +361,8 @@ def main():
                 flush=True,
             )
 
+            if not all(math.isfinite(val_metrics[k]) for k in ("accuracy", "weighted_f1", "loss")):
+                raise RuntimeError(f"Non-finite validation metrics at step={step}")
             improved = val_metrics["accuracy"] > best_val_acc or (
                 val_metrics["accuracy"] == best_val_acc
                 and val_metrics["weighted_f1"] > best_val_f1
@@ -352,17 +372,18 @@ def main():
                 best_val_acc = val_metrics["accuracy"]
                 best_val_f1 = val_metrics["weighted_f1"]
                 best_step = step
-                bad_validations = 0
-            else:
-                bad_validations += 1
+                print(f"[LEXNet BEST] step={best_step} val_acc={best_val_acc:.4f} "
+                      f"val_f1={best_val_f1:.4f}", flush=True)
 
-            if args.val_patience > 0 and bad_validations >= args.val_patience:
-                print(f"[LEXNet] early stopping at step={step}", flush=True)
+            if schedule.should_stop(step, best_step) and step < args.train_steps:
+                stop_reason = "validation_patience"
+                print(f"[LEXNet] early stopping at step={step} best_step={best_step} "
+                      f"steps_since_best={step - best_step} "
+                      f"patience_steps={schedule.patience_steps}", flush=True)
                 break
 
     if best_state is None:
-        best_state = lx.source_snapshot(model, labels)
-        best_step = args.train_steps
+        raise RuntimeError("No valid validation checkpoint; refusing to evaluate Test")
 
     model = restore_model(lx, n, best_state, device)
     train_metrics = evaluate_split(
@@ -416,6 +437,12 @@ def main():
         },
         "training": {
             "steps_completed": int(history[-1]["step"]) if history else 0,
+            "stop_reason": stop_reason,
+            "validation_interval_steps": schedule.interval,
+            "validation_patience_steps": schedule.patience_steps,
+            "validation_phase_end": schedule.phase_end,
+            "validation_automatic": schedule.automatic,
+            "nominal_passes_completed": schedule.nominal_passes(history[-1]["step"]),
             "elapsed_seconds": elapsed,
             "seed": args.seed,
             "prototypes": int(len(best_state["prototype_owners"])),

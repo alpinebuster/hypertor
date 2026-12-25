@@ -95,11 +95,11 @@ def test_fin_ack_and_syn_ack_first(tmp_path, monkeypatch):
     assert pc._load_sequence(db, 0)[0].tolist() == [-1,1,1,-1,1]
 
 
-def test_idle_and_signed_time(tmp_path, monkeypatch):
+def test_tcp_activity_gaps_and_signed_time(tmp_path, monkeypatch):
     db, rows, _ = extract(tmp_path, monkeypatch, [pkt(100), pkt(70, reverse=True), pkt(110),
                                                   pkt(350), pkt(591, reverse=True)], idle_timeout=240, active_timeout=3600)
-    assert rows == [(4, 280*NS, 6, 4)]
-    assert pc._load_sequence(db, 0)[2].tolist() == [0, -30e6, 10e6, 250e6]
+    assert rows == [(5, 521*NS, 6, 5)]
+    assert pc._load_sequence(db, 0)[2].tolist() == [0, -30e6, 10e6, 250e6, 491e6]
 
 
 def test_active_timeout_and_tcp_only(tmp_path, monkeypatch):
@@ -187,7 +187,7 @@ def test_syn_ack_only_generation_and_subsecond_expiry(tmp_path, monkeypatch):
                pkt(4, flags=2, seq=20), pkt(5, flags=16),
                pkt(6.000001, flags=16)]
     _, rows, _ = extract(tmp_path, monkeypatch, packets, idle_timeout=1, active_timeout=100)
-    assert [row[0] for row in rows] == [3, 3]
+    assert [row[0] for row in rows] == [3, 4]
     _, rows, _ = extract(tmp_path, monkeypatch, [pkt(0), pkt(1), pkt(2), pkt(2.000001)],
                          idle_timeout=100, active_timeout=2)
     assert [row[0] for row in rows] == [3]
@@ -210,9 +210,15 @@ def test_default_bounded_lifetime_and_prefix_inventory(tmp_path, monkeypatch):
     assert [r[:3] for r in rows_full] == [r[:3] for r in rows]
 
 
-def test_default_idle_expiry_before_active_timeout(tmp_path, monkeypatch):
-    _, rows, _ = extract(tmp_path, monkeypatch, [pkt(0), pkt(1), pkt(62), pkt(63)])
-    assert rows == [(2, NS, 6, 2)]
+def test_tcp_activity_gap_keeps_original_prefix_until_active_timeout(tmp_path, monkeypatch):
+    packets = [pkt(0, flags=2, seq=100),
+               pkt(1, reverse=True, flags=18, seq=500, ack=101),
+               pkt(62), pkt(63), pkt(64), pkt(119), pkt(121), pkt(122)]
+    db, rows, capture = extract(tmp_path, monkeypatch, packets)
+    assert rows == [(6, 119*NS, 6, 6)]
+    assert capture["discarded_continuation_packet_count"] == 2
+    assert capture["decoded_transport_packet_count"] == 8
+    assert pc._load_sequence(db, 0)[2].tolist() == [0, 1e6, 62e6, 63e6, 64e6, 119e6]
 
 
 def test_retired_tcp_tail_and_real_reuse_after_active_timeout(tmp_path, monkeypatch):
@@ -233,13 +239,13 @@ def test_retired_tcp_tail_and_real_reuse_after_active_timeout(tmp_path, monkeypa
     assert pc._load_sequence(db, 128)[pc.FEATURE_INDEX["syn_seq"]].tolist() == [1, 1, 0]
 
 
-def test_same_tcp_tuple_idle_requires_handshake_but_other_tuple_is_allowed(tmp_path, monkeypatch):
+def test_same_tcp_tuple_activity_gap_and_new_handshake(tmp_path, monkeypatch):
     packets = [pkt(0, flags=2, seq=10), pkt(1, flags=16), pkt(7, flags=16),
                pkt(8, flags=2, seq=10), pkt(9, flags=2, seq=20),
                pkt(10, flags=16), pkt(11, port=10001)]
     _, rows, capture = extract(tmp_path, monkeypatch, packets)
-    assert rows == [(2, NS, 6, 2), (2, NS, 6, 2), (1, 0, 6, 1)]
-    assert capture["discarded_continuation_packet_count"] == 2
+    assert rows == [(4, 8*NS, 6, 4), (2, NS, 6, 2), (1, 0, 6, 1)]
+    assert capture.get("discarded_continuation_packet_count", 0) == 0
 
 
 def test_udp_timeout_tail_requires_new_idle_gap(tmp_path, monkeypatch):
@@ -258,5 +264,5 @@ def test_syn_with_payload_and_delayed_syn_ack_not_new(tmp_path, monkeypatch):
                pkt(10, flags=2, seq=100, payload=8),
                pkt(11, reverse=True, flags=18, seq=600, ack=201)]
     _, rows, capture = extract(tmp_path, monkeypatch, packets)
-    assert rows == [(3, 2*NS, 6, 3), (1, 0, 6, 1)]
-    assert capture["discarded_continuation_packet_count"] == 3
+    assert rows == [(6, 10*NS, 6, 6), (1, 0, 6, 1)]
+    assert capture.get("discarded_continuation_packet_count", 0) == 0
