@@ -19,28 +19,23 @@ flags.DEFINE_integer(
     "Cache at most this many original packets per flow (TCP or UDP); >= target_seq_len.",
 )
 flags.DEFINE_enum(
-    "pcap_flow_mode",
-    "darkflow",
-    ["cicflowmeter", "legacy", "darkflow"],
-    "CICFlowMeter, legacy HyperTor sessions, or native DarkFlow FlowTable (requires darkflow backend).",
-)
-flags.DEFINE_enum(
     "pcap_backend",
     "darkflow",
     ["darkflow", "scapy"],
-    "DarkFlow Rust extraction (default), or explicit legacy Scapy decoder.",
+    "DarkFlow Rust extraction (default), or explicit Scapy extraction.",
 )
 flags.DEFINE_enum(
     "pcap_fallback_backend",
     "scapy",
     ["none", "scapy"],
-    "Fallback for per-capture DarkFlow format failures. Native flow mode requires a compatible binding.",
+    "Fallback for per-capture DarkFlow format failures. DarkFlow requires a compatible binding.",
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
     240.0,
-    "Idle expiry in seconds. Native DarkFlow requires whole seconds and uses its own strict timeout rule (zero is not disabled). Other modes: zero disables idle expiry, not CIC GC.",
+    "Idle expiry in whole seconds; both backends use the strict DarkFlow timeout rule (zero is not disabled).",
 )
+flags.DEFINE_integer("pcap_active_timeout", 3600, "Maximum flow age in seconds (strict expiry).")
 flags.DEFINE_bool(
     "include_udp",
     True,
@@ -58,7 +53,7 @@ flags.DEFINE_bool(
 )
 flags.DEFINE_bool(
     "pcap_deduplicate",
-    True,
+    False,
     "Drop byte-identical PCAP copies after SHA-256 verification.",
 )
 flags.DEFINE_enum(
@@ -87,7 +82,7 @@ def options() -> dict:
         "recursive": FLAGS.pcap_recursive,
         "packet_limit": FLAGS.pcap_packet_limit,
         "idle_timeout": FLAGS.pcap_idle_timeout,
-        "flow_mode": FLAGS.pcap_flow_mode,
+        "active_timeout": FLAGS.pcap_active_timeout,
         "parser_backend": FLAGS.pcap_backend,
         "fallback_backend": FLAGS.pcap_fallback_backend,
         "include_udp": FLAGS.include_udp,

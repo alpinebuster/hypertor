@@ -107,12 +107,12 @@ def load_pool(args, augment):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         label_map=args.label_map,
         strict_labels=True,
         deduplicate=args.deduplicate,
         sampling_seed=args.data_seed,
         include_udp=args.include_udp,
-        flow_mode=args.pcap_flow_mode,
         parser_backend=getattr(args, "pcap_backend", "darkflow"),
     )
     cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
@@ -960,8 +960,9 @@ def signature(args, data, labels):
         "seed",
         "data_seed",
         "include_udp",
-        "pcap_flow_mode",
+        "pcap_backend",
         "idle_timeout",
+        "active_timeout",
         "deduplicate",
         "train_fraction",
         "split_seed",
@@ -1049,8 +1050,10 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         **query_metadata(args),
         tcp_aug=args.tcp_aug,
         include_udp=bool(args.include_udp),
-        pcap_flow_mode=args.pcap_flow_mode,
+        pcap_flow_mode="cicflowmeter",
+        pcap_backend=args.pcap_backend,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         deduplicate=args.deduplicate,
         meta_model_params_m=None,
         **stats,
@@ -1138,6 +1141,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
     p.add_argument(
         "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
     )
@@ -1156,18 +1160,12 @@ def parser():
     p.add_argument("--hypertor-root", default="")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Include UDP packets in the shared HyperTor flow pool (default: true)",
-    )
-    p.add_argument(
-        "--pcap-flow-mode",
-        choices=("cicflowmeter", "legacy", "darkflow"),
-        default="darkflow",
-        help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--nagle", action=argparse.BooleanOptionalAction, default=True)
@@ -1216,6 +1214,7 @@ def parser():
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
 
+    p.add_argument("--active-timeout", type=int, default=3600)
     for k, v in dict(
         idle_timeout=240.0,
         train_fraction=0.8,

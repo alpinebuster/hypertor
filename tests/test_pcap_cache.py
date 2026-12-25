@@ -73,7 +73,7 @@ def test_hypertor_feature_view_is_named_and_keeps_raw_schema():
     np.testing.assert_array_equal(selected, source[:3])
 
 
-def test_pkt_usec_seq_is_cumulative_nonnegative_iat_in_microseconds():
+def test_pkt_usec_seq_is_signed_relative_microseconds():
     flow = pc._Flow(
         identity=0,
         origin=("10.0.0.1", 1234),
@@ -109,17 +109,17 @@ def test_pkt_usec_seq_is_cumulative_nonnegative_iat_in_microseconds():
         1_000_130_000,
     ]
     elapsed = [pc._feature_row(flow, packet(t))[2] for t in timestamps]
-    assert elapsed == [0.0, 100.0, 100.0, 130.0]
+    assert elapsed == [0.0, 100.0, 80.0, 130.0]
 
 
 
-def test_raw_submicrosecond_gaps_are_not_rounded_per_packet():
+def test_raw_timestamps_match_native_integer_microseconds():
     flow = pc._Flow(0, ("10.0.0.1", 1234), 0, 0, None, 6)
     packet = pc.PacketRecord(0, 4, 6, "10.0.0.1", "10.0.0.2", 1234, 443,
                              40, 16, 0, 4096, 64)
     elapsed = [pc._feature_row(flow, dataclasses.replace(packet, time_ns=t))[2]
                for t in (0, 400, 800, 1200)]
-    np.testing.assert_allclose(elapsed, [0.0, 0.4, 0.8, 1.2])
+    np.testing.assert_allclose(elapsed, [0.0, 0.0, 0.0, 1.0])
 
 
 def test_real_decoder_tcp_header_sizes(tmp_path):
@@ -197,7 +197,7 @@ def test_tcp_header_metadata_round_trip(tmp_path, monkeypatch):
     database = tmp_path / "fixture.sqlite"
     packets = [dataclasses.replace(p, tcp_header_bytes=52) for p in records(1, 8)]
     monkeypatch.setattr(pc, "_iter_packet_records", lambda *a, **kw: iter(packets))
-    pc._extract_to_sqlite(source, database, pc.PcapOptions(packet_limit=4),
+    pc._extract_to_sqlite(source, database, pc.PcapOptions(packet_limit=4, parser_backend="scapy"),
                           {"stat": pc._stat(source)})
     raw, protocol = pc._load_sequence_and_protocol(database, 0)
     assert raw.shape == (15, 4) and protocol == 6
@@ -250,7 +250,7 @@ def setup_data(tmp_path, monkeypatch):
         ),
         pcap_options={
             "packet_limit": 64,
-            "flow_mode": "legacy",
+            "parser_backend": "scapy",
             "idle_timeout": 120.0,
             "include_udp": False,
             "deduplicate": True,
@@ -614,7 +614,6 @@ def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
         tcp_aug_config=TCPAugmentationConfig(target_seq_len=30, drop_seq_len=4),
         pcap_options={
             "parser_backend": "scapy",
-            "flow_mode": "legacy",
             "include_udp": False,
         },
         num_samples_per_label=0,
@@ -835,13 +834,14 @@ def test_validate_episode_uses_classwise_support_query_capacities():
 def test_parser_backend_separates_raw_and_view_cache(setup_data):
     config, calls = setup_data
     load(config)
-    config.pcap_options["parser_backend"] = "scapy"
+    root = Path(config.pcap_path)
+    scapy = pc.PcapOptions(parser_backend="scapy")
+    darkflow = dataclasses.replace(scapy, parser_backend="darkflow")
+    source = pc._inventory(root, scapy)[0]
+    assert pc._raw_cache_identity(root, source, scapy) != pc._raw_cache_identity(root, source, darkflow)
+    assert pc._raw_parse_options(scapy)["flow_mode"] == pc._raw_parse_options(darkflow)["flow_mode"]
     load(config)
-    assert len(calls) == 4
-    assert len(list(Path(config.cache_path).rglob("*.sqlite3"))) == 4
-    assert len(list(Path(config.cache_path).rglob("*.npz"))) == 2
-    load(config)
-    assert len(calls) == 4
+    assert len(calls) == 2
 
 
 def test_view_skips_bad_capture_and_records_it(setup_data, monkeypatch, caplog):

@@ -45,9 +45,10 @@ fi
 : "${SAMPLES_PER_LABEL:=0}"
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
-: "${PCAP_FLOW_MODE:=darkflow}"
-: "${PCAP_DEDUPLICATE:=1}"
+: "${PCAP_BACKEND:=darkflow}"
+: "${PCAP_DEDUPLICATE:=0}"
 : "${IDLE_TIMEOUT:=240}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${RECURSIVE:=1}"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
@@ -59,7 +60,7 @@ init_experiment_logging "$0" "$@"
 # Keep the experiment grid and data split controlled by environment variables
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--samples-per-label|--k-shot|--q-query|--tcp-aug|--seed|--train-labels|--test-labels|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+    --dataset|--samples-per-label|--k-shot|--q-query|--tcp-aug|--seed|--train-labels|--test-labels|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout)
       echo "Use batch environment variables instead of $arg" >&2
       exit 2
       ;;
@@ -72,15 +73,15 @@ if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then
 fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
-case "$PCAP_FLOW_MODE" in darkflow|cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
+case "$PCAP_BACKEND" in darkflow|scapy) ;; *) echo "Invalid PCAP_BACKEND" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 case "$RECURSIVE" in
   0) include_udp_args+=(--no-recursive);;
   1) include_udp_args+=(--recursive);;
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
-include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v6"
+include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowcicflowmeter_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v7"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then

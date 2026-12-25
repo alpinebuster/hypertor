@@ -201,30 +201,15 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
     """Replay exact Flow IDs for Scapy bytes and clean raw-flow sequences.
 
     In DarkFlow mode the raw sequence comes from the DarkFlow flow table, or
-    from the schema-compatible Scapy legacy fallback recorded in the cache.
+    from the schema-compatible Scapy fallback recorded in the cache.
     Byte prefixes are always decoded by Scapy in either replay path.
     """
-    native_flow = getattr(args, "pcap_flow_mode", "cicflowmeter") == "darkflow"
-
     def paired(flow, expected, prefix, lengths, times):
         if expected.shape[1] < args.min_flow_packets:
-            raise RuntimeError(
-                f"Selected flow {flow.identity} has insufficient packets"
-            )
-        raw = expected.copy()
-        if native_flow:
-            # Preserve the raw flow feature matrix (DarkFlow native or its
-            # Scapy fallback), not replayed Ethernet frame lengths.
-            time_index = pc.FEATURE_INDEX["pkt_usec_seq"]
-            raw = pc._sequence_for_view(raw)
-            elapsed = raw[time_index]
-            iat = np.diff(elapsed, prepend=elapsed[0]) / 1e6
-        else:
-            # Preserve the historical representation for the old modes.
-            packet_times = np.maximum.accumulate(np.asarray(times, dtype=np.float64))
-            iat = np.maximum(np.round(np.diff(packet_times, prepend=packet_times[0]), 6), 0.0)
-            raw[pc.FEATURE_INDEX["pkt_len_seq"]] = np.asarray(lengths, dtype=np.float64)
-            raw[pc.FEATURE_INDEX["pkt_usec_seq"]] = np.cumsum(iat) * 1e6
+            raise RuntimeError(f"Selected flow {flow.identity} has insufficient packets")
+        raw = pc._sequence_for_view(expected.copy())
+        elapsed = raw[pc.FEATURE_INDEX["pkt_usec_seq"]]
+        iat = np.diff(elapsed, prepend=elapsed[0]) / 1e6
         return encode(prefix), raw, iat, int(flow.protocol)
 
     return pc._replay_selected_flows(path, database, wanted_ids, paired)
@@ -250,7 +235,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 8
+                meta.get("schema") != 9
                 or meta.get("input_features") != [
                     "native_packet_bytes",
                     "signed_packet_size_sequence"
@@ -260,13 +245,9 @@ def read_valid_cache(path, key, manifest, args, signature=None):
                 ]
                 or meta.get("sequence_source_features")
                 != list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES)
-                or (
-                    args.pcap_flow_mode == "darkflow"
-                    and meta.get("sequence_source") not in {
-                        "darkflow_native_flow",
-                        "darkflow_native_flow_with_scapy_fallback",
-                        "scapy_legacy_fallback",
-                    }
+                or meta.get("pcap_backend") != args.pcap_backend
+                or meta.get("sequence_source") != pc.sequence_source_from_manifest(
+                    args.pcap_backend, meta.get("effective_capture_modes")
                 )
                 or meta.get("aug_variants") != 0
                 or meta.get("test_augmented_samples") != 0
@@ -338,47 +319,6 @@ def effective_capture_manifest(raw_sources):
     return sorted(rows, key=lambda row: row["path"])
 
 
-def sequence_source_from_manifest(requested_flow_mode, capture_modes):
-    if requested_flow_mode != "darkflow":
-        return "legacy_frame_replay"
-    modes = {row.get("flow_mode") for row in capture_modes}
-    if modes == {"darkflow"}:
-        if any(row.get("parser_backend") != "darkflow" for row in capture_modes):
-            raise ValueError("DarkFlow flow extraction must use the DarkFlow parser")
-        return "darkflow_native_flow"
-    if modes == {"legacy"}:
-        if any(
-            row.get("parser_backend") != "scapy" or not row.get("fallback_reason")
-            for row in capture_modes
-        ):
-            raise ValueError("DarkFlow fallback must use Scapy for legacy flow extraction")
-        return "scapy_legacy_fallback"
-    if modes and modes <= {"darkflow", "legacy"}:
-        if any(
-            (
-                row.get("flow_mode") == "darkflow"
-                and (
-                    row.get("parser_backend") != "darkflow"
-                    or row.get("fallback_reason") is not None
-                )
-            )
-            or (
-                row.get("flow_mode") == "legacy"
-                and (
-                    row.get("parser_backend") != "scapy"
-                    or not row.get("fallback_reason")
-                )
-            )
-            for row in capture_modes
-        ):
-            raise ValueError("DarkFlow fallback must use Scapy for legacy flow extraction")
-        return "darkflow_native_flow_with_scapy_fallback"
-    raise ValueError(
-        "Unexpected effective flow modes for DarkFlow sequence extraction: "
-        f"{sorted(map(str, modes))}"
-    )
-
-
 def prepare(args):
     if int(args.aug_variants) != 0:
         raise ValueError(
@@ -395,6 +335,7 @@ def prepare(args):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         label_map=str(Path(args.label_map).expanduser().resolve())
         if args.label_map
         else "",
@@ -403,7 +344,6 @@ def prepare(args):
         fingerprint=args.fingerprint,
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
-        flow_mode=args.pcap_flow_mode,
         parser_backend=getattr(args, "pcap_backend", "darkflow"),
         fallback_backend=getattr(args, "pcap_fallback_backend", "scapy"),
     )
@@ -417,8 +357,8 @@ def prepare(args):
             root, unique, raw_cache, options
         )
         capture_modes = effective_capture_manifest(raw_sources)
-        sequence_source = sequence_source_from_manifest(
-            options.flow_mode, capture_modes
+        sequence_source = pc.sequence_source_from_manifest(
+            options.parser_backend, capture_modes
         )
         pc._log_raw_flow_inventory(raw_sources, options)
         selected, candidates = pc._select_flows(
@@ -453,11 +393,7 @@ def prepare(args):
     pool = getattr(args, "pool", "test")
     active = tr if pool == "train" else te
     digest = pc._digest(manifest)
-    length_definition = (
-        "DarkFlow pkt_len_seq; Scapy fallback preserves the HyperTor pkt_len_seq feature"
-        if options.flow_mode == "darkflow"
-        else "native len(packet)"
-    )
+    length_definition = "Raw pkt_len_seq (IP length), independent of byte replay"
     encoder_root = upstream_paths(args.netmamba_root)
     encoder_files = {
         str(f.relative_to(encoder_root)): pc._file_sha256(f)
@@ -465,7 +401,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-clean-paired-v5-effective-parser-modes",
+        "schema": "netmambaplus-hypertor-clean-paired-v6-single-flow-contract",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
@@ -563,7 +499,7 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 8,
+            "schema": 9,
             "dataset": args.dataset,
             "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -593,11 +529,7 @@ def prepare(args):
             "length_definition": length_definition,
             "sequence_source": sequence_source,
             "iat_unit": "seconds",
-            "direction_definition": (
-                "DarkFlow bidirectional endpoint origin; Scapy fallback uses the same "
-                "first-observed bidirectional endpoint convention" if options.flow_mode == "darkflow"
-                else "HyperTor bidirectional endpoint origin"
-            ),
+            "direction_definition": "First-observed bidirectional endpoint",
             "effective_capture_modes": capture_modes,
             "effective_parser_backends": sorted(
                 {str(row.get("parser_backend")) for row in capture_modes}
@@ -687,12 +619,6 @@ def main():
         help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
     p.add_argument(
-        "--pcap-flow-mode",
-        choices=("cicflowmeter", "legacy", "darkflow"),
-        default="darkflow",
-        help="Sequence-flow extractor; DarkFlow is the default and falls back to Scapy when compatible",
-    )
-    p.add_argument(
         "--pcap-backend",
         choices=("darkflow", "scapy"),
         default="darkflow",
@@ -705,7 +631,7 @@ def main():
         help="Fallback for supported DarkFlow compatibility/binding failures",
     )
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument(
         "--flow-mode",
@@ -722,6 +648,7 @@ def main():
         default="local-zero-ip-port",
     )
     p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--active-timeout", type=int, default=3600)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument(
         "--min-flow-packets",
@@ -783,8 +710,6 @@ def main():
         p.error(
             "--aug-variants must be 0: this adapter uses clean Validation/Test pools"
         )
-    if a.pcap_flow_mode == "darkflow" and a.pcap_backend != "darkflow":
-        p.error("DarkFlow sequence extraction requires --pcap-backend=darkflow")
     if (
         not 0 < a.train_fraction < 1
         or min(

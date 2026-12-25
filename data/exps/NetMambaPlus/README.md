@@ -286,17 +286,15 @@ directory layout before running.
 
 ### DarkFlow native sequences for HyperTor
 
-With the DarkFlow `abi3-py311` binding patch applied, install the extension into
-this Python 3.11 environment from the HyperTor root:
+Install the CPython 3.11+ binding in the HyperTor preparation environment,
+not the model environment:
 
 ```sh
-PYTHON="$(pyenv root)/versions/netmambaplus/bin/python" ./scripts/install_darkflow_binding.sh
-"$(pyenv root)/versions/netmambaplus/bin/python" -c 'import darkflow_native as d; print(d.FLOW_API_VERSION, d.FEATURE_NAMES)'
+poetry run bash scripts/install_darkflow_binding.sh
 ```
 
-`PCAP_FLOW_MODE=darkflow` (the default in generated experiments) pairs the
-original NetMambaPlus byte encoder with DarkFlow native direction, IP length,
-and IAT sequences. The Rust flow membership is used for both modalities so
-packet/flow IDs stay aligned. The original byte encoder and debiasing are not
-changed. Rebuild old paired native-mode views; the shared DarkFlow raw SQLite
-cache itself does not need to be rebuilt.
+`PCAP_BACKEND=darkflow` selects native sequence flow membership and features;
+`PCAP_BACKEND=scapy` selects the Scapy sequence path. In both cases Scapy
+reads the original PCAP and encodes byte features for exactly the same flow
+members. DarkFlow's FrameReader is not used for byte extraction. No independent
+byte partition is performed for the paired model. Rebuild raw and paired caches.

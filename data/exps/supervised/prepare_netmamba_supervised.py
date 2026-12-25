@@ -38,17 +38,11 @@ def parse_args():
     p.add_argument("--label-map", default="")
     p.add_argument("--output-dir", required=True)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument(
-        "--pcap-flow-mode", "--pcap_flow_mode", choices=("cicflowmeter", "legacy", "darkflow"), default="cicflowmeter"
-    )
-    p.add_argument(
-        "--pcap-backend", "--pcap_backend", choices=("scapy", "darkflow"),
-        default="scapy", help="Compatibility flag: NetMamba always uses Scapy",
-    )
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
     p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--active-timeout", type=int, default=3600)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--min-flow-packets", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
@@ -149,10 +143,9 @@ def main():
         fingerprint=args.fingerprint,
         recursive=args.recursive,
         include_udp=args.include_udp,
-        pcap_flow_mode=args.pcap_flow_mode,
-        pcap_backend="scapy",
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         pcap_sampling_seed=args.pcap_sampling_seed,
         min_flow_packets=args.min_flow_packets,
         samples_per_label=args.samples_per_label,

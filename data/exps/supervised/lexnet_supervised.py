@@ -50,18 +50,14 @@ def parse_args():
     p.add_argument("--output-dir", required=True)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--pcap-backend", "--pcap_backend", choices=("darkflow",),
+        "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
         default="darkflow", help="DarkFlow PCAP extraction backend",
     )
-    p.add_argument(
-        "--pcap-flow-mode", "--pcap_flow_mode",
-        choices=("darkflow", "cicflowmeter", "legacy"), default="darkflow",
-        help="Use native DarkFlow flow extraction by default",
-    )
     p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--active-timeout", type=int, default=3600)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument(
@@ -224,7 +220,7 @@ def main():
 
     print(
         f"[LEXNet] loading signed-size flow pool: "
-        f"backend={args.pcap_backend} flow_mode={args.pcap_flow_mode}",
+        f"backend={args.pcap_backend} flow_mode=cicflowmeter",
         flush=True,
     )
     all_data = lx.load_pool(args, augment=False)
@@ -397,9 +393,9 @@ def main():
         "few_shot": False,
         "dataset": args.dataset,
         "pcap_backend": args.pcap_backend,
-        "pcap_flow_mode": args.pcap_flow_mode,
+        "pcap_flow_mode": "cicflowmeter",
         "sequence_source": (
-            "darkflow_native_flow" if args.pcap_flow_mode == "darkflow"
+            "darkflow_native_flow" if args.pcap_backend == "darkflow"
             else "python_flow_partition"
         ),
         "global_labels": labels,

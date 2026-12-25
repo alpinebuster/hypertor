@@ -100,9 +100,8 @@ if __name__ == "__main__":
         --data_pcap_dir=./data/_traces/_raw/SafeSurf-Darknet-2025/Tor \
         --data_numpy_dir=./data/safesurf2025/cache \
         --pcap_backend=darkflow \
-        --pcap_flow_mode=darkflow \
         --pcap_idle_timeout=240 \
-        --pcap_deduplicate=true \
+        --pcap_deduplicate=false \
         --include_udp=true \
         --pcap_label_map=./label_map.json \
         --samples_per_label=0 \

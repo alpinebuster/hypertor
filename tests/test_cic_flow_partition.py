@@ -1,4 +1,4 @@
-"""Flow-boundary regression tests for the supplied Python CICFlowMeter rules."""
+"""Flow-boundary regression tests for the shared PCAP flow contract."""
 
 import json
 from decimal import Decimal
@@ -19,7 +19,8 @@ def pkt(
     flags=16,
     seq=0,
     version=4,
-    fin_gc=False,
+    ack=0,
+    payload=0,
 ):
     src, dst = ("10.0.0.1", port), ("10.0.0.2", 443)
     if reverse:
@@ -37,7 +38,8 @@ def pkt(
         sequence=seq,
         window=1024 if protocol == 6 else 0,
         ttl=64,
-        cic_fin_trigger=fin_gc,
+        acknowledgment=ack,
+        payload_length=payload,
     )
 
 
@@ -57,7 +59,7 @@ def extract(tmp_path, monkeypatch, packets, **kwargs):
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
     # Exercise the production defaults, not test-only timeout/protocol overrides.
-    options = pc.PcapOptions(**kwargs)
+    options = pc.PcapOptions(parser_backend="scapy", **kwargs)
     pc._extract_to_sqlite(source, output, options, {"stat": pc._stat(source)})
     with pc._read_db(output) as db:
         rows = db.execute(
@@ -70,182 +72,60 @@ def extract(tmp_path, monkeypatch, packets, **kwargs):
     return output, rows, capture
 
 
-def test_default_timeout_and_udp_match_reference(tmp_path, monkeypatch):
-    options = pc.PcapOptions()
-    assert options.idle_timeout == 240.0
-    assert options.include_udp is True
-    _, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [pkt(0), pkt(31, reverse=True), pkt(32, port=10001, protocol=17)],
-    )
-    assert rows == [(2, 31 * NS, 6, 2), (1, 0, 17, 1)]
+def test_generations_retransmit_and_protocol_isolation(tmp_path, monkeypatch):
+    packets = [pkt(0, flags=2, seq=10), pkt(1, flags=2, seq=10),
+               pkt(2, reverse=True, flags=18, ack=11),
+               pkt(3, protocol=17), pkt(4, flags=2, seq=20),
+               pkt(5, reverse=True, flags=4), pkt(6, flags=2, seq=20)]
+    db, rows, _ = extract(tmp_path, monkeypatch, packets, packet_limit=2)
+    assert rows == [(3, 2*NS, 6, 2), (1, 0, 17, 1), (2, NS, 6, 2), (1, 0, 6, 1)]
+    assert pc._load_sequence(db, 0)[0].tolist() == [1, 1]
+    with pc._read_db(db) as conn:
+        assert conn.execute("SELECT id FROM flows ORDER BY id").fetchall() == [(0,), (3,), (4,), (6,)]
+    _, full, _ = extract(tmp_path, monkeypatch, packets, packet_limit=256)
+    assert [r[:3] for r in rows] == [r[:3] for r in full]
 
 
-def test_out_of_order_duration_uses_first_observed_timestamp(tmp_path, monkeypatch):
-    packets = [pkt(100), pkt(70, reverse=True), pkt(110)]
-    _, rows, _ = extract(tmp_path, monkeypatch, packets)
-    assert rows == [(3, 10 * NS, 6, 3)]
-    _, rows, _ = extract(tmp_path, monkeypatch, packets, flow_mode="legacy")
-    assert rows == [(3, 40 * NS, 6, 3)]
+def test_fin_ack_and_syn_ack_first(tmp_path, monkeypatch):
+    packets = [pkt(0, reverse=True, flags=18, ack=11), pkt(1, flags=2, seq=10),
+               pkt(2, flags=17, seq=100), pkt(3, reverse=True, flags=17, seq=200, ack=101),
+               pkt(4, flags=16, ack=201), pkt(5)]
+    db, rows, _ = extract(tmp_path, monkeypatch, packets)
+    assert rows == [(5, 4*NS, 6, 5), (1, 0, 6, 1)]
+    assert pc._load_sequence(db, 0)[0].tolist() == [-1,1,1,-1,1]
 
 
-def test_default_merges_syn_fin_rst_and_keeps_prefix_cap(tmp_path, monkeypatch):
-    packets = [
-        pkt(0, flags=2),
-        pkt(1, reverse=True, flags=18),
-        pkt(2, flags=1),
-        pkt(3, reverse=True, flags=4),
-        pkt(4, flags=2, seq=99),
-        pkt(5, reverse=True),
-        pkt(6, port=10001, protocol=17, flags=0),
-        pkt(7, version=6),
-    ]
-    db, rows, capture = extract(tmp_path, monkeypatch, packets, packet_limit=2)
-    assert rows == [(6, 5 * NS, 6, 2), (1, 0, 17, 1)]
-    assert capture["packet_count"] == 8
-    assert pc._load_sequence(db, 0)[0].tolist() == [1, -1]
-    # The flow count is independent of the prefix cap.
-    _, larger, _ = extract(tmp_path, monkeypatch, packets, packet_limit=256)
-    assert [row[:3] for row in rows] == [row[:3] for row in larger]
+def test_idle_and_signed_time(tmp_path, monkeypatch):
+    db, rows, _ = extract(tmp_path, monkeypatch, [pkt(100), pkt(70, reverse=True), pkt(110),
+                                                  pkt(350), pkt(591, reverse=True)])
+    assert rows == [(4, 280*NS, 6, 4), (1, 0, 6, 1)]
+    assert pc._load_sequence(db, 0)[2].tolist() == [0, -30e6, 10e6, 250e6]
 
 
-def test_protocol_collision_and_tcp_only_option(tmp_path, monkeypatch):
-    packets = [
-        pkt(0),
-        pkt(1, reverse=True, protocol=17, flags=0),
-        pkt(2, port=10001, protocol=17, flags=0),
-    ]
-    _, rows, _ = extract(tmp_path, monkeypatch, packets)
-    assert rows == [(2, NS, 0, 2), (1, 0, 17, 1)]
+def test_active_timeout_and_tcp_only(tmp_path, monkeypatch):
+    packets = [pkt(t) for t in range(0, 3601, 200)] + [pkt(3601), pkt(3602, protocol=17)]
     _, rows, _ = extract(tmp_path, monkeypatch, packets, include_udp=False)
-    assert rows == [(1, 0, 6, 1)]
+    assert rows == [(19, 3600*NS, 6, 19), (1, 0, 6, 1)]
 
 
-def test_idle_buckets_reverse_direction_and_gc(tmp_path, monkeypatch):
-    db, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [
-            pkt(0),
-            pkt(241, reverse=True),
-            pkt(242),
-            pkt(500),
-            pkt(501),
-        ],
-    )
-    assert rows == [(1, 0, 6, 1), (3, 259 * NS, 6, 3), (1, 0, 6, 1)]
-    assert pc._load_sequence(db, 1)[0].tolist() == [-1, 1, 1]
-
-
-def test_expiry_walks_numbered_buckets(tmp_path, monkeypatch):
-    _, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [
-            pkt(0),
-            pkt(241),
-            pkt(722),
-            pkt(723),
-        ],
-    )
-    assert rows == [(1, 0, 6, 1), (1, 0, 6, 1), (2, NS, 6, 2)]
-
-
-def test_exact_idle_and_duration_trigger_boundaries(tmp_path, monkeypatch):
-    _, rows, _ = extract(tmp_path, monkeypatch, [pkt(0), pkt(240), pkt(241)])
-    assert rows == [(2, 240 * NS, 6, 2), (1, 0, 6, 1)]
-    _, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [
-            pkt(0),
-            pkt(120),
-            pkt(120.000000001),
-            pkt(121),
-        ],
-    )
-    assert rows == [(3, 120 * NS + 1, 6, 3), (1, 0, 6, 1)]
-
-
-def test_gc_on_1000th_accepted_packet(tmp_path, monkeypatch):
-    packets = [pkt(0, port=10002), pkt(0), pkt(90)]
-    packets.extend(pkt(240, port=10001, protocol=17, flags=0) for _ in range(996))
-    packets.extend(
-        [
-            pkt(240, version=6),
-            pkt(240, port=10001, protocol=17, flags=0),
-            pkt(241),
-            pkt(241, port=10002),
-        ]
-    )
-    _, rows, _ = extract(tmp_path, monkeypatch, packets, packet_limit=2)
-    assert rows == [
-        (1, 0, 6, 1),
-        (2, 90 * NS, 6, 2),
-        (997, 0, 17, 2),
-        (1, 0, 6, 1),
-        (1, 0, 6, 1),
-    ]
-
-
-def test_gc_packet_flags_branch_not_immediate_fin_close(tmp_path, monkeypatch):
-    _, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [
-            pkt(0),
-            pkt(90, flags=1),
-            pkt(91, flags=1, fin_gc=True),
-            pkt(92),
-        ],
-    )
-    assert rows == [(3, 91 * NS, 6, 3), (1, 0, 6, 1)]
-    _, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [
-            pkt(0),
-            pkt(1, flags=1, fin_gc=True),
-            pkt(2),
-        ],
-    )
-    assert rows == [(3, 2 * NS, 6, 3)]
-
-
-def test_out_of_order_capture_does_not_use_global_watermark(tmp_path, monkeypatch):
-    _, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [
-            pkt(1000, port=10002),
-            pkt(0),
-            pkt(241),
-            pkt(242),
-            pkt(239),
-        ],
-    )
-    # The last packet still joins bucket 0 because its gap is <= 240 s.
-    assert rows == [(1, 0, 6, 1), (2, 239 * NS, 6, 2), (2, NS, 6, 2)]
-
-
-def test_legacy_rules_remain_available(tmp_path, monkeypatch):
-    _, rows, _ = extract(
-        tmp_path,
-        monkeypatch,
-        [
-            pkt(0, flags=2),
-            pkt(1, flags=1),
-            pkt(2),
-            pkt(3, flags=4),
-            pkt(4, flags=2, seq=5),
-            pkt(5, flags=2, seq=6),
-        ],
-        flow_mode="legacy",
-        include_udp=False,
-        idle_timeout=30,
-    )
-    assert rows == [(2, NS, 6, 2), (2, NS, 6, 2), (1, 0, 6, 1), (1, 0, 6, 1)]
+def test_capture_scope_with_identical_bytes(tmp_path, monkeypatch):
+    sources = []
+    for name in ("a.pcap", "b.pcap"):
+        source = tmp_path / name
+        source.write_bytes(b"identical")
+        sources.append({"path": name, "label": 1, **pc._stat(source)})
+    def decode(path, capture, **kw):
+        for record in (pkt(0), pkt(1)):
+            pc._update_capture_stats(capture, record.time_ns)
+            yield record
+    monkeypatch.setattr(pc, "_iter_packet_records", decode)
+    options = pc.PcapOptions(parser_backend="scapy")
+    assert not options.deduplicate
+    ready, skipped = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
+    selected, counts = pc._select_flows(ready, 0, 1, 2026)
+    assert not skipped and counts == {1: 2}
+    assert [fid for _, fid, _ in selected[1]] == [0, 0]
+    assert len({db for db, _, _ in selected[1]}) == 2
 
 
 def test_report_distinguishes_raw_eligible_retained(tmp_path, monkeypatch):
@@ -294,7 +174,20 @@ def test_real_capture_ipv4_tcp_udp_only(tmp_path, extension):
     with pc._read_db(output) as db:
         assert db.execute(
             "SELECT packet_count,protocol FROM flow_stats ORDER BY id"
-        ).fetchall() == [(3, 6), (1, 17)]
+        ).fetchall() == [(3, 6), (1, 17), (1, 6)]
         capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
     assert capture["packet_count"] == 6
-    assert capture["accepted_packet_count"] == 4
+    assert capture["accepted_packet_count"] == 5
+
+
+def test_syn_ack_only_generation_and_subsecond_expiry(tmp_path, monkeypatch):
+    packets = [pkt(0, flags=2, seq=10), pkt(1, reverse=True, flags=18, seq=100, ack=11),
+               pkt(2, reverse=True, flags=18, seq=100, ack=11),
+               pkt(3, reverse=True, flags=18, seq=200, ack=21),
+               pkt(4, flags=2, seq=20), pkt(5, flags=16),
+               pkt(6.000001, flags=16)]
+    _, rows, _ = extract(tmp_path, monkeypatch, packets, idle_timeout=1, active_timeout=100)
+    assert [row[0] for row in rows] == [3, 3, 1]
+    _, rows, _ = extract(tmp_path, monkeypatch, [pkt(0), pkt(1), pkt(2), pkt(2.000001)],
+                         idle_timeout=100, active_timeout=2)
+    assert [row[0] for row in rows] == [3, 1]

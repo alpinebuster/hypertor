@@ -51,11 +51,12 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
 fi
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
-: "${PCAP_FLOW_MODE:=darkflow}"
-: "${PCAP_DEDUPLICATE:=1}"
+: "${PCAP_BACKEND:=darkflow}"
+: "${PCAP_DEDUPLICATE:=0}"
 : "${AUG_SEED:=2000}"
 : "${PACKET_LIMIT:=256}"
 : "${IDLE_TIMEOUT:=240}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
@@ -74,7 +75,7 @@ init_experiment_logging "$0" "$@"
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
     case "${arg%%=*}" in
-        --dataset|--cache|--checkpoint|--labels|--k-shot|--q-query|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout)
+        --dataset|--cache|--checkpoint|--labels|--k-shot|--q-query|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout)
             echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
@@ -99,12 +100,12 @@ case "$RECURSIVE" in
   1) include_udp_args+=(--recursive);;
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
-case "$PCAP_FLOW_MODE" in darkflow|cicflowmeter|legacy) ;; *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;; esac
+case "$PCAP_BACKEND" in darkflow|scapy) ;; *) echo "Invalid PCAP_BACKEND" >&2; exit 2;; esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
-include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
+include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
 sequence_tag=""
-if [[ "$PCAP_FLOW_MODE" == darkflow ]]; then sequence_tag="seqdarkflow_v3_"; fi
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_${sequence_tag}flow_disjoint_support_query_val_v7"
+if [[ "$PCAP_BACKEND" == darkflow ]]; then sequence_tag="seqdarkflow_v4_"; fi
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowcicflowmeter_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_${sequence_tag}flow_disjoint_support_query_val_v8"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -135,12 +136,12 @@ for dataset in $DATASETS; do
     # before preparing the paired cache. Reuse it across augmentation/seeds only.
     for shot in $SHOTS; do
         prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset/${shot}shot"
-        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=darkflow fallback=scapy sequence_mode=$PCAP_FLOW_MODE byte_backend=scapy augmentation=disabled python=$HYPERTOR_PYTHON"
+        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=$PCAP_BACKEND fallback=scapy flow_mode=cicflowmeter byte_backend=scapy augmentation=disabled python=$HYPERTOR_PYTHON"
         cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
             --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
             --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
             --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
-            --pcap-backend darkflow --pcap-fallback-backend scapy \
+            --pcap-fallback-backend scapy \
             --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
             --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
             --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
@@ -152,7 +153,7 @@ for dataset in $DATASETS; do
             --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
             --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
             --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
-            --pcap-backend darkflow --pcap-fallback-backend scapy \
+            --pcap-fallback-backend scapy \
             --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
             --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
             --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \

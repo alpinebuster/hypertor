@@ -22,14 +22,14 @@ def _native_module():
     return pytest.importorskip("darkflow_native")
 
 
-def _tcp(reverse=False, flags=0x12, df=True, mf=False, options=False, seq=10):
+def _tcp(reverse=False, flags=0x12, df=True, mf=False, options=False, seq=10, ack=0):
     src, dst = b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02"
     sport, dport = 12345, 443
     if reverse:
         src, dst, sport, dport = dst, src, dport, sport
     tcp_options = b"\x01\x01\x01\x01" if options else b""
     transport = struct.pack(
-        "!HHIIBBHHH", sport, dport, seq, 0,
+        "!HHIIBBHHH", sport, dport, seq, ack,
         (5 + len(tcp_options) // 4) << 4, flags, 4096, 0, 0,
     ) + tcp_options
     ip = struct.pack(
@@ -95,83 +95,10 @@ def _identity(source, options):
     return pc._raw_cache_identity(source.parent, {"path": source.name, **pc._stat(source)}, options)
 
 
-def test_native_adapter_and_cache_without_compiler(tmp_path, monkeypatch):
-    """Exercise the real Python path using the documented native batch ABI."""
-    calls = []
-    raw_row = [1, 42, 0, 123, 1, 0, 0, 1, 1, 0, 0, 0, 64, 1, 0]
-
-    class Reader:
-        def __init__(self, path, **kwargs):
-            calls.append((path, kwargs))
-            self.done = False
-
-        def read_batch(self):
-            if self.done:
-                return []
-            self.done = True
-            return [(10, (4, 6, "a", "b", 1, 2, 25, 0, 40, raw_row), None),
-                    (410, (4, 6, "b", "a", 2, 1, 25, 0, 40, raw_row), None),
-                    (20, None, None)]
-
-    module = SimpleNamespace(API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES, PcapReader=Reader)
-    monkeypatch.setitem(sys.modules, "darkflow_native", module)
-    source = tmp_path / "chat.pcap"
-    source.write_bytes(b"fake capture")
-    inventory = {"path": source.name, **pc._stat(source)}
-    options = pc.PcapOptions()
-    output = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
-    row = pc._load_sequence(output, 0)
-    assert row.shape == (15, 2)
-    np.testing.assert_array_equal(row[0], [1, -1])
-    np.testing.assert_allclose(row[2], [0, 0.4])
-    np.testing.assert_array_equal(row[3:], np.repeat(np.array(raw_row[3:])[:, None], 2, axis=1))
-    with pc._read_db(output) as db:
-        capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
-    assert capture["packet_count"] == 3 and capture["accepted_packet_count"] == 2
-    assert capture["timestamp_regressions"] == 1
-    assert pc._load_tcp_headers(output, 0).tolist() == [40, 40]
-    assert len(calls) == 1 and calls[0][1]["with_native"] is False
-    monkeypatch.setattr(pc, "_load_darkflow_native", lambda: pytest.fail("cache hit imported native"))
-    assert pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options) == output
-    assert pc._raw_parse_options(options) != pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))
-
-
 def test_incompatible_binding_rejected(monkeypatch):
     monkeypatch.setitem(sys.modules, "darkflow_native", SimpleNamespace(API_VERSION=0))
     with pytest.raises(RuntimeError, match="ABI/schema"):
         pc._load_darkflow_native()
-
-
-@pytest.mark.parametrize("writer", [_pcap, _pcapng])
-def test_native_pcap_raw_cache(tmp_path, writer):
-    module = _native_module()
-    source = writer(tmp_path / "chat.pcap")
-    assert tuple(module.FEATURE_NAMES) == pc.FEATURE_NAMES
-    reader = module.PcapReader(str(source))
-    # Multiple calls on a single read buffer must not skip frames.
-    records = []
-    while batch := reader.read_batch(2):
-        records.extend(batch)
-    assert len(records) == 6 and all(row[2] is None for row in records)
-    assert records[1][0] - records[0][0] == 400
-    assert records[5][1] is None
-    options = pc.PcapOptions(packet_limit=3)
-    output = tmp_path / "raw.sqlite3"
-    pc._extract_to_sqlite(source, output, options, _identity(source, options))
-    with pc._read_db(output) as db:
-        assert db.execute("SELECT id,packet_count,duration_ns,protocol FROM flow_stats ORDER BY id").fetchall() == [(0, 4, 1200, 6), (1, 1, 0, 17)]
-        capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
-    assert capture["packet_count"] == 6 and capture["accepted_packet_count"] == 5
-    assert capture["timestamp_regressions"] == 1
-    seq = pc._load_sequence(output, 0)
-    np.testing.assert_array_equal(seq[:, 0], [1, 40, 0, 4096, 0, 1, 0, 0, 0, 0, 0, 0, 64, 1, 0])
-    np.testing.assert_array_equal(seq[:, 1], [-1, 44, 0.4, 4096, 1, 0, 0, 0, 1, 0, 1, 1, 64, 1, 0])
-    np.testing.assert_allclose(seq[2], [0, 0.4, 0.4])
-    assert pc._load_tcp_headers(output, 0).tolist() == [40, 44, 40]
-    # Prefix cap does not truncate full flow statistics; UDP fields are zero.
-    np.testing.assert_array_equal(pc._load_sequence(output, 1)[:, 0], [1, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 55, 0, 0])
-    tcp_only = list(pc._iter_packet_records(source, include_udp=False))
-    assert len(tcp_only) == 4 and tcp_only[-1].mf == 1 and tcp_only[-1].tcp_header_bytes == 0
 
 
 def test_native_replay_same_partition(tmp_path):
@@ -190,17 +117,6 @@ def test_native_replay_same_partition(tmp_path):
     assert pc._replay_selected_flows(source, output, {0}, encode) == {0: (15, 2)}
 
 
-def test_native_bad_capture_not_published(tmp_path):
-    _native_module()
-    source = _pcap(tmp_path / "chat.pcap")
-    source.write_bytes(source.read_bytes()[:-3])
-    options = pc.PcapOptions()
-    output = tmp_path / "raw.sqlite3"
-    with pytest.raises(RuntimeError):
-        pc._extract_to_sqlite(source, output, options, _identity(source, options))
-    assert not output.exists()
-
-
 def test_native_reference_parity_ordinary_ipv4(tmp_path):
     _native_module()
     pytest.importorskip("scapy.all")
@@ -217,10 +133,35 @@ def test_native_reference_parity_ordinary_ipv4(tmp_path):
         assert a.execute(query).fetchall() == b.execute(query).fetchall()
         query = "SELECT json FROM capture_stats"
         assert a.execute(query).fetchall() == b.execute(query).fetchall()
-    for fid in (0, 1):
+    for fid in (0, 3):
         np.testing.assert_array_equal(pc._load_sequence(outputs[0], fid), pc._load_sequence(outputs[1], fid))
         np.testing.assert_array_equal(pc._load_tcp_headers(outputs[0], fid), pc._load_tcp_headers(outputs[1], fid))
 
+
+
+def test_native_scapy_parity_reused_tuple_and_syn_ack_first(tmp_path):
+    _native_module()
+    pytest.importorskip("scapy.all")
+    source = _pcap(tmp_path / "generations.pcap", [
+        (0, _tcp(reverse=True, flags=0x12)),
+        (1000, _tcp(flags=2, seq=0xffffffff)),
+        (2000, _tcp(flags=2, seq=0xffffffff)),
+        (3000, _tcp(flags=2, seq=50)),
+        (4000, _tcp(reverse=True, flags=4)),
+        (5000, _tcp(flags=2, seq=50)),
+    ])
+    outputs = []
+    for backend in ("darkflow", "scapy"):
+        options = pc.PcapOptions(parser_backend=backend)
+        output = tmp_path / f"{backend}.sqlite3"
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+        with pc._read_db(output) as db:
+            assert db.execute("SELECT * FROM flow_stats ORDER BY id").fetchall() == [
+                (0, 3, 2000, 6), (3, 2, 1000, 6), (5, 1, 0, 6)]
+        outputs.append(output)
+    for fid in (0, 3, 5):
+        np.testing.assert_array_equal(pc._load_sequence(outputs[0], fid), pc._load_sequence(outputs[1], fid))
+    assert pc._load_sequence(outputs[1], 0)[0].tolist() == [-1, 1, 1]
 
 def _flow_matrix(flow):
     return np.frombuffer(flow[6], dtype="<f8").reshape(15, -1)
@@ -267,25 +208,30 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
     class Packet:
         def __init__(self, data):
             self.index = data[0]
+            self.time = Decimal({1: 100_000, 3: 99_000, 5: 102_000}.get(self.index, 0)) / 10**9
 
         def __len__(self):
             return 54
 
     module = SimpleNamespace(API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
-                             FLOW_API_VERSION=2, FlowReader=Reader, FrameReader=Frames)
+                             FLOW_API_VERSION=3, FlowReader=Reader)
     monkeypatch.setitem(sys.modules, "darkflow_native", module)
-    monkeypatch.setitem(sys.modules, "scapy.all", SimpleNamespace(conf=SimpleNamespace(l2types={1: Packet})))
+    class ScapyReader:
+        def __init__(self, path): pass
+        def __enter__(self): return iter(Packet(bytes([i])) for i in range(6))
+        def __exit__(self, *args): pass
+    monkeypatch.setitem(sys.modules, "scapy.all", SimpleNamespace(PcapReader=ScapyReader))
     monkeypatch.setitem(sys.modules, "scapy.utils", SimpleNamespace(EDecimal=Decimal))
     monkeypatch.setattr(pc, "_flow_events", lambda *a: pytest.fail("Python repartition"))
     monkeypatch.setattr(pc, "_iter_packet_records", lambda *a, **kw: pytest.fail("packet ABI used"))
     source = tmp_path / "chat.pcap"
     source.write_bytes(b"fake capture")
-    options = pc.PcapOptions(flow_mode="darkflow", packet_limit=2)
+    options = pc.PcapOptions(packet_limit=2)
     inventory = {"path": source.name, **pc._stat(source)}
     db = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
     assert calls == [dict(active_timeout=3600, idle_timeout=240, expiration_check_interval=60,
                           include_udp=True, packet_limit=2)]
-    assert pc._raw_parse_options(options) != pc._raw_parse_options(dataclasses.replace(options, flow_mode="cicflowmeter"))
+    assert pc._raw_parse_options(options) != pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))
     with pc._read_db(db) as connection:
         assert connection.execute("SELECT x FROM flows").fetchone()[0] == raw.tobytes()
         assert connection.execute("SELECT * FROM flow_stats").fetchall() == [(1, 3, 3000, 6)]
@@ -304,15 +250,14 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
         np.testing.assert_array_equal(sequence, raw)
         return sequence.shape
 
+    monkeypatch.setattr(pc, "_load_darkflow_flow_native", lambda: pytest.fail("native import on byte replay/cache hit"))
     assert pc._replay_selected_flows(source, db, {1}, encode) == {1: (15, 2)}
-    monkeypatch.setattr(pc, "_load_darkflow_flow_native", lambda: pytest.fail("native import on cache hit"))
     assert pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options) == db
 
 
 def test_native_flow_rejects_unsupported_options_and_old_binding(monkeypatch):
-    options = pc.PcapOptions(flow_mode="darkflow")
-    with pytest.raises(ValueError, match="requires pcap_backend"):
-        pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))
+    options = pc.PcapOptions()
+    assert pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))["flow_mode"] == pc.FLOW_MODE
     with pytest.raises(ValueError, match="whole nonnegative"):
         pc._raw_parse_options(dataclasses.replace(options, idle_timeout=0.5))
     monkeypatch.setitem(sys.modules, "darkflow_native", SimpleNamespace(
@@ -331,7 +276,7 @@ def test_native_flow_failed_read_never_publishes(tmp_path, monkeypatch):
     source = tmp_path / "chat.pcap"
     source.write_bytes(b"fake capture")
     output = tmp_path / "raw.sqlite3"
-    options = pc.PcapOptions(flow_mode="darkflow")
+    options = pc.PcapOptions()
     with pytest.raises(RuntimeError, match="broken capture"):
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
     assert not output.exists() and not list(tmp_path.glob("*.tmp"))
@@ -349,7 +294,7 @@ def test_real_native_flow_reader_and_cache(tmp_path, writer):
     np.testing.assert_array_equal(_flow_matrix(full[0])[0], [1, -1, 1, 1])
     np.testing.assert_array_equal(_flow_matrix(full[0])[2], [0, 0, 0, 1])
     assert np.frombuffer(full[0][8], dtype="<u8").tolist() == [0, 1, 2, 3]
-    options = pc.PcapOptions(flow_mode="darkflow", packet_limit=2)
+    options = pc.PcapOptions(packet_limit=2)
     db = tmp_path / "native.sqlite3"
     pc._extract_to_sqlite(source, db, options, _identity(source, options))
     np.testing.assert_array_equal(pc._load_sequence(db, 0), _flow_matrix(full[0])[:, :2])
@@ -414,13 +359,13 @@ def test_native_flow_truncated_tail_keeps_complete_prefix_without_compiler(tmp_p
     monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: Reader())
     source = tmp_path / "chat.pcap"
     source.write_bytes(b"fake capture")
-    options = pc.PcapOptions(flow_mode="darkflow")
+    options = pc.PcapOptions()
     inventory = {"path": source.name, **pc._stat(source)}
     cache = tmp_path / "cache"
     ready, errors = pc._collect_raw_sources(tmp_path, [inventory], cache, options)
     assert len(ready) == 1 and not errors
     assert ready[0][0]["_effective_parser_backend"] == "darkflow"
-    assert ready[0][0]["_effective_flow_mode"] == "darkflow"
+    assert ready[0][0]["_effective_flow_mode"] == "cicflowmeter"
     with pc._read_db(ready[0][1]) as connection:
         capture = json.loads(
             connection.execute("SELECT json FROM capture_stats").fetchone()[0]
@@ -437,7 +382,7 @@ def test_native_flow_truncated_tail_keeps_complete_prefix_without_compiler(tmp_p
 
 @pytest.mark.parametrize(
     ("requested_mode", "fallback_mode"),
-    [("darkflow", "legacy"), ("cicflowmeter", "cicflowmeter")],
+    [("cicflowmeter", "cicflowmeter")],
 )
 def test_darkflow_unsupported_linktype_falls_back_to_scapy(
     tmp_path, monkeypatch, caplog, requested_mode, fallback_mode
@@ -447,7 +392,7 @@ def test_darkflow_unsupported_linktype_falls_back_to_scapy(
     source = tmp_path / "chat.pcap"
     source.write_bytes(b"fake capture")
     inventory = {"path": source.name, "label": 1, **pc._stat(source)}
-    options = pc.PcapOptions(flow_mode=requested_mode, parser_backend="darkflow")
+    options = pc.PcapOptions(parser_backend="darkflow")
     calls = []
     database = tmp_path / "fallback.sqlite3"
 
@@ -491,7 +436,7 @@ def test_darkflow_fallback_can_be_disabled(tmp_path, monkeypatch):
     source.write_bytes(b"fake capture")
     inventory = {"path": source.name, "label": 1, **pc._stat(source)}
     options = pc.PcapOptions(
-        flow_mode="darkflow", parser_backend="darkflow", fallback_backend="none"
+        parser_backend="darkflow", fallback_backend="none"
     )
     calls = []
 
@@ -528,7 +473,7 @@ def test_dataset_statistics_expose_fallback_and_truncated_tail(tmp_path):
     effective_source = {
         **inventory,
         "_effective_parser_backend": "scapy",
-        "_effective_flow_mode": "legacy",
+        "_effective_flow_mode": "cicflowmeter",
         "_fallback_reason": "unsupported PCAP linktype 147",
     }
     empty = {label: [] for label in range(len(pc.CLASS_NAMES))}
@@ -543,17 +488,16 @@ def test_dataset_statistics_expose_fallback_and_truncated_tail(tmp_path):
         [],
         "test",
         include_udp=True,
-        flow_mode="darkflow",
         parser_backend="darkflow",
         fallback_backend="scapy",
     )
 
     assert statistics["fallback_pcap_files"] == 1
-    assert statistics["fallback_pcaps"][0]["flow_mode"] == "legacy"
+    assert statistics["fallback_pcaps"][0]["flow_mode"] == "cicflowmeter"
     assert statistics["truncated_tail_pcap_files"] == 1
     assert statistics["per_pcap_extraction"][source.name]["parser_backend"] == "scapy"
-    assert statistics["effective_flow_modes"] == ["legacy"]
-    assert "Legacy bidirectional" in statistics["statistics_scope"]["original_flows"]
+    assert statistics["effective_flow_modes"] == ["cicflowmeter"]
+    assert "five-tuple generation" in statistics["statistics_scope"]["original_flows"]
 
 
 @pytest.mark.parametrize("cut", [3, 45])
@@ -573,7 +517,7 @@ def test_real_native_flow_truncated_pcap_keeps_complete_prefix(tmp_path, cut):
     assert reader.truncated_tail_offset == offset
     assert actual[0][5] == "Exporter Shutdown"
 
-    options = pc.PcapOptions(flow_mode="darkflow")
+    options = pc.PcapOptions()
     output = tmp_path / "raw.sqlite3"
     pc._extract_to_sqlite(source, output, options, _identity(source, options))
     assert output.exists()
@@ -618,7 +562,7 @@ def test_real_native_flow_corrupt_record_still_fatal(tmp_path):
     # The first complete record's nanosecond fraction is invalid.
     struct.pack_into("<I", data, 24 + 4, 1_000_000_000)
     source.write_bytes(data)
-    options = pc.PcapOptions(flow_mode="darkflow")
+    options = pc.PcapOptions()
     output = tmp_path / "raw.sqlite3"
     with pytest.raises(RuntimeError, match="timestamp fraction out of range"):
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
@@ -648,7 +592,7 @@ def test_native_corrupt_middle_file_isolated(tmp_path, monkeypatch):
             return [flow], (1, 1, 100_000, 100_000, 0, 0), not self.bad
 
     monkeypatch.setattr(pc, "_native_flow_reader", lambda path, options: Reader(path))
-    options = pc.PcapOptions(flow_mode="darkflow", fallback_backend="none")
+    options = pc.PcapOptions(fallback_backend="none")
     cache = tmp_path / "cache"
     ready, errors = pc._collect_raw_sources(tmp_path, sources, cache, options)
     assert [source["path"] for source, _ in ready] == ["a.pcap", "c.pcap"]
@@ -677,7 +621,7 @@ def test_old_recovered_tail_cache_is_accepted_as_valid_prefix(tmp_path, monkeypa
     source = tmp_path / "old.pcap"
     source.write_bytes(b"old")
     entry = {"path": source.name, **pc._stat(source)}
-    options = pc.PcapOptions(flow_mode="darkflow")
+    options = pc.PcapOptions()
     cache = tmp_path / "cache"
     db = pc._raw_cache(tmp_path, entry, cache, options)
     import sqlite3
@@ -710,7 +654,7 @@ def test_native_reused_tuple_has_independent_generations_and_pcaps(tmp_path, cap
     for isn in (100, 900):
         frames += [
             _tcp(flags=2, seq=isn), _tcp(flags=2, seq=isn),
-            _tcp(reverse=True, flags=0x12, seq=isn + 10),
+            _tcp(reverse=True, flags=0x12, seq=isn + 10, ack=isn + 1),
             _tcp(flags=0x10, seq=isn + 1),
             _tcp(flags=0x18, seq=isn + 1),
         ]
@@ -718,7 +662,7 @@ def test_native_reused_tuple_has_independent_generations_and_pcaps(tmp_path, cap
     timed = [(i * 1_000_000, frame) for i, frame in enumerate(frames)]
     timed += [(300_000_000_000 + i * 1_000_000, frame)
               for i, frame in enumerate(frames[5:])]
-    options = pc.PcapOptions(flow_mode="darkflow", packet_limit=5)
+    options = pc.PcapOptions(packet_limit=5)
     sources = []
     for name in ("a.pcap", "b.pcap"):
         path = _pcap(tmp_path / name, timed)
@@ -761,8 +705,8 @@ def test_corrupt_capture_retries_only_that_file_with_scapy(tmp_path, monkeypatch
                 raise RuntimeError("corrupt record at offset 80965912: longer than 1048576 bytes")
             return [flow], (5, 5, 100_000, 100_000, 0, 0), self.path.name != "b.pcap"
 
-    def scapy_packets(path, capture, *, parser_backend, flow_mode, **kwargs):
-        assert (path.name, parser_backend, flow_mode) == ("b.pcap", "scapy", "legacy")
+    def scapy_packets(path, capture, *, parser_backend, **kwargs):
+        assert (path.name, parser_backend) == ("b.pcap", "scapy")
         calls.append((path.name, "scapy"))
         for i in range(5):
             record = pc.PacketRecord(time_ns=i * 1000, version=4, protocol=6,
@@ -773,13 +717,13 @@ def test_corrupt_capture_retries_only_that_file_with_scapy(tmp_path, monkeypatch
 
     monkeypatch.setattr(pc, "_native_flow_reader", lambda path, options: Reader(path))
     monkeypatch.setattr(pc, "_iter_packet_records", scapy_packets)
-    options = pc.PcapOptions(flow_mode="darkflow")
+    options = pc.PcapOptions()
     with caplog.at_level("INFO"):
         ready, errors = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
         selected, counts = pc._select_flows(ready, 0, 5, 2026)
     assert calls == [("a.pcap", "darkflow"), ("b.pcap", "darkflow"), ("b.pcap", "scapy"), ("c.pcap", "darkflow")]
     assert not errors and counts == {1: 3}
-    assert [source["_effective_flow_mode"] for source, _ in ready] == ["darkflow", "legacy", "darkflow"]
+    assert [source["_effective_flow_mode"] for source, _ in ready] == ["cicflowmeter"] * 3
     assert [fid for _, fid, _ in selected[1]] == [0, 0, 0]
     assert len({db for db, _, _ in selected[1]}) == 3
     assert len(list((tmp_path / "cache").rglob("*.sqlite3"))) == 3
@@ -793,3 +737,93 @@ def test_view_hash_logs_actual_identity_on_every_call(caplog, tmp_path):
         for _ in range(2):
             pc.log_pcap_view_hash("a" * 64, "tcub", "maml/train-test", tmp_path / "cache.npz")
     assert caplog.text.count("[PCAP VIEW HASH] hash=" + "a" * 64) == 2
+
+
+def test_native_synack_restart_and_precise_timeout(tmp_path):
+    _native_module()
+    module = pc._load_darkflow_flow_native()
+    path = _pcap(tmp_path / "synack.pcap", [
+        (0, _tcp(flags=2, seq=10)),
+        (1_000, _tcp(reverse=True, flags=0x12, seq=100, ack=11)),
+        (2_000, _tcp(reverse=True, flags=0x12, seq=100, ack=11)),
+        (3_000, _tcp(reverse=True, flags=0x12, seq=200, ack=21)),
+        (4_000, _tcp(flags=2, seq=20)),
+        (5_000, _tcp(flags=16, seq=21)),
+        (1_000_006_000, _tcp(flags=16, seq=21)),
+    ])
+    flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=1, active_timeout=100))
+    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 3), (6, 6, 1)]
+    assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout", "Exporter Shutdown"]
+    assert stats[:2] == (7, 7)
+
+
+def _cache_test_flow(fid, value, cause="Exporter Shutdown"):
+    raw = np.zeros((pc.LEN_FEATURES, 5), dtype="<f8")
+    raw[0] = 1
+    raw[1] = value
+    raw[2] = np.arange(5)
+    return (fid, 6, 5, 100, 104, cause, raw.tobytes(), b"\x28" * 5,
+            np.arange(fid, fid + 5, dtype="<u8").tobytes())
+
+
+def test_native_cache_generation_identity_across_batches_and_pcaps(tmp_path, monkeypatch):
+    # The binding contract supplies first-record IDs, not the five-tuple.
+    # Export out of ordinal order and include an empty non-final batch.
+    flows = [_cache_test_flow(5, 120), _cache_test_flow(0, 80, "TCP New SYN")]
+
+    class Reader:
+        def __init__(self):
+            self.batches = iter([
+                ([], (5, 5, 100_000, 104_000, 0, 0), False),
+                ([flows[0]], (10, 10, 100_000, 104_000, 0, 0), False),
+                ([flows[1]], (10, 10, 100_000, 104_000, 0, 0), True),
+            ])
+        def read_batch(self):
+            return next(self.batches)
+
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: Reader())
+    sources = []
+    for name in ("a.pcap", "b.pcap"):
+        path = tmp_path / name
+        path.write_bytes(b"identical capture")
+        sources.append({"path": name, "label": 1, **pc._stat(path)})
+    options = pc.PcapOptions(packet_limit=5)
+    ready, errors = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
+    assert not errors and len({db for _, db in ready}) == 2
+    for _, db in ready:
+        with pc._read_db(db) as conn:
+            for table in ("flows", "flow_stats", "native_flow_meta"):
+                assert conn.execute(f"SELECT id FROM {table} ORDER BY id").fetchall() == [(0,), (5,)]
+            assert conn.execute("SELECT SUM(packet_count) FROM flow_stats").fetchone()[0] == 10
+        assert pc._load_sequence(db, 0)[1].tolist() == [80] * 5
+        assert pc._load_sequence(db, 5)[1].tolist() == [120] * 5
+    selected, counts = pc._select_flows(ready, 0, 5, 2026)
+    assert counts == {1: 4}
+    aug = SimpleNamespace(target_seq_len=5, simulation_seeds=(1, 1),
+                          simulate_nagle=False, simulate_packet_shift=False,
+                          simulate_packet_loss=False, simulate_packet_duplication=False)
+    arrays, provenance, _ = pc._build_arrays(selected, aug, None)
+    assert len(arrays[1]) == 4
+    assert len(set(provenance["base_id_1"].tolist())) == 4
+
+
+def test_native_cache_duplicate_instance_id_fails_without_overwriting(tmp_path, monkeypatch):
+    import sqlite3
+
+    class Reader:
+        def __init__(self):
+            self.batches = iter([
+                ([_cache_test_flow(0, 80)], (5, 5, 100_000, 104_000, 0, 0), False),
+                ([_cache_test_flow(0, 120)], (10, 10, 100_000, 104_000, 0, 0), True),
+            ])
+        def read_batch(self):
+            return next(self.batches)
+
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: Reader())
+    source = tmp_path / "a.pcap"
+    source.write_bytes(b"capture")
+    options = pc.PcapOptions(packet_limit=5)
+    output = tmp_path / "raw.sqlite3"
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed: flows.id"):
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+    assert not output.exists() and not list(tmp_path.glob("*.tmp"))

@@ -50,9 +50,10 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
 fi
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=1}"
-: "${PCAP_FLOW_MODE:=cicflowmeter}"
-: "${PCAP_DEDUPLICATE:=1}"
+PCAP_BACKEND=scapy
+: "${PCAP_DEDUPLICATE:=0}"
 : "${IDLE_TIMEOUT:=240}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${SAMPLES_PER_LABEL:=0}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=2026}"
@@ -86,7 +87,7 @@ for arg in "$@"; do
   case "${arg%%=*}" in
     --dataset|--k-shot|--q-query|--seed|--output-dir|--data-pcap-dir|--pcap-dir|\
     --cache-dir|--train-fraction|--split-seed|--samples-per-label|\
-    --min-flow-packets|--min-packets|--pcap-sampling-seed|--include-udp|--no-include-udp|--pcap-flow-mode|--deduplicate|--no-deduplicate|--idle-timeout|\
+    --min-flow-packets|--min-packets|--pcap-sampling-seed|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout|\
     --hypertor-root|--netmamba-root|--checkpoint|--checkpoint-sha256|\
     --tcp-aug|--clean-test|--train-steps|--labels)
       echo "Do not pass loop/split-controlled option globally: $arg" >&2
@@ -99,10 +100,9 @@ done
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
-case "$PCAP_FLOW_MODE" in
-  darkflow) echo "[NETMAMBA] byte-only: using Scapy/cicflowmeter" >&2; PCAP_FLOW_MODE=cicflowmeter ;;
-  cicflowmeter|legacy) ;;
-  *) echo "Invalid PCAP_FLOW_MODE" >&2; exit 2;;
+case "$PCAP_BACKEND" in
+  darkflow|scapy) ;;
+  *) echo "Invalid PCAP_BACKEND" >&2; exit 2;;
 esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
 case "$RECURSIVE" in
@@ -110,8 +110,8 @@ case "$RECURSIVE" in
   1) include_udp_args+=(--recursive);;
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
-include_udp_args+=(--pcap-flow-mode "$PCAP_FLOW_MODE" --idle-timeout "$IDLE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_backendscapy_heldout_val_v7"
+include_udp_args+=(--idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowcicflowmeter_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v8"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 

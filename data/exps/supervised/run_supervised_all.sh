@@ -32,9 +32,10 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PACKET_LIMIT:=256}"
 : "${IDLE_TIMEOUT:=240}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${INCLUDE_UDP:=1}"
-: "${PCAP_FLOW_MODE:=darkflow}"
-: "${PCAP_DEDUPLICATE:=1}"
+: "${PCAP_BACKEND:=darkflow}"
+: "${PCAP_DEDUPLICATE:=0}"
 : "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"
 : "${LABEL_MAP_ROOT:=}"
@@ -109,9 +110,9 @@ case "$RECURSIVE" in
   1) recursive_args=(--recursive) ;;
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2 ;;
 esac
-case "$PCAP_FLOW_MODE" in
-  darkflow|cicflowmeter|legacy) ;;
-  *) echo "PCAP_FLOW_MODE must be darkflow, cicflowmeter or legacy" >&2; exit 2 ;;
+case "$PCAP_BACKEND" in
+  darkflow|scapy) ;;
+  *) echo "Invalid PCAP_BACKEND" >&2; exit 2;;
 esac
 
 if want_method netmamba; then
@@ -203,7 +204,7 @@ for dataset in $DATASETS; do
 
   class_tag="${class_labels//,/+}"
   class_tag="${class_tag//-/_}"
-  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_flow${PCAP_FLOW_MODE}_idle${IDLE_TIMEOUT//./p}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v2"
+  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_backend${PCAP_BACKEND}_flowcicflowmeter_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v2"
 
   echo
   echo "========== dataset=$dataset labels=$class_labels classes=$nb_classes =========="
@@ -228,9 +229,8 @@ for dataset in $DATASETS; do
         --min-flow-packets "$MIN_FLOW_PACKETS" \
         --data-seed "$PCAP_SAMPLING_SEED" \
         --packet-limit "$PACKET_LIMIT" \
-        --idle-timeout "$IDLE_TIMEOUT" \
-        --pcap-backend darkflow \
-        --pcap-flow-mode "$PCAP_FLOW_MODE" \
+        --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT" \
+        --pcap-backend "$PCAP_BACKEND" \
         "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
         "${label_map_args[@]}" \
         --train-steps "$LEXNET_TRAIN_STEPS" \
@@ -244,9 +244,7 @@ for dataset in $DATASETS; do
   fi
 
   if want_method netmamba; then
-    byte_flow_mode="$PCAP_FLOW_MODE"
-    if [[ "$byte_flow_mode" == darkflow ]]; then byte_flow_mode=cicflowmeter; fi
-    byte_split_tag="${split_tag/_flow${PCAP_FLOW_MODE}_/_flow${byte_flow_mode}_}_backendscapy"
+    byte_split_tag="${split_tag/_backend${PCAP_BACKEND}_/_backendscapy_}"
     data_dir="$RESULT_ROOT/_data/netmamba/$dataset/$byte_split_tag"
     prep_log="$RESULT_ROOT/_logs/prepare/netmamba/$dataset/$byte_split_tag"
     rebuild_args=()
@@ -269,9 +267,7 @@ for dataset in $DATASETS; do
       --min-flow-packets "$MIN_FLOW_PACKETS" \
       --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
       --packet-limit "$PACKET_LIMIT" \
-      --idle-timeout "$IDLE_TIMEOUT" \
-      --pcap-backend scapy \
-      --pcap-flow-mode "$byte_flow_mode" \
+      --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT" \
       --fingerprint "$FINGERPRINT" \
       "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \
       "${label_map_args[@]}" "${rebuild_args[@]}"
@@ -314,7 +310,7 @@ for dataset in $DATASETS; do
 
   if want_method netmambaplus; then
     plus_split_tag="$split_tag"
-    if [[ "$PCAP_FLOW_MODE" == darkflow ]]; then plus_split_tag="${split_tag}_seqdarkflow_v3"; fi
+    if [[ "$PCAP_BACKEND" == darkflow ]]; then plus_split_tag="${split_tag}_seqdarkflow_v4"; fi
     data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$plus_split_tag"
     prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$plus_split_tag"
     rebuild_args=()
@@ -337,10 +333,9 @@ for dataset in $DATASETS; do
       --min-flow-packets "$MIN_FLOW_PACKETS" \
       --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
       --packet-limit "$PACKET_LIMIT" \
-      --idle-timeout "$IDLE_TIMEOUT" \
-      --pcap-backend darkflow \
+      --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT" \
       --pcap-fallback-backend scapy \
-      --pcap-flow-mode "$PCAP_FLOW_MODE" \
+      --pcap-backend "$PCAP_BACKEND" \
       --fingerprint "$FINGERPRINT" \
       --size-key "$SIZE_KEY" \
       --debias "$DEBIAS" \

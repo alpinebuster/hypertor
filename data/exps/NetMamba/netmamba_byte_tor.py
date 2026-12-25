@@ -184,40 +184,22 @@ def _native_packet_part(packet):
         return "0" * 640  # upstream read_5hp_list fallback
 
 
-def _byte_flow_mode(flow_mode):
-    """NetMamba is byte-only: retain the original Python partitioner."""
-    if flow_mode == "darkflow":
-        logging.info("[NETMAMBA] byte-only extraction: using Scapy/cicflowmeter instead of DarkFlow")
-        return "cicflowmeter"
-    if flow_mode not in ("cicflowmeter", "legacy"):
-        raise ValueError(f"Unknown flow mode: {flow_mode}")
-    return flow_mode
-
-
-def capture_arrays(
-    path, idle_timeout=240.0, min_packets=5, include_udp=True, flow_mode="cicflowmeter"
-):
-    """Standalone byte encoding without importing the DarkFlow binding."""
-    flow_mode = _byte_flow_mode(flow_mode)
-    options = pc.PcapOptions(
-        idle_timeout=idle_timeout, include_udp=include_udp, flow_mode=flow_mode,
-        parser_backend="scapy",
-    )
-    parts = {}
-    packets = pc._iter_packet_records(
-        path, include_udp=include_udp, flow_mode=flow_mode,
-        parser_backend="scapy", with_native=True
-    )
-    for flow, record, native in pc._flow_events(packets, options):
-        fid = flow.identity
-        if record is not None:
-            prefix = parts.setdefault(fid, [])
-            if len(prefix) < 5:
-                prefix.append(_native_packet_part(native))
-        else:
-            prefix = parts.pop(fid)
-            if flow.full_n >= min_packets:
-                yield packet_prefix_to_array(prefix)
+def capture_arrays(path, idle_timeout=240.0, min_packets=5, include_udp=True, active_timeout=3600):
+    """Standalone capture encoding uses the same per-PCAP cache and replay."""
+    path = Path(path).resolve()
+    options = pc.PcapOptions(idle_timeout=idle_timeout, active_timeout=active_timeout, include_udp=include_udp,
+                             parser_backend="scapy", packet_limit=max(5, min_packets))
+    source = {"path": path.name, **pc._stat(path), "label": 0}
+    with tempfile.TemporaryDirectory() as temp:
+        ready, _ = pc._collect_raw_sources(path.parent, [source], Path(temp), options)
+        for _, db in ready:
+            with pc._read_db(db) as conn:
+                ids = [row[0] for row in conn.execute("SELECT id FROM flows WHERE n >= ? ORDER BY id", (min_packets,))]
+            def encode(flow, raw, prefix, lengths, times):
+                return packet_prefix_to_array([_native_packet_part(pkt) for pkt in prefix])
+            values = pc._replay_selected_flows(path, db, ids, encode)
+            for fid in ids:
+                yield values[fid]
 
 
 def file_arrays(path, args):
@@ -227,7 +209,7 @@ def file_arrays(path, args):
             args.idle_timeout,
             args.min_flow_packets,
             args.include_udp,
-            args.pcap_flow_mode,
+            getattr(args, "active_timeout", 3600),
         )
     elif args.input_kind == "flow":
         # The input must already contain one flow, split using the chosen protocol
@@ -320,10 +302,11 @@ def _read_byte_split_cache(path, cache_key):
             metadata = json.loads(str(stored["metadata"].item()))
             if metadata.get("cache_key") != cache_key:
                 raise ValueError("NetMamba byte split cache key mismatch")
-            if metadata.get("cache_schema") != 3:
+            if metadata.get("cache_schema") != 4:
                 raise ValueError("Unsupported NetMamba byte split cache schema")
-            if metadata.get("pcap_backend") != "scapy":
-                raise ValueError("Expected the Scapy-only NetMamba byte cache")
+            if metadata.get("pcap_backend") != "scapy" or metadata.get("pcap_flow_mode") != pc.FLOW_MODE:
+                raise ValueError("Invalid NetMamba PCAP backend/contract")
+            pc.sequence_source_from_manifest(metadata["pcap_backend"], metadata["effective_capture_modes"])
             if metadata.get("input_features") != ["native_packet_bytes"]:
                 raise ValueError("NetMamba cache does not contain the native byte input")
             labels = [int(value) for value in metadata["labels"]]
@@ -415,13 +398,13 @@ def prepare_data(args, netmamba_root):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         label_map=label_map,
         strict_labels=not args.skip_unknown_labels,
         deduplicate=args.deduplicate,
         fingerprint=args.fingerprint,
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
-        flow_mode=_byte_flow_mode(args.pcap_flow_mode),
         parser_backend="scapy",
     )
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
@@ -432,7 +415,7 @@ def prepare_data(args, netmamba_root):
     )
     raw_cache_version = pc.RAW_CACHE_VERSION
 
-    # Reuse the cache machinery, but use an isolated Scapy raw-cache identity.
+    # Reuse shared raw extraction and exact membership replay.
     with pc._build_lock(raw_cache / ".build.lock"):
         unique, duplicates = pc._deduplicate(
             root, records, raw_cache, options.deduplicate
@@ -489,11 +472,14 @@ def prepare_data(args, netmamba_root):
     manifest_sha256 = pc._digest(manifest)
     encoder_path = netmamba_root / "dataset" / "dataset_common.py"
     signature = {
-        "schema": "netmamba-hypertor-byte-flow-split-v3-min-test-rebalance",
+        "schema": "netmamba-hypertor-byte-flow-split-v4-single-flow-contract",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
         "skipped_pcaps": skipped_pcaps,
+        "effective_capture_modes": [{"path": src["path"], "parser_backend": src["_effective_parser_backend"],
+                                    "flow_mode": src["_effective_flow_mode"], "fallback_reason": src["_fallback_reason"]}
+                                   for src, _ in raw_sources],
         "duplicates": duplicates,
         "raw_cache_version": raw_cache_version,
         "pcap_options": dataclasses.asdict(options),
@@ -609,7 +595,7 @@ def prepare_data(args, netmamba_root):
                     )
 
                 metadata = {
-                    "cache_schema": 3,
+                    "cache_schema": 4,
                     "input_features": ["native_packet_bytes"],
                     "cache_key": cache_key,
                     "dataset": args.dataset,
@@ -619,6 +605,7 @@ def prepare_data(args, netmamba_root):
                     "include_udp": bool(args.include_udp),
                     "pcap_flow_mode": options.flow_mode,
                     "pcap_backend": options.parser_backend,
+                    "effective_capture_modes": signature["effective_capture_modes"],
                     "idle_timeout": args.idle_timeout,
                     "deduplicate": args.deduplicate,
                     "train_fraction": args.train_fraction,
@@ -657,6 +644,7 @@ def prepare_data(args, netmamba_root):
         "include_udp": bool(metadata.get("include_udp", False)),
         "pcap_flow_mode": metadata["pcap_flow_mode"],
         "pcap_backend": metadata["pcap_backend"],
+        "effective_capture_modes": metadata["effective_capture_modes"],
         "idle_timeout": metadata["idle_timeout"],
         "deduplicate": metadata["deduplicate"],
         "train_fraction": metadata["train_fraction"],
@@ -1377,7 +1365,7 @@ def parser():
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--label-map", default="")
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
@@ -1386,18 +1374,9 @@ def parser():
         default=True,
         help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
-    p.add_argument(
-        "--pcap-flow-mode", "--pcap_flow_mode",
-        choices=("cicflowmeter", "legacy", "darkflow"),
-        default="cicflowmeter",
-        help="Python partitioning policy; darkflow maps to cicflowmeter for byte-only NetMamba",
-    )
-    p.add_argument(
-        "--pcap-backend", "--pcap_backend", choices=("scapy", "darkflow"),
-        default="scapy", help="Compatibility flag: NetMamba always uses Scapy",
-    )
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--active-timeout", type=int, default=3600)
     p.add_argument(
         "--pcap-sampling-seed",
         "--data-seed",

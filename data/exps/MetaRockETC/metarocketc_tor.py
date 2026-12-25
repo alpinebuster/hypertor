@@ -293,13 +293,14 @@ def load_split_data(args):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         label_map=args.label_map,
         strict_labels=not args.skip_unknown_labels,
         deduplicate=args.deduplicate,
         fingerprint=args.fingerprint,
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
-        flow_mode=args.pcap_flow_mode,
+        parser_backend=args.pcap_backend,
     )
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
@@ -934,6 +935,7 @@ def count_params(model):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
     p.add_argument("--smoke-test", action="store_true")
     p.add_argument(
         "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
@@ -946,22 +948,17 @@ def parser():
     p.add_argument("--output-dir", default="./metarocketc_results")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--active-timeout", type=int, default=3600)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Include UDP packets in the shared HyperTor flow pool (default: true)",
-    )
-    p.add_argument(
-        "--pcap-flow-mode",
-        choices=("cicflowmeter", "legacy", "darkflow"),
-        default="darkflow",
-        help="Shared HyperTor raw-flow partitioning policy",
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)
@@ -1475,8 +1472,10 @@ def main():
         augmentation_protocol="fit_only_sample_clean_or_augmented_view_clean_validation_and_test",
         train_fraction=args.train_fraction,
         include_udp=bool(args.include_udp),
-        pcap_flow_mode=args.pcap_flow_mode,
+        pcap_flow_mode="cicflowmeter",
+        pcap_backend=args.pcap_backend,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         deduplicate=args.deduplicate,
         split_seed=args.split_seed,
         split_protocol="original_flow_train_test_and_episode_disjoint",

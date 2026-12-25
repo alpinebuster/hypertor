@@ -26,7 +26,7 @@ class NativePacket:
         return 100 + self.index
 
 
-def build(tmp_path, monkeypatch, options, *, legacy_identity=False):
+def build(tmp_path, monkeypatch, options):
     source = tmp_path / "chat.pcap"
     source.write_bytes(b"synthetic decoded input")
     database = tmp_path / "raw.sqlite3"
@@ -56,31 +56,20 @@ def build(tmp_path, monkeypatch, options, *, legacy_identity=False):
     identity = pc._raw_cache_identity(
         source.parent, {"path": source.name, **pc._stat(source)}, options
     )
-    if legacy_identity:
-        # Exercise compatibility with raw caches created before parser_options
-        # was introduced as a nested identity field.
-        identity = {"stat": identity["stat"], **identity["parser_options"]}
     pc._extract_to_sqlite(source, database, options, identity)
     return source, database, records
 
 
-@pytest.mark.parametrize("mode", ["cicflowmeter", "legacy"])
 @pytest.mark.parametrize("include_udp", [True, False])
-@pytest.mark.parametrize("legacy_identity", [False, True])
-def test_shared_native_replay(
-    tmp_path, monkeypatch, mode, include_udp, legacy_identity
-):
-    options = pc.PcapOptions(flow_mode=mode, include_udp=include_udp, packet_limit=3)
-    source, db, records = build(
-        tmp_path, monkeypatch, options, legacy_identity=legacy_identity
-    )
+def test_shared_native_replay(tmp_path, monkeypatch, include_udp):
+    options = pc.PcapOptions(parser_backend="scapy", include_udp=include_udp, packet_limit=3)
+    source, db, records = build(tmp_path, monkeypatch, options)
     with pc._read_db(db) as conn:
         rows = conn.execute(
             "SELECT id,packet_count,protocol FROM flow_stats ORDER BY id"
         ).fetchall()
     wanted = {row[0] for row in rows}
-    if mode == "cicflowmeter" and include_udp:
-        assert rows[0] == (0, 5, 0)
+    assert rows[0] == (0, 3, 6)
 
     def encode(flow, raw, first_five, lengths, times):
         assert len(first_five) == min(5, flow.full_n)
@@ -94,17 +83,16 @@ def test_shared_native_replay(
     for fid, n, protocol in rows:
         assert len(result[fid][0]) == min(n, 5)
         assert result[fid][1] == protocol
-    if mode == "cicflowmeter" and include_udp:
-        assert result[0] == ([0, 1, 2, 3, 4], 0)
+    assert result[0] == ([0, 1, 3], 6)
     assert pc._replay_selected_flows(source, db, {0}, encode) == {0: result[0]}
 
 
 def test_replay_fails_on_wrong_stats(tmp_path, monkeypatch):
-    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions(include_udp=True))
+    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions(parser_backend="scapy", include_udp=True))
     import sqlite3
 
     with sqlite3.connect(db) as conn:
-        conn.execute("UPDATE flow_stats SET protocol=6 WHERE id=0")
+        conn.execute("UPDATE flow_stats SET protocol=17 WHERE id=0")
     with pytest.raises(RuntimeError, match="disagrees"):
         pc._replay_selected_flows(source, db, {0}, lambda *args: None)
 
@@ -113,7 +101,7 @@ def test_replay_rejects_old_raw_cache_version(tmp_path, monkeypatch):
     import json
     import sqlite3
 
-    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions())
+    source, db, _ = build(tmp_path, monkeypatch, pc.PcapOptions(parser_backend="scapy"))
     with sqlite3.connect(db) as conn:
         identity = json.loads(conn.execute("SELECT json FROM meta").fetchone()[0])
         identity["raw_cache_version"] = pc.RAW_CACHE_VERSION - 1
@@ -147,7 +135,7 @@ def test_raw_cache_build_emits_live_progress(tmp_path, monkeypatch, caplog):
             yield record
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
-    options = pc.PcapOptions()
+    options = pc.PcapOptions(parser_backend="scapy")
     identity = pc._raw_cache_identity(
         source.parent, {"path": source.name, **pc._stat(source)}, options
     )
@@ -197,7 +185,7 @@ def load_functions(relative, names, **namespace):
 
 
 @pytest.mark.parametrize("relative", ADAPTERS)
-def test_adapter_default_and_legacy_flags(relative):
+def test_adapter_backend_flags(relative):
     # NetMambaPlus defines its parser inside main; execute the parser prefix only.
     if relative.startswith("NetMambaPlus"):
         path = Path(__file__).resolve().parents[1] / "data/exps" / relative
@@ -243,34 +231,26 @@ def test_adapter_default_and_legacy_flags(relative):
                 ]
             )
     defaults = parser.parse_args(required)
-    expected_flow_mode = "cicflowmeter" if relative.startswith("NetMamba/") else "darkflow"
-    assert defaults.pcap_flow_mode == expected_flow_mode
+    byte_only = relative.startswith("NetMamba/")
+    if byte_only:
+        assert not hasattr(defaults, "pcap_backend")
+    else:
+        assert defaults.pcap_backend == "darkflow"
     assert defaults.idle_timeout == 240.0
-    assert defaults.include_udp is True and defaults.deduplicate is True
+    assert defaults.include_udp is True and defaults.deduplicate is False
     if relative.startswith(("MAML/", "ProtoNet/", "MetaRockETC/")):
         assert defaults.simulation_views_per_flow == 2
-    old = parser.parse_args(
-        required
-        + [
-            "--pcap-flow-mode",
-            "legacy",
-            "--idle-timeout",
-            "120",
-            "--no-include-udp",
-            "--deduplicate",
-        ]
-    )
-    assert (old.pcap_flow_mode, old.idle_timeout, old.include_udp, old.deduplicate) == (
-        "legacy",
-        120,
-        False,
-        True,
-    )
+    explicit = parser.parse_args(required + ([] if byte_only else ["--pcap-backend", "scapy"]) + ["--idle-timeout", "120", "--no-include-udp", "--deduplicate"])
+    assert (explicit.idle_timeout, explicit.include_udp, explicit.deduplicate) == (120, False, True)
+    if not byte_only:
+        assert explicit.pcap_backend == "scapy"
+    with pytest.raises(SystemExit):
+        parser.parse_args(required + ["--pcap-flow-mode", "legacy"])
 
 
 def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
     source, db, _ = build(
-        tmp_path, monkeypatch, pc.PcapOptions(packet_limit=3, include_udp=True)
+        tmp_path, monkeypatch, pc.PcapOptions(parser_backend="scapy", packet_limit=3, include_udp=True)
     )
     args = SimpleNamespace(min_flow_packets=1)
     byte = load_functions(
@@ -289,10 +269,10 @@ def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
         lambda p: byte["packet_prefix_to_array"]([f"{x.index:02x}" * 320 for x in p]),
     )[0]
     np.testing.assert_array_equal(b, netmamba)
-    np.testing.assert_array_equal(raw[1], [100, 101, 102])
-    np.testing.assert_array_equal(raw[0], [1, -1, -1])
-    np.testing.assert_array_equal(iat, [0, 1, 1])
-    assert proto == 0
+    np.testing.assert_array_equal(raw[1], [60, 60, 60])
+    np.testing.assert_array_equal(raw[0], [1, -1, 1])
+    np.testing.assert_array_equal(iat, [0, 1, 2])
+    assert proto == 6
 
 
 @pytest.mark.parametrize("relative", ADAPTERS[1:])
@@ -342,19 +322,20 @@ def test_hypertor_pcap_split_rebalances_only_the_test_shortfall():
         assert train_ids | test_ids == {ref[1] for ref in selected[label]}
 
 
-@pytest.mark.parametrize("mode,effective", [("darkflow", "cicflowmeter"), ("cicflowmeter", "cicflowmeter"), ("legacy", "legacy")])
-def test_netmamba_standalone_never_uses_rust(tmp_path, monkeypatch, mode, effective):
+def test_netmamba_standalone_scapy_never_uses_rust(tmp_path, monkeypatch):
+    import tempfile
     records = [pkt(i) for i in range(6)]
-    def decode(path, capture, *, flow_mode, include_udp, with_native, progress_callback):
-        assert flow_mode == effective and with_native
+    def decode(path, capture, *, include_udp, with_native, progress_callback):
         for i, record in enumerate(records):
-            yield record, NativePacket(record, i)
+            pc._update_capture_stats(capture, record.time_ns)
+            yield (record, NativePacket(record, i)) if with_native else record
     monkeypatch.setattr(pc, "_iter_scapy_packet_records", decode)
     monkeypatch.setattr(pc, "_load_darkflow_native", lambda: pytest.fail("Rust packet API"))
-    monkeypatch.setattr(pc, "_load_darkflow_flow_native", lambda: pytest.fail("Rust flow API"))
-    byte = load_functions(ADAPTERS[4], {"_byte_flow_mode", "capture_arrays", "packet_prefix_to_array"},
-                          pc=pc, logging=logging, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
-    actual = list(byte["capture_arrays"](tmp_path / "dummy.pcap", flow_mode=mode))
+    byte = load_functions(ADAPTERS[4], {"capture_arrays", "packet_prefix_to_array"},
+                          pc=pc, tempfile=tempfile, logging=logging, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
+    source = tmp_path / "dummy.pcap"
+    source.write_bytes(b"dummy")
+    actual = list(byte["capture_arrays"](source))
     assert len(actual) == 1
     np.testing.assert_array_equal(actual[0], np.repeat(np.arange(5, dtype=np.uint8), 320))
 
@@ -372,8 +353,7 @@ def test_netmamba_cold_and_warm_cache_without_binding(tmp_path, monkeypatch):
     (upstream / "dataset/dataset_common.py").write_text("# test encoder")
     records = [pkt(i, port=10000 + flow) for flow in range(4) for i in range(5)]
     calls = []
-    def decode(path, capture, *, flow_mode, include_udp, with_native, progress_callback):
-        assert flow_mode == "cicflowmeter"
+    def decode(path, capture, *, include_udp, with_native, progress_callback):
         calls.append(with_native)
         for i, record in enumerate(records):
             pc._update_capture_stats(capture, record.time_ns)
@@ -383,7 +363,7 @@ def test_netmamba_cold_and_warm_cache_without_binding(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "_iter_scapy_packet_records", decode)
     monkeypatch.setattr(pc, "_load_darkflow_native", lambda: pytest.fail("Rust packet API"))
     monkeypatch.setattr(pc, "_load_darkflow_flow_native", lambda: pytest.fail("Rust flow API"))
-    byte = load_functions(ADAPTERS[4], {"_byte_flow_mode", "prepare_data", "sha256", "split_flow_references",
+    byte = load_functions(ADAPTERS[4], {"prepare_data", "sha256", "split_flow_references",
         "_flow_reference_manifest", "_read_byte_split_cache", "_save_byte_split_cache",
         "_extract_selected_hypertor_bytes", "packet_prefix_to_array"},
         pc=pc, logging=logging, dataclasses=dataclasses, hashlib=hashlib, json=json,
@@ -391,7 +371,7 @@ def test_netmamba_cold_and_warm_cache_without_binding(tmp_path, monkeypatch):
         BYTE_LEN=1600, CLASSES=pc.CLASS_NAMES, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
     args = SimpleNamespace(data_pcap_dir=str(root), input_kind="capture", label_map="", recursive=True,
         packet_limit=256, idle_timeout=240, skip_unknown_labels=False, deduplicate=True, fingerprint="stat",
-        pcap_sampling_seed=2026, include_udp=True, pcap_flow_mode="darkflow", pcap_backend="darkflow",
+        pcap_sampling_seed=2026, include_udp=True, pcap_backend="scapy",
         cache_dir=str(tmp_path / "cache"), dataset="sc", samples_per_label=0, min_flow_packets=5,
         k_shot=1, q_query=1, adaptive_query=True, train_fraction=0.5, split_seed=2026, rebuild_cache=False)
     train, test, key, info = byte["prepare_data"](args, upstream)
@@ -403,8 +383,7 @@ def test_netmamba_cold_and_warm_cache_without_binding(tmp_path, monkeypatch):
     with pc._read_db(raw_db) as db:
         options = json.loads(db.execute("SELECT json FROM meta").fetchone()[0])["parser_options"]
         assert options["parser_backend"] == "scapy" and options["flow_mode"] == "cicflowmeter"
-    # The global native request and explicit old mode share the same effective cache.
-    args.pcap_flow_mode = "cicflowmeter"
+    # The same backend must reuse its cache.
     train2, test2, key2, _ = byte["prepare_data"](args, upstream)
     assert key2 == key and calls == [False, True]
     np.testing.assert_array_equal(train[1], train2[1])
@@ -429,7 +408,7 @@ def test_netmambaplus_uses_native_sequence_not_frame_measurements(monkeypatch):
     monkeypatch.setattr(pc, "_replay_selected_flows", replay)
     plus = load_functions(ADAPTERS[5], {"replay_test_flows"})
     result = plus["replay_test_flows"]("capture", "db", {7},
-        SimpleNamespace(min_flow_packets=1, pcap_flow_mode="darkflow"), pc, encode)[7]
+        SimpleNamespace(min_flow_packets=1, pcap_backend="darkflow"), pc, encode)[7]
     b, sequence, iat, proto = result
     assert b is encoded and proto == 6
     np.testing.assert_array_equal(raw, original)

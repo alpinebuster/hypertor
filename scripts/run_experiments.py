@@ -396,9 +396,10 @@ def comparison_commands(args, cfg):
                 "TRAIN_FRACTION": str(args.train_fraction),
                 "SPLIT_SEED": str(args.split_seed),
                 "INCLUDE_UDP": str(int(args.include_udp)),
-                "PCAP_FLOW_MODE": comparison_flow_mode(args, model),
-                "PCAP_DEDUPLICATE": "1",
+                "PCAP_BACKEND": "scapy" if model == "NetMamba" else args.pcap_backend,
+                "PCAP_DEDUPLICATE": str(int(args.pcap_deduplicate)),
                 "IDLE_TIMEOUT": str(args.idle_timeout),
+                "ACTIVE_TIMEOUT": str(args.active_timeout),
                 "RECURSIVE": str(int(args.recursive)),
             }
             flags = [
@@ -544,9 +545,10 @@ def supervised_commands(args, cfg, dataset):
             "MIN_FLOW_PACKETS": str(args.drop_seq_len),
             "PACKET_LIMIT": "256",
             "IDLE_TIMEOUT": str(args.idle_timeout),
+            "ACTIVE_TIMEOUT": str(args.active_timeout),
             "INCLUDE_UDP": str(int(args.include_udp)),
-            "PCAP_FLOW_MODE": args.pcap_flow_mode,
-            "PCAP_DEDUPLICATE": "1",
+            "PCAP_BACKEND": args.pcap_backend,
+            "PCAP_DEDUPLICATE": str(int(args.pcap_deduplicate)),
             "RECURSIVE": str(int(args.recursive)),
             "FINGERPRINT": "stat",
             "CUDA_VISIBLE_DEVICES": args.gpu or "0",
@@ -598,29 +600,23 @@ def _dataset_command_file(path, dataset):
     return path.with_name(f"{stem}_{dataset}{suffix}")
 
 
-def comparison_flow_mode(args, model):
-    if model == "NetMamba" and args.pcap_flow_mode == "darkflow":
-        return "cicflowmeter"
-    return args.pcap_flow_mode
-
-
 def comparison_split_tag(args, model):
     """Reconstruct the split-directory tag used by each baseline launcher."""
     train = str(args.train_fraction).replace(".", "p")
     idle = str(args.idle_timeout).replace(".", "p")
     if model == "NetMamba":
-        protocol_suffix = "backendscapy_heldout_val_v7"
+        protocol_suffix = "heldout_val_v8"
     elif model == "NetMambaPlus":
-        protocol_suffix = "flow_disjoint_support_query_val_v7"
-        if args.pcap_flow_mode == "darkflow":
-            protocol_suffix = "seqdarkflow_v3_" + protocol_suffix
+        protocol_suffix = "flow_disjoint_support_query_val_v8"
+        if args.pcap_backend == "darkflow":
+            protocol_suffix = "seqdarkflow_v4_" + protocol_suffix
     else:
-        protocol_suffix = "clean_support_query_val_v6"
+        protocol_suffix = "clean_support_query_val_v7"
 
     tag = (
         f"samples{args.samples_per_label}_train{train}_split{args.split_seed}"
-        f"_flow{comparison_flow_mode(args, model)}_idle{idle}_udp{int(args.include_udp)}"
-        f"_dedup1_{protocol_suffix}"
+        f"_backend{'scapy' if model == 'NetMamba' else args.pcap_backend}_flowcicflowmeter_idle{idle}_active{args.active_timeout}_udp{int(args.include_udp)}"
+        f"_dedup{int(args.pcap_deduplicate)}_{protocol_suffix}"
     )
     if args.q != 15:
         tag += f"_q{args.q}"
@@ -835,11 +831,8 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             ablation_command = [
                 "env", f"CUDA_VISIBLE_DEVICES={assigned_gpu}", *ablation_command
             ]
-            if not any(
-                value == "--pcap-flow-mode" or value.startswith("--pcap-flow-mode=")
-                for value in argv
-            ):
-                ablation_command.extend(("--pcap-flow-mode", args.pcap_flow_mode))
+            if not any(value == "--pcap-backend" or value.startswith("--pcap-backend=") for value in argv):
+                ablation_command.extend(("--pcap-backend", args.pcap_backend))
             # Keep checkpoint identity shared, but isolate partial CSV/TeX reports.
             ablation_command.extend(("--report-root", str(log_root / "reports" / table)))
             if table not in available:
@@ -1133,10 +1126,11 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
     csv_path = path.with_name(f"{stem}.experiment_matrix.csv")
     metadata = {
         "protocol": {
-            "pcap_backend": "darkflow",
+            "pcap_backend": args.pcap_backend,
             "pcap_fallback_backend": "scapy",
-            "pcap_flow_mode": args.pcap_flow_mode,
+            "pcap_flow_mode": "cicflowmeter",
             "pcap_idle_timeout": args.idle_timeout,
+            "pcap_active_timeout": args.active_timeout,
             "drop_seq_len": args.drop_seq_len,
             "include_udp": args.include_udp,
             "adaptive_kq": args.adaptive_query,
@@ -1148,8 +1142,8 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
             "include_supervised": args.include_supervised,
             "comparison_pcap_policies": {
                 model: {
-                    "pcap_backend": "scapy" if model == "NetMamba" else "darkflow",
-                    "pcap_flow_mode": comparison_flow_mode(args, model),
+                    "pcap_backend": "scapy" if model == "NetMamba" else args.pcap_backend,
+                    "pcap_flow_mode": "cicflowmeter",
                 }
                 for model in COMPARISON_LAUNCHERS
             },
@@ -1620,12 +1614,12 @@ def base_flags(args, config, run):
         f"--samples_per_label={args.samples_per_label}",
         "--newold_flows=1",
         "--num_flows=1",
-        "--pcap_backend=darkflow",
+        f"--pcap_backend={args.pcap_backend}",
         "--pcap_fallback_backend=scapy",
-        f"--pcap_flow_mode={args.pcap_flow_mode}",
         f"--pcap_idle_timeout={args.idle_timeout}",
+        f"--pcap_active_timeout={args.active_timeout}",
         "--pcap_packet_limit=256",
-        "--pcap_deduplicate=true",
+        boolean("pcap_deduplicate", args.pcap_deduplicate),
         "--pcap_strict_labels=true",
         boolean("pcap_recursive", args.recursive),
         boolean("include_udp", args.include_udp),
@@ -2269,13 +2263,10 @@ def parser():
     p.add_argument(
         "--include-udp", action=argparse.BooleanOptionalAction, default=True
     )
-    p.add_argument(
-        "--pcap-flow-mode",
-        choices=("darkflow", "cicflowmeter", "legacy"),
-        default="darkflow",
-        help="Flow partitioning for HyperTor and comparison jobs (default: native DarkFlow).",
-    )
+    p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
+    p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--active-timeout", type=int, default=3600)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--collect-only", action="store_true")

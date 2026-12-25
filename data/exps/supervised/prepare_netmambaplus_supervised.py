@@ -36,10 +36,10 @@ def parse_args():
     p.add_argument("--label-map", default="")
     p.add_argument("--output-dir", required=True)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--pcap-backend", "--pcap_backend", choices=("darkflow",),
+        "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
         default="darkflow", help="DarkFlow PCAP extraction backend",
     )
     p.add_argument(
@@ -48,13 +48,9 @@ def parse_args():
         default="scapy",
         help="Fallback for recognized DarkFlow compatibility/binding failures",
     )
-    p.add_argument(
-        "--pcap-flow-mode", "--pcap_flow_mode",
-        choices=("darkflow", "cicflowmeter", "legacy"), default="darkflow",
-        help="Use native DarkFlow flow extraction by default",
-    )
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
     p.add_argument("--idle-timeout", type=float, default=240.0)
+    p.add_argument("--active-timeout", type=int, default=3600)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--min-flow-packets", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
@@ -125,68 +121,18 @@ def make_json_row(
 
 
 def validate_sequence_source(metadata, args):
-    """Reject a prepared pool from a different parser or sequence source."""
-    expected_sources = (
-        {
-            "darkflow_native_flow",
-            "darkflow_native_flow_with_scapy_fallback",
-            "scapy_legacy_fallback",
-        }
-        if args.pcap_flow_mode == "darkflow"
-        else {"legacy_frame_replay"}
-    )
+    from hypertor.core.pcap_cache import sequence_source_from_manifest
     captures = metadata.get("effective_capture_modes")
-    invalid_fallback = (
-        not isinstance(captures, list)
-        or not captures
-        or any(
-            not isinstance(row, dict)
-            or row.get("flow_mode") not in {"darkflow", "legacy"}
-            or (
-                row.get("flow_mode") == "darkflow"
-                and (
-                    row.get("parser_backend") != "darkflow"
-                    or row.get("fallback_reason") is not None
-                )
-            )
-            or (
-                row.get("flow_mode") == "legacy"
-                and (
-                    row.get("parser_backend") != "scapy"
-                    or not row.get("fallback_reason")
-                )
-            )
-            for row in captures
-        )
-    ) if args.pcap_flow_mode == "darkflow" else False
-    expected_source = None
-    if args.pcap_flow_mode == "darkflow" and isinstance(captures, list) and captures:
-        modes = {row.get("flow_mode") for row in captures if isinstance(row, dict)}
-        expected_source = (
-            "darkflow_native_flow"
-            if modes == {"darkflow"}
-            else "scapy_legacy_fallback"
-            if modes == {"legacy"}
-            else "darkflow_native_flow_with_scapy_fallback"
-        )
-    if (
-        metadata.get("pcap_backend") != args.pcap_backend
-        or metadata.get("pcap_flow_mode") != args.pcap_flow_mode
+    expected = sequence_source_from_manifest(args.pcap_backend, captures)
+    if (metadata.get("pcap_backend") != args.pcap_backend
+        or metadata.get("pcap_flow_mode") != "cicflowmeter"
         or metadata.get("pcap_fallback_backend") != args.pcap_fallback_backend
-        or metadata.get("sequence_source") not in expected_sources
-        or (
-            expected_source is not None
-            and metadata.get("sequence_source") != expected_source
-        )
+        or metadata.get("sequence_source") != expected
         or metadata.get("byte_backend") != "scapy"
         or metadata.get("byte_source") != "scapy_packet_decoder"
-        or invalid_fallback
-    ):
-        raise RuntimeError(
-            "NetMamba+ prepared cache does not match the requested PCAP "
-            f"backend/flow mode/sequence source/byte backend: {args.pcap_backend}/"
-            f"{args.pcap_flow_mode}/{sorted(expected_sources)}/scapy"
-        )
+        or (any(row.get("fallback_reason") for row in captures)
+            and args.pcap_fallback_backend != "scapy")):
+        raise RuntimeError("NetMamba+ prepared cache does not match requested PCAP backend")
 
 
 def main():
@@ -231,7 +177,6 @@ def main():
         label_map=args.label_map,
         recursive=args.recursive,
         include_udp=args.include_udp,
-        pcap_flow_mode=args.pcap_flow_mode,
         pcap_backend=args.pcap_backend,
         pcap_fallback_backend=args.pcap_fallback_backend,
         skip_unknown_labels=False,
@@ -241,6 +186,7 @@ def main():
         size_key=args.size_key,
         debias=args.debias,
         idle_timeout=args.idle_timeout,
+        active_timeout=getattr(args, "active_timeout", 3600),
         packet_limit=args.packet_limit,
         min_flow_packets=args.min_flow_packets,
         samples_per_label=args.samples_per_label,

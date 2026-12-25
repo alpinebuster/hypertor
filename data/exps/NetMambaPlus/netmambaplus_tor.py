@@ -43,50 +43,16 @@ def parse_labels(text):
 
 
 def validate_sequence_source(meta):
+    from hypertor.core.pcap_cache import sequence_source_from_manifest
     if meta.get("byte_backend") != "scapy" or meta.get("byte_source") != "scapy_packet_decoder":
         raise ValueError("NetMamba+ byte inputs must be decoded by Scapy")
-    if meta.get("pcap_flow_mode") == "darkflow" and meta.get("pcap_backend") != "darkflow":
-        raise ValueError("DarkFlow sequence extraction requires the DarkFlow PCAP backend")
     captures = meta.get("effective_capture_modes")
-    if not isinstance(captures, list) or not captures:
-        raise ValueError("Paired cache is missing its effective per-PCAP parser manifest")
-    if any(row.get("fallback_reason") for row in captures) and meta.get(
-        "pcap_fallback_backend"
-    ) != "scapy":
-        raise ValueError("Cache records a Scapy fallback that is not enabled in its metadata")
-    if meta.get("pcap_flow_mode") == "darkflow":
-        if any(
-            not isinstance(row, dict)
-            or row.get("flow_mode") not in {"darkflow", "legacy"}
-            or (
-                row.get("flow_mode") == "darkflow"
-                and (
-                    row.get("parser_backend") != "darkflow"
-                    or row.get("fallback_reason") is not None
-                )
-            )
-            or (
-                row.get("flow_mode") == "legacy"
-                and (
-                    row.get("parser_backend") != "scapy"
-                    or not row.get("fallback_reason")
-                )
-            )
-            for row in captures
-        ):
-            raise ValueError("Invalid effective parser mode in DarkFlow fallback manifest")
-        modes = {row["flow_mode"] for row in captures}
-        expected_source = (
-            "darkflow_native_flow"
-            if modes == {"darkflow"}
-            else "scapy_legacy_fallback"
-            if modes == {"legacy"}
-            else "darkflow_native_flow_with_scapy_fallback"
-        )
-        if meta.get("sequence_source") != expected_source:
-            raise ValueError("Sequence-source label does not match the effective parser manifest")
-    elif meta.get("sequence_source") != "legacy_frame_replay":
-        raise ValueError("Unexpected sequence source for the selected PCAP flow mode")
+    expected = sequence_source_from_manifest(meta.get("pcap_backend"), captures)
+    if (meta.get("pcap_flow_mode") != "cicflowmeter"
+        or meta.get("sequence_source") != expected
+        or (any(row.get("fallback_reason") for row in captures)
+            and meta.get("pcap_fallback_backend") != "scapy")):
+        raise ValueError("Invalid paired cache backend/sequence provenance")
 
 
 def load_data(path, pool="test"):
@@ -109,7 +75,7 @@ def load_data(path, pool="test"):
     validate_sequence_source(meta)
 
     if (
-        meta.get("schema") != 8
+        meta.get("schema") != 9
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -160,7 +126,7 @@ def load_data(path, pool="test"):
 
     m = len(y)
     if (
-        meta.get("schema") != 8
+        meta.get("schema") != 9
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -605,9 +571,9 @@ def evaluate(data, args, model, groups, device):
         ),
         augmentation_protocol="disabled_clean_support_clean_query_pretrained_checkpoint",
         include_udp=bool(data["meta"].get("include_udp", False)),
-        pcap_flow_mode=data["meta"].get("pcap_flow_mode", "legacy"),
+        pcap_flow_mode=data["meta"].get("pcap_flow_mode", "cicflowmeter"),
         pcap_backend=data["meta"].get("pcap_backend", "unknown"),
-        sequence_source=data["meta"].get("sequence_source", "legacy_frame_replay"),
+        sequence_source=data["meta"].get("sequence_source", "unknown"),
         idle_timeout=data["meta"].get("idle_timeout", 120.0),
         deduplicate=data["meta"].get("deduplicate", True),
         protocol_counts=data["meta"].get("protocol_counts", {}),
@@ -829,7 +795,7 @@ def main():
             "aug_intervals": np.empty((m, 0, 20), dtype="f"),
             "protocols": np.asarray([6] * m, dtype=np.uint8),
             "meta": {
-                "schema": 8,
+                "schema": 9,
                 "pool": "test",
                 "split_protocol": "synthetic_reference",
                 "aug_variants": 0,
@@ -838,13 +804,13 @@ def main():
                 "augmentation_protocol": "disabled_clean_support_clean_query",
                 "byte_backend": "scapy",
                 "byte_source": "scapy_packet_decoder",
-                "pcap_flow_mode": "darkflow",
+                "pcap_flow_mode": "cicflowmeter",
                 "sequence_source": "darkflow_native_flow",
                 "effective_capture_modes": [
                     {
                         "path": "synthetic",
                         "parser_backend": "darkflow",
-                        "flow_mode": "darkflow",
+                        "flow_mode": "cicflowmeter",
                         "fallback_reason": None,
                     }
                 ],

@@ -31,10 +31,9 @@ outer Train pool.
 
 All splits are class-stratified and deterministic under `SPLIT_SEED`. Keep
 dataset selection, sample cap, and split seed fixed when comparing methods.
-LEXNet and NetMamba+ default to DarkFlow's native Rust FlowTable and
-PacketSequence via the existing HyperTor raw SQLite cache. Byte-only NetMamba
-uses Scapy/CICFlowMeter instead (or the explicit legacy mode); its flow
-membership can differ even with the same seed.
+All three models default to DarkFlow's native Rust FlowTable via the
+shared HyperTor raw SQLite cache. `PCAP_BACKEND=scapy` selects the Scapy
+backend for all models, with the same per-PCAP flow lifecycle contract.
 Validation is used for checkpoint selection.
 Test metrics are computed only after loading the best Validation checkpoint.
 
@@ -131,17 +130,16 @@ DATASETS=sc \
 bash run_supervised_all.sh
 ```
 
-The default is `PCAP_FLOW_MODE=darkflow`. To reproduce the previous hybrid
-Rust-decoder/Python-partition runs, use:
+The default is `PCAP_BACKEND=darkflow`. To run all models with Scapy:
 
 ```bash
-PCAP_FLOW_MODE=cicflowmeter bash run_supervised_all.sh
+PCAP_BACKEND=scapy bash run_supervised_all.sh
 ```
 
-The two sequence preparation entry points also default to
-`--pcap-backend=darkflow --pcap-flow-mode=darkflow` when invoked directly.
-The byte-only NetMamba path stays Scapy/CICFlowMeter by default.
-Native and historical sequence runs have distinct result/cache identities.
+Direct preparation entry points use `--pcap-backend=darkflow` or
+`--pcap-backend=scapy`. Both backends have separate cache/result identities.
+Install the DarkFlow binding into each model's Python environment when
+using the native backend.
 
 ## Important environment variables
 
@@ -154,9 +152,9 @@ Native and historical sequence runs have distinct result/cache identities.
 | `SPLIT_SEED` | `2026` | Deterministic data split seed |
 | `SAMPLES_PER_LABEL` | `0` | `0` keeps all eligible flows |
 | `MIN_FLOW_PACKETS` | `5` | Minimum packets per selected flow |
-| `PCAP_FLOW_MODE` | `darkflow` | Native flow extraction for LEXNet/NetMamba+; NetMamba maps this to Scapy/CICFlowMeter |
+| `PCAP_BACKEND` | `darkflow` | DarkFlow native flows or Scapy flows for all models |
 | `INCLUDE_UDP` | `1` | Include UDP flows |
-| `PCAP_DEDUPLICATE` | `1` | Deduplicate source PCAPs |
+| `PCAP_DEDUPLICATE` | `0` | Opt-in source PCAP deduplication |
 | `LEXNET_TRAIN_STEPS` | `10000` | LEXNet source-training steps |
 | `NETMAMBA_EPOCHS` | `120` | NetMamba fine-tuning epochs |
 | `NETMAMBAPLUS_EPOCHS` | `120` | NetMamba+ fine-tuning epochs |
