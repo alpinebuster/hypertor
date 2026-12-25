@@ -17,7 +17,7 @@ def _validate_enabled(model_config, data_config, count):
     total = model_config.num_transformer_samples
     if n <= 0 or count <= 0:
         raise ValueError(
-            "Unlabeled auxiliary-context requires `num_labels > 0` and `unlabeled_samples_per_class > 0`"
+            "Unlabeled auxiliary-context requires `num_labels > 0` and a positive unlabeled budget"
         )
     if not data_config.balanced_batches:
         raise ValueError(
@@ -32,9 +32,9 @@ def _validate_enabled(model_config, data_config, count):
         # takes precedence in TaskGenerator.
         labeled = sum(int(value) for value in support_map.values())
     else:
-        labeled = total - n * count
+        labeled = total - count
         if labeled < n or labeled % n:
-            raise ValueError("Require `samples_transformer = N*(K+U)`, with `K >= 1`")
+            raise ValueError("Require `samples_transformer = N*K+U`, with `K >= 1`")
     if model_config.generator != "joint":
         raise ValueError(
             "This unlabeled auxiliary-context integration supports only `--layerwise_generator=joint`"
@@ -131,8 +131,8 @@ def build_batch_providers(
     if test_numpy_arr is None:
         test_numpy_arr = numpy_arr
     if not enabled:
-        train_cfg = dataclasses.replace(dataset_config, num_unlabeled_per_class=0)
-        test_cfg = dataclasses.replace(test_dataset_config, num_unlabeled_per_class=0)
+        train_cfg = dataclasses.replace(dataset_config, num_unlabeled_per_class=0, num_unlabeled_per_episode=0)
+        test_cfg = dataclasses.replace(test_dataset_config, num_unlabeled_per_class=0, num_unlabeled_per_episode=0)
         return (
             lambda: train_lib.make_dataset(numpy_arr, model_config, train_cfg),
             lambda: train_lib.make_dataset(test_numpy_arr, model_config, test_cfg),
@@ -151,12 +151,11 @@ def build_batch_providers(
             "Unlabeled auxiliary-context is for meta-training, not shared-feature pretraining"
         )
 
-    u_per_class = dataset_config.num_unlabeled_per_class
-    labeled_count = _validate_enabled(model_config, dataset_config, u_per_class)
     n = model_config.num_labels
-    count = n * u_per_class
-    train_cfg = dataclasses.replace(dataset_config, num_unlabeled_per_class=0)
-    test_cfg = dataclasses.replace(test_dataset_config, num_unlabeled_per_class=0)
+    count = dataset_config.auxiliary_count(n)
+    labeled_count = _validate_enabled(model_config, dataset_config, count)
+    train_cfg = dataclasses.replace(dataset_config, num_unlabeled_per_class=0, num_unlabeled_per_episode=0)
+    test_cfg = dataclasses.replace(test_dataset_config, num_unlabeled_per_class=0, num_unlabeled_per_episode=0)
     if not 0.0 <= validation_fraction < 1.0:
         raise ValueError("validation_fraction must be in [0, 1)")
 
@@ -233,9 +232,9 @@ def evaluation_provider(
             "Test-time unlabeled auxiliary flows are disabled; clear "
             "test_unlabeled_pcap_dir and test_unlabeled_pcap_label_map."
         )
-    u = cfg.num_unlabeled_per_class
+    u = cfg.auxiliary_count(model_config.num_labels)
     labeled = _validate_enabled(model_config, cfg, u)
-    cfg = dataclasses.replace(cfg, num_unlabeled_per_class=0)
+    cfg = dataclasses.replace(cfg, num_unlabeled_per_class=0, num_unlabeled_per_episode=0)
     labeled_cfg = dataclasses.replace(model_config, num_transformer_samples=labeled)
 
     def provider():

@@ -281,6 +281,11 @@ flags.DEFINE_integer(
     0,
     "Number of unlabeled samples per label in the training (or Transformer) batch.",
 )
+flags.DEFINE_integer(
+    "unlabeled_samples_per_episode",
+    0,
+    "Total number of external unlabeled context flows per episode. Mutually exclusive with unlabeled_samples_per_class.",
+)
 flags.DEFINE_float(
     "max_prob_remove_unlabeled",
     0.0,

@@ -187,7 +187,10 @@ def _pcap_min_test_flows():
         return 0
     n = int(FLAGS.num_labels)
     unlabeled = int(FLAGS.unlabeled_samples_per_class) if FLAGS.use_unlabeled else 0
-    labeled_support = int(FLAGS.samples_transformer) - n * unlabeled
+    total = int(FLAGS.unlabeled_samples_per_episode) if FLAGS.use_unlabeled else 0
+    if min(unlabeled, total) < 0 or (unlabeled and total):
+        raise ValueError("Specify one nonnegative unlabeled budget")
+    labeled_support = int(FLAGS.samples_transformer) - (total or n * unlabeled)
     if n < 1 or labeled_support < n or labeled_support % n:
         raise ValueError(
             "PCAP flow-disjoint episodes require an integral positive labeled "
@@ -223,6 +226,9 @@ def make_dataset_config(dataset_spec=""):
         augment_individually=FLAGS.augment_samples_individually,
         num_unlabeled_per_class=(
             FLAGS.unlabeled_samples_per_class if FLAGS.use_unlabeled else 0
+        ),
+        num_unlabeled_per_episode=(
+            FLAGS.unlabeled_samples_per_episode if FLAGS.use_unlabeled else 0
         ),
         num_samples_per_label=FLAGS.samples_per_label,
         pcap_options=pcap_flags.options(),
@@ -262,6 +268,9 @@ def make_test_dataset_config(dataset_spec=""):
         pcap_path=FLAGS.data_pcap_dir,
         num_unlabeled_per_class=(
             FLAGS.unlabeled_samples_per_class if FLAGS.use_unlabeled else 0
+        ),
+        num_unlabeled_per_episode=(
+            FLAGS.unlabeled_samples_per_episode if FLAGS.use_unlabeled else 0
         ),
         num_samples_per_label=FLAGS.samples_per_label,
         pcap_options=pcap_flags.options(),
@@ -404,7 +413,7 @@ def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
     """Plan using the cache's full-population counts (not held-out tensors)."""
     n = model_config.num_labels
     labeled_support = (
-        model_config.num_transformer_samples - n * train_cfg.num_unlabeled_per_class
+        model_config.num_transformer_samples - train_cfg.auxiliary_count(n)
     )
     if (
         n < 1
@@ -412,7 +421,7 @@ def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
         or not train_cfg.balanced_batches
         or not test_cfg.balanced_batches
         or train_cfg.dataset_name != test_cfg.dataset_name
-        or train_cfg.num_unlabeled_per_class != test_cfg.num_unlabeled_per_class
+        or train_cfg.auxiliary_count(n) != test_cfg.auxiliary_count(n)
         or labeled_support % n
         or model_config.num_cnn_samples % n
         or FLAGS.samples_cnn != FLAGS.eval_batch_size
@@ -595,7 +604,7 @@ def train(
         else:
             support = (
                 model_config.num_transformer_samples
-                - n * dataset_config.num_unlabeled_per_class
+                - dataset_config.auxiliary_count(n)
             )
             required = (support + n - 1) // n + (
                 model_config.num_cnn_samples + n - 1
@@ -679,8 +688,8 @@ def train(
             numpy_arr,
             model_config,
             dataset_config,
-            validation_dataset_config=test_dataset_config,
-            validation_numpy_arr=test_numpy_arr,
+            test_dataset_config=test_dataset_config,
+            test_numpy_arr=test_numpy_arr,
             enabled=FLAGS.use_unlabeled,
             train_path=FLAGS.data_unlabeled_pcap_dir,
             train_label_map=FLAGS.unlabeled_pcap_label_map,

@@ -1,6 +1,7 @@
 """Build paired NetMamba+ TEST arrays from a shared HyperTor raw-flow split.
 Run in HyperTor's Python environment; no fused Mamba imports.
-Every row is one original test Flow ID and its paired native byte/size/IAT views.
+Every row is one original Flow ID and its clean byte/size/IAT views.
+Raw packet metadata is retained for temporary support-only fine-tuning augmentation.
 """
 
 import argparse, contextlib, dataclasses, hashlib, json, logging, os, sys, tempfile
@@ -15,11 +16,11 @@ from scapy.all import IP, IPv6, TCP, UDP
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from hypertor.core.episode_capacity import required_test_flows
 from hypertor.core import pcap_cache as pc
+from hypertor.aug.tcp.netmambaplus import native_sequence
 from hypertor.core.episode_capacity import rebalance_split_counts
 
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
 L = 20
-MTU = 1500
 DIRECTION_INDEX = pc.FEATURE_INDEX["pkt_dir_seq"]
 PACKET_LENGTH_INDEX = pc.FEATURE_INDEX["pkt_len_seq"]
 NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
@@ -27,28 +28,6 @@ NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_len_seq",
     "pkt_usec_seq",
 )
-
-
-def native_sequence(lengths, iat, size_key):
-    """Equivalent to upstream process_bi_flow_data, including its clipped padding."""
-    lengths = np.asarray(lengths, dtype=np.float64)[:L]
-    iat = np.asarray(iat, dtype=np.float64)[:L]
-    if (
-        len(lengths) != len(iat)
-        or not len(iat)
-        or not np.isfinite(lengths).all()
-        or not np.isfinite(iat).all()
-        or (iat < 0).any()
-    ):
-        raise ValueError("invalid raw size/IAT")
-    shift = MTU if size_key == "signed_sizes" else 0
-    values = lengths if shift else np.abs(lengths)
-    # Upstream pads with PAD_ID (+MTU for signed sizes), then clips to MTU or 2*MTU.
-    size = np.full(L, MTU + shift, dtype=np.float32)
-    size[: len(values)] = np.clip(values + shift, 0, MTU + shift)
-    times = np.ones(L, dtype=np.float32)
-    times[: len(iat)] = 1.0 - 1.0 / (2.0 + iat)
-    return size, times
 
 
 def upstream_paths(root):
@@ -235,7 +214,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 9
+                meta.get("schema") != 10
                 or meta.get("input_features") != [
                     "native_packet_bytes",
                     "signed_packet_size_sequence"
@@ -280,6 +259,12 @@ def read_valid_cache(path, key, manifest, args, signature=None):
                 or protocols.dtype != np.uint8
                 or not np.isin(protocols, [0, 6, 17]).all()
             ):
+                return False
+            raw, headers = z["raw_sequence"], z["tcp_headers"]
+            if (raw.shape != (m, pc.LEN_FEATURES, L) or raw.dtype != np.float64
+                or not np.isfinite(raw).all() or headers.shape != (m, L)
+                or headers.dtype != np.uint8 or not np.isin(raw[:, 0], [-1, 0, 1]).all()
+                or not np.any(raw[:, 0] != 0, axis=1).all()):
                 return False
             if meta.get("support_augmented_samples") != 0:
                 return False
@@ -402,7 +387,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-clean-paired-v6-single-flow-contract",
+        "schema": "netmambaplus-hypertor-clean-paired-v7-raw-ft-sequence",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
@@ -482,6 +467,7 @@ def prepare(args):
             )
         labels, ids = expected_rows(manifest, pool)
         bs, ss, ts, avs, avt, protocols = [], [], [], [], [], []
+        raw_sequences, tcp_headers = [], []
         for c, refs in sorted(active.items()):
             for db, identity, _ in refs:
                 b, raw, iat, protocol = paired[Path(db)][int(identity)]
@@ -490,6 +476,13 @@ def prepare(args):
                     iat,
                     args.size_key,
                 )
+                raw_sequences.append(pc._fit(raw, L))
+                headers = pc._load_tcp_headers(Path(db), int(identity))
+                if len(headers) != raw.shape[1]:
+                    raise ValueError("Raw sequence and TCP headers are not aligned")
+                padded_headers = np.zeros(L, dtype=np.uint8)
+                padded_headers[:min(L, len(headers))] = headers[:L]
+                tcp_headers.append(padded_headers)
                 bs.append(b)
                 ss.append(s)
                 ts.append(t)
@@ -500,7 +493,7 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 9,
+            "schema": 10,
             "dataset": args.dataset,
             "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -575,6 +568,8 @@ def prepare(args):
                 bytes=np.stack(bs),
                 sizes=np.stack(ss),
                 intervals=np.stack(ts),
+                raw_sequence=np.stack(raw_sequences),
+                tcp_headers=np.stack(tcp_headers),
                 aug_sizes=np.stack(avs),
                 aug_intervals=np.stack(avt),
                 metadata=np.asarray(json.dumps(meta, allow_nan=False)),

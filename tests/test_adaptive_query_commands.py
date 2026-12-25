@@ -266,7 +266,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert matrix["protocol"]["augmentation_policy"] == {
         "scope": "outer_training_partition_only",
         "protocols": ["TCP"],
-        "views_per_selected_source_flow": 1,
+        "views_per_selected_source_flow": 2,
         "source_flow_rows_are_duplicated": False,
         "clean_vs_augmented_sampling_probability": 0.5,
         "validation_and_test_augmented": False,
@@ -288,6 +288,10 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
         "idle30p0_active120_udp1_dedup0_clean_support_query_val_v7_"
         "adaptivekq15_samples0/seed2026"
     )
+    plus = [row for row in matrix["records"] if row["model"] == "NetMambaPlus"]
+    assert len(plus) == 4
+    assert {row["aug"] for row in plus} == {"no_aug", "aug"}
+    assert all(row["status"] == "scheduled" and row["run_dir"] for row in plus)
     blocked = [
         row
         for row in matrix["records"]
@@ -545,8 +549,8 @@ def test_baseline_commands_use_full_selected_augmentation_and_budget():
     assert lexnet[lexnet.index("--aug-variants") + 1] == "2"
     assert lexnet[lexnet.index("--val-fraction") + 1] == "0.1"
     netmambaplus_env = commands["NetMambaPlus"][0]
-    assert netmambaplus_env["AUGS"] == "no_aug"
-    assert netmambaplus_env.get("AUG_VARIANTS", "0") == "0"
+    assert netmambaplus_env["AUGS"] == "no_aug aug"
+    assert commands["NetMambaPlus"][1][commands["NetMambaPlus"][1].index("--ft-aug-variants") + 1] == "2"
 
     ours_run = launcher.Run("sc", 5, args.seq_len, aug="SimAll", vp="off")
     ours = launcher.base_flags(args, {}, ours_run)
@@ -565,9 +569,10 @@ def test_single_operation_augmentation_disables_default_nagle_for_loss():
     assert "--no-nagle" in maml
     assert "--no-shift" in maml
     assert "--loss" in maml
+    assert {"--no-nagle", "--no-shift", "--loss"} <= set(commands["NetMambaPlus"][1])
     netmambaplus_env = commands["NetMambaPlus"][0]
-    assert netmambaplus_env["AUGS"] == "no_aug"
-    assert netmambaplus_env.get("AUG_VARIANTS", "0") == "0"
+    assert netmambaplus_env["AUGS"] == "no_aug aug"
+    assert commands["NetMambaPlus"][1][commands["NetMambaPlus"][1].index("--ft-aug-variants") + 1] == "2"
 
 
 def test_comparison_commands_use_method_native_feature_heights():
@@ -667,7 +672,7 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
         json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()
     ]
     jobs = [call for call in calls if "--k-shot" in call]
-    expected_jobs = 1 if model == "NetMamba" else (3 if model == "NetMambaPlus" else 2)
+    expected_jobs = 1 if model == "NetMamba" else (4 if model == "NetMambaPlus" else 2)
     assert len(jobs) == expected_jobs
     for job in jobs:
         if model == "NetMamba":
@@ -683,6 +688,10 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
     if model == "NetMambaPlus":
         preparations = [call for call in calls if "--print-cache-path" in call]
         assert len(preparations) == 2
+        ft_jobs = [call for call in calls if "--print-cache-path" not in call]
+        assert len(ft_jobs) == 2
+        assert sum("--tcp-aug" in call for call in ft_jobs) == 1
+        assert all(call[call.index("--aug-variants") + 1] == "0" for call in preparations)
         assert all(
             "--k-shot" in call
             and "--adaptive-query" in call
@@ -872,3 +881,18 @@ def test_adaptive_kq_uses_full_train_pool_when_no_inner_validation_split():
     assert full["q_query_by_class"] == {"0": 5}
     assert reserved["k_shot_by_class"] == {"0": 4}
     assert reserved["q_query_by_class"] == {"0": 1}
+
+
+def test_main_shot_subset_and_total_auxiliary_budget():
+    args = launcher.parser().parse_args([
+        "--datasets", "sc", "--tables", "main", "auxiliary",
+        "--comparison-shots", "10", "--gpu", "0",
+    ])
+    cells = launcher.plan(args)
+    assert {r.k for key, runs in cells.items() if key[0] == "main" for r in runs} == {10}
+    run = launcher.Run("sc", 5, 32, aux=launcher.AUX[2], u=3)
+    flags = launcher.base_flags(args, {}, run)
+    assert "--samples_transformer=38" in flags
+    assert "--unlabeled_samples_per_episode=3" in flags
+    assert "--max_prob_remove_unlabeled=0.7" in flags
+    assert "--push_start=10000" in flags

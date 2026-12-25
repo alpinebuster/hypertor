@@ -81,6 +81,12 @@ if [[ ! -f "$CHECKPOINT" ]]; then
   exit 1
 fi
 
+# A ZIP/checkout may contain only a Git LFS pointer, not model weights.
+if head -c 42 -- "$CHECKPOINT" | grep -aqxF "version https://git-lfs.github.com/spec/v1"; then
+    echo "Checkpoint is a Git LFS pointer, not weights: $CHECKPOINT; fetch the real checkpoint first." >&2
+    exit 1
+fi
+
 # These options define the shared dataset/split and must not be overridden
 # globally. Change their environment variables above instead
 for arg in "$@"; do

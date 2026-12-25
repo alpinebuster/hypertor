@@ -17,7 +17,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${CACHE_ROOT:=$DATA_ROOT}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
 : "${SHOTS:=5 10 20}"
-: "${AUGS:=no_aug}"
+: "${AUGS:=no_aug aug}"
 : "${SEEDS:=2026}"
 : "${HYPERTOR_PYTHON:=python}"
 : "${NETMAMBAPLUS_PYTHON:=${NETMAMBA_PYTHON:-python}}" # NETMAMBA_PYTHON remains a legacy alias.
@@ -68,6 +68,12 @@ source "$HERE/../_experiment_logging.sh"
 init_experiment_logging "$0" "$@"
 
 [[ -f "$CHECKPOINT" ]] || { echo "Checkpoint not found: $CHECKPOINT" >&2; exit 1; }
+# A ZIP/checkout may contain only a Git LFS pointer, not model weights.
+if head -c 42 -- "$CHECKPOINT" | grep -aqxF "version https://git-lfs.github.com/spec/v1"; then
+    echo "Checkpoint is a Git LFS pointer, not weights: $CHECKPOINT; fetch the real checkpoint first." >&2
+    exit 1
+fi
+
 [[ -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]] || { echo "Not a HyperTor checkout: $HYPERTOR_ROOT" >&2; exit 1; }
 [[ -f "$HERE/prepare_netmambaplus_tor.py" && -f "$HERE/netmambaplus_tor.py" ]] || { echo "NetMambaPlus launcher scripts are missing under: $HERE" >&2; exit 1; }
 [[ -f "$NETMAMBA_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBA_ROOT/src/util/loader_model.py" ]] || { echo "Not a NetMambaPlus checkout: $NETMAMBA_ROOT" >&2; exit 1; }
@@ -81,8 +87,7 @@ for arg in "$@"; do
 done
 for aug in $AUGS; do
     case "$aug" in
-        no_aug) ;;
-        aug) echo "NetMamba+ few-shot augmentation is disabled: its Support/Query pools are Validation/Test; no augmented views may enter either pool." >&2; exit 2 ;;
+        no_aug|aug) ;;
         *) echo "Unknown AUGS value: $aug" >&2; exit 2;;
     esac
 done
@@ -136,7 +141,7 @@ for dataset in $DATASETS; do
     # before preparing the paired cache. Reuse it across augmentation/seeds only.
     for shot in $SHOTS; do
         prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset/${shot}shot"
-        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=$PCAP_BACKEND fallback=scapy flow_mode=darkflow byte_backend=scapy augmentation=disabled python=$HYPERTOR_PYTHON"
+        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=$PCAP_BACKEND fallback=scapy flow_mode=darkflow byte_backend=scapy cache_augmentation=disabled python=$HYPERTOR_PYTHON"
         cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
             --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
             --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
@@ -164,6 +169,8 @@ for dataset in $DATASETS; do
         [[ -f "$cache" && "$cache" == *.npz ]] || { echo "Preparation did not return a valid .npz cache: $cache" >&2; exit 1; }
         echo "[PREPARE READY] dataset=$dataset shot=$shot cache=$cache"
         for aug in $AUGS; do
+            ft_aug_args=()
+            if [[ "$aug" == aug ]]; then ft_aug_args+=(--tcp-aug); fi
             for seed in $SEEDS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
                 run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBAPLUS_PYTHON" "$HERE/netmambaplus_tor.py" \
@@ -174,7 +181,7 @@ for dataset in $DATASETS; do
                     --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
                     --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 --device cuda:0 \
                     --output-dir "$output_dir" \
-                    "${adaptive_args[@]}" "$@"
+                    "${adaptive_args[@]}" "${ft_aug_args[@]}" "$@"
             done
         done
     done

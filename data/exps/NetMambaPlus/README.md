@@ -220,12 +220,19 @@ silence unrelated conflicts.
 ### One-command preparation, fine-tuning, and evaluation
 
 You do **not** need to run `prepare_netmambaplus_tor.py` manually before the
-experiment launcher. `run_netmambaplus_all.sh` automatically invokes it once
-per dataset, captures and validates the resulting paired `.npz` cache, and
-then passes that cache to `netmambaplus_tor.py` for every requested Shot/Aug/Seed
-combination. When `AUGS` includes `aug`, the preparer stores Support-only TCP
-views in that same cache; the `no_aug` arm ignores those views and Query remains
-clean. A validated cache hit is reused automatically.
+experiment launcher. `run_netmambaplus_all.sh` prepares clean paired `.npz`
+caches for the outer Train (adaptation validation) and Test pools per dataset
+and shot, then reuses them across Aug/Seed combinations. Schema 10 stores raw
+packet metadata, not augmented samples. When `AUGS` includes `aug`, the
+adapter generates temporary TCP size/IAT views only for the selected episode
+Support during fine-tuning, with the original bytes and labels unchanged.
+By default two views are generated per TCP Support flow and each optimizer
+step selects an augmented view with probability 0.5; `--ft-aug-variants` and
+`--aug-probability` configure these values. `--nagle`, `--shift`, and `--loss`
+(and their `--no-*` forms) select transformations. Validation and Test Query
+and clean Support accuracy use only original inputs. The `no_aug` arm never
+uses augmented views. Flow IDs and episode budgets are unchanged. A validated
+cache hit is reused automatically; old caches are rebuilt under a new key.
 
 From the HyperTor checkout root, for example:
 

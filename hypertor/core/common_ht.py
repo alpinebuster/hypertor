@@ -43,6 +43,8 @@ class DatasetConfig:
     num_samples_per_label: int = 0
     # Number of unlabeled samples in the training batch (per label)
     num_unlabeled_per_class: int = 0
+    # External auxiliary pool: total unknown tokens per episode (not per class).
+    num_unlabeled_per_episode: int = 0
 
     # Data augmentation
     smooth_probability: float = 0.5
@@ -66,6 +68,13 @@ class DatasetConfig:
     # Optional aligned augmented views [flows, variants, C, H, W]. Each Flow
     # remains one sampling unit; the episode sampler selects at most one view.
     augmented_views: Optional[dict] = None
+
+    def auxiliary_count(self, n_way: int) -> int:
+        if min(self.num_unlabeled_per_class, self.num_unlabeled_per_episode) < 0:
+            raise ValueError("Unlabeled budgets must be nonnegative")
+        if self.num_unlabeled_per_class and self.num_unlabeled_per_episode:
+            raise ValueError("Specify only one unlabeled budget")
+        return self.num_unlabeled_per_episode or n_way * self.num_unlabeled_per_class
 
 
 @dataclasses.dataclass
