@@ -73,14 +73,14 @@ def load_data(path, pool="test"):
             ]
         )
 
-        if meta.get("schema") != 10:
+        if meta.get("schema") != 11:
             raise ValueError("Outdated NetMamba+ cache; rerun prepare_netmambaplus_tor.py")
         raw, headers = z["raw_sequence"], z["tcp_headers"]
 
     validate_sequence_source(meta)
 
     if (
-        meta.get("schema") != 10
+        meta.get("schema") != 11
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -131,7 +131,7 @@ def load_data(path, pool="test"):
 
     m = len(y)
     if (
-        meta.get("schema") != 10
+        meta.get("schema") != 11
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -828,8 +828,8 @@ def main():
         raw[:, 1] = rng.integers(80, 300, (m, 20))
         raw[:, 2] = np.arange(20) * 1000
         raw[:, 8] = 1
-        from hypertor.aug.tcp.netmambaplus import native_sequence
-        encoded = [native_sequence(row[1], np.diff(row[2], prepend=row[2, 0]) / 1e6, "sizes") for row in raw]
+        from hypertor.aug.tcp.netmambaplus import native_sequence_from_raw
+        encoded = [native_sequence_from_raw(row, "sizes") for row in raw]
         data = {
             "raw_sequence": raw,
             "tcp_headers": np.full((m, 20), 40, dtype=np.uint8),
@@ -842,7 +842,7 @@ def main():
             "aug_intervals": np.empty((m, 0, 20), dtype="f"),
             "protocols": np.asarray([6] * m, dtype=np.uint8),
             "meta": {
-                "schema": 10,
+                "schema": 11,
                 "pool": "test",
                 "split_protocol": "synthetic_reference",
                 "aug_variants": 0,

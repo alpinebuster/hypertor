@@ -16,13 +16,11 @@ from scapy.all import IP, IPv6, TCP, UDP
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from hypertor.core.episode_capacity import required_test_flows
 from hypertor.core import pcap_cache as pc
-from hypertor.aug.tcp.netmambaplus import native_sequence
+from hypertor.aug.tcp.netmambaplus import native_sequence_from_raw
 from hypertor.core.episode_capacity import rebalance_split_counts
 
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
 L = 20
-DIRECTION_INDEX = pc.FEATURE_INDEX["pkt_dir_seq"]
-PACKET_LENGTH_INDEX = pc.FEATURE_INDEX["pkt_len_seq"]
 NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_dir_seq",
     "pkt_len_seq",
@@ -186,10 +184,8 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
     def paired(flow, expected, prefix, lengths, times):
         if expected.shape[1] < args.min_flow_packets:
             raise RuntimeError(f"Selected flow {flow.identity} has insufficient packets")
-        raw = pc._sequence_for_view(expected.copy())
-        elapsed = raw[pc.FEATURE_INDEX["pkt_usec_seq"]]
-        iat = np.diff(elapsed, prepend=elapsed[0]) / 1e6
-        return encode(prefix), raw, iat, int(flow.protocol)
+        # Keep the exact capture-order time row for FT; encode IAT separately.
+        return encode(prefix), expected.copy(), int(flow.protocol)
 
     return pc._replay_selected_flows(path, database, wanted_ids, paired)
 
@@ -214,7 +210,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 10
+                meta.get("schema") != 11
                 or meta.get("input_features") != [
                     "native_packet_bytes",
                     "signed_packet_size_sequence"
@@ -387,7 +383,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-clean-paired-v7-raw-ft-sequence",
+        "schema": "netmambaplus-hypertor-clean-paired-v8-original-ft-time",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
@@ -470,13 +466,10 @@ def prepare(args):
         raw_sequences, tcp_headers = [], []
         for c, refs in sorted(active.items()):
             for db, identity, _ in refs:
-                b, raw, iat, protocol = paired[Path(db)][int(identity)]
-                s, t = native_sequence(
-                    raw[DIRECTION_INDEX] * raw[PACKET_LENGTH_INDEX],
-                    iat,
-                    args.size_key,
-                )
-                raw_sequences.append(pc._fit(raw, L))
+                b, raw, protocol = paired[Path(db)][int(identity)]
+                raw_prefix = pc._fit(raw, L)
+                s, t = native_sequence_from_raw(raw_prefix, args.size_key)
+                raw_sequences.append(raw_prefix)
                 headers = pc._load_tcp_headers(Path(db), int(identity))
                 if len(headers) != raw.shape[1]:
                     raise ValueError("Raw sequence and TCP headers are not aligned")
@@ -493,7 +486,7 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 10,
+            "schema": 11,
             "dataset": args.dataset,
             "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -523,6 +516,8 @@ def prepare(args):
             "length_definition": length_definition,
             "sequence_source": sequence_source,
             "iat_unit": "seconds",
+            "raw_time_representation": "capture_order_relative_microseconds",
+            "iat_policy": "stable_chronological_difference_after_augmentation",
             "direction_definition": "First-observed bidirectional endpoint",
             "effective_capture_modes": capture_modes,
             "effective_parser_backends": sorted(

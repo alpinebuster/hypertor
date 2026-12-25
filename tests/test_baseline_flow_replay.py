@@ -284,7 +284,7 @@ def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
     )
     plus = load_functions(ADAPTERS[5], {"replay_test_flows"})
     netmamba = byte["_extract_selected_hypertor_bytes"](source, db, {0}, args, pc)[0]
-    b, raw, iat, proto = plus["replay_test_flows"](
+    b, raw, proto = plus["replay_test_flows"](
         source,
         db,
         {0},
@@ -295,7 +295,7 @@ def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
     np.testing.assert_array_equal(b, netmamba)
     np.testing.assert_array_equal(raw[1], [60, 60, 60])
     np.testing.assert_array_equal(raw[0], [1, -1, 1])
-    np.testing.assert_array_equal(iat, [0, 1, 2])
+    np.testing.assert_array_equal(pc.packet_iat_us(pc._sequence_for_view(raw)[2]) / 1e6, [0, 1, 2])
     assert proto == 6
 
 
@@ -433,10 +433,11 @@ def test_netmambaplus_uses_native_sequence_not_frame_measurements(monkeypatch):
     plus = load_functions(ADAPTERS[5], {"replay_test_flows"})
     result = plus["replay_test_flows"]("capture", "db", {7},
         SimpleNamespace(min_flow_packets=1, pcap_backend="darkflow"), pc, encode)[7]
-    b, sequence, iat, proto = result
+    b, sequence, proto = result
     assert b is encoded and proto == 6
     np.testing.assert_array_equal(raw, original)
-    np.testing.assert_array_equal(sequence[0:2], original[0:2])
-    np.testing.assert_array_equal(sequence[2], [0, 10, 10, 20])
-    np.testing.assert_allclose(iat, [0, 1e-5, 0, 1e-5])
-    np.testing.assert_array_equal(sequence[3:], original[3:])
+    np.testing.assert_array_equal(sequence, original)
+    chronological = pc._sequence_for_view(sequence)
+    np.testing.assert_array_equal(chronological[1], [80, 40, 60, 100])
+    np.testing.assert_array_equal(chronological[2], [0, 5, 15, 25])
+    np.testing.assert_allclose(pc.packet_iat_us(chronological[2]) / 1e6, [0, 5e-6, 1e-5, 1e-5])

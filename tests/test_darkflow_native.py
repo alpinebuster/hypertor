@@ -239,7 +239,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
         capture = json.loads(connection.execute("SELECT json FROM capture_stats").fetchone()[0])
         assert capture["flow_count"] == 1 and capture["accepted_packet_count"] == 3
     np.testing.assert_array_equal(pc._load_sequence(db, 1), raw)
-    np.testing.assert_array_equal(pc._sequence_for_view(raw)[2], [0, 0])
+    np.testing.assert_array_equal(pc._sequence_for_view(raw)[2], [0, 1])
     np.testing.assert_array_equal(raw[2], [0, -1])
 
     def encode(flow, sequence, prefix, lengths, times):
@@ -1011,3 +1011,24 @@ def test_default_30_second_idle_boundary_native_scapy(tmp_path, protocol):
             assert db.execute("SELECT id,packet_count,duration_ns,protocol FROM flow_stats ORDER BY id").fetchall() == [
                 (0, 3, 60_999_999_000, protocol), (3, 1, 0, protocol)
             ]
+
+
+def test_native_sequence_time_matches_original_frame_timestamps(tmp_path):
+    module = _native_module()
+    # Include a non-monotonic timestamp and nonzero sub-microsecond fractions.
+    offsets = [10_900, 30_100, 20_800, 70_900]
+    path = _pcap(tmp_path / 'raw-time.pcap', [(t, _tcp(flags=16)) for t in offsets])
+    flows, _ = _collect_native_flows(module.FlowReader(str(path)))
+    assert len(flows) == 1
+    flow = flows[0]
+    frames = module.FrameReader(str(path)).read_selected(list(range(4)))
+    stamps = [record[1] for record in frames]
+    assert stamps == [1_700_000_000_000_000_000 + t for t in offsets]
+    expected = np.asarray([t // 1000 - stamps[0] // 1000 for t in stamps])
+    np.testing.assert_array_equal(_flow_matrix(flow)[2], expected)
+    np.testing.assert_array_equal(expected, [0, 20, 10, 60])
+    options = pc.PcapOptions()
+    db = tmp_path / 'raw.sqlite3'
+    pc._extract_to_sqlite(path, db, options, _identity(path, options))
+    np.testing.assert_array_equal(pc._load_sequence(db, flow[0])[2], expected)
+    np.testing.assert_array_equal(pc.packet_iat_us(pc._sequence_for_view(_flow_matrix(flow))[2]), [0, 10, 10, 40])

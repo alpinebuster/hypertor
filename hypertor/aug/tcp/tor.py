@@ -6,6 +6,8 @@ from typing import Optional
 import numpy as np
 from absl import flags
 
+from hypertor.sequence_time import chronological_sequence
+
 # PyTorch is an optional project extra. TCP augmentation itself only needs
 # NumPy; keep deterministic Torch seeding when the extra is installed.
 try:
@@ -369,11 +371,9 @@ class TCPSequenceSimulator:
         # Cumulative microseconds must remain float64 until downstream IAT
         # differencing. Remove padding before any packet-level operations.
         _data = self._validate_sequence(seq, "augment_tcp_sequence").astype(np.float64)
+        _data, tcp_header_bytes = chronological_sequence(_data, tcp_header_bytes)
         present = _data[0] != 0
         if tcp_header_bytes is not None:
-            tcp_header_bytes = np.asarray(tcp_header_bytes)
-            if tcp_header_bytes.shape != (len(present),):
-                raise ValueError("TCP header metadata must align with packets")
             tcp_header_bytes = tcp_header_bytes[present]
         _data = _data[:, present]
         if not _data.shape[1]:

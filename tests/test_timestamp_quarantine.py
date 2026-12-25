@@ -1,4 +1,4 @@
-"""Extreme timestamp quarantine across PCAPs, flow instances and cache batches."""
+"""Extreme timestamp packet filtering and native cache integrity."""
 import dataclasses
 import json
 import struct
@@ -20,9 +20,9 @@ def test_timestamp_reference_is_independent_of_first_record_and_preserves_month_
     times = [OLD, NORMAL, NORMAL + NS, NORMAL + 34 * pc.TIMESTAMP_DAY_NS, FUTURE]
     day, first = pc._timestamp_reference(times)
     assert first == NORMAL
-    assert pc._trusted_packet_time(OLD, day, first, None) == (NORMAL, True)
-    assert pc._trusted_packet_time(FUTURE, day, first, NORMAL + NS) == (NORMAL + NS, True)
-    assert pc._trusted_packet_time(times[3], day, first, NORMAL) == (times[3], False)
+    assert pc._trusted_packet_time(OLD, day) == (OLD, True)
+    assert pc._trusted_packet_time(FUTURE, day) == (FUTURE, True)
+    assert pc._trusted_packet_time(times[3], day) == (times[3], False)
     assert pc._timestamp_reference([]) == (None, None)
     with pytest.raises(pc.PcapReadError, match="Ambiguous PCAP timestamp eras"):
         pc._timestamp_reference([OLD, NORMAL])
@@ -128,7 +128,7 @@ def _records():
     def packet(ns, **kw):
         return dataclasses.replace(pkt(0, **kw), time_ns=ns)
     # A has a bad leading SYN. B has a bad record after its prefix is full.
-    # C has a bad late tail after export; its new flow is quarantined. D is healthy.
+    # C has a bad late tail after export. D is healthy. Retain every good record.
     return [packet(OLD, port=10001, flags=2, seq=10),
             packet(NORMAL, port=10002, flags=2, seq=20),
             packet(NORMAL + NS, port=10001),
@@ -148,16 +148,14 @@ def _records():
             packet(NORMAL + 13*NS, port=10004)]
 
 
-@pytest.mark.parametrize("idle_timeout,expected", [(5, [(4,3), (8,2), (11,2), (16,1)]),
-                                                    (30, [(4,4), (8,2), (11,2)])])
-def test_scapy_quarantine_whole_instance_and_replay(tmp_path, monkeypatch, idle_timeout, expected):
+@pytest.mark.parametrize("idle_timeout,expected", [(5, [(1,3), (2,1), (4,3), (8,2), (11,2), (14,2), (16,1)]),
+                                                    (30, [(1,3), (2,1), (4,4), (8,2), (11,2), (14,2)])])
+def test_scapy_excludes_only_outlier_packets_and_replays(tmp_path, monkeypatch, idle_timeout, expected):
     records = _records()
     def decode(path, capture=None, *, with_native=False, **kwargs):
         reference, first = pc._timestamp_reference(r.time_ns for r in records)
-        clock = None
         for ordinal, original in enumerate(records):
-            ns, outlier = pc._trusted_packet_time(original.time_ns, reference, first, clock)
-            clock = ns if clock is None else max(clock, ns)
+            ns, outlier = pc._trusted_packet_time(original.time_ns, reference)
             pc._update_capture_stats(capture, original.time_ns, outlier=outlier)
             packet = dataclasses.replace(original, ordinal=ordinal, time_ns=ns, timestamp_outlier=outlier)
             native = SimpleNamespace(time=original.time_ns / NS)
@@ -176,9 +174,10 @@ def test_scapy_quarantine_whole_instance_and_replay(tmp_path, monkeypatch, idle_
         assert conn.execute('SELECT id FROM flows ORDER BY id').fetchall() == [(fid,) for fid, _ in expected]
         stats = json.loads(conn.execute('SELECT json FROM capture_stats').fetchone()[0])
     assert stats['timestamp_outlier_packet_count'] == 3
-    assert stats['timestamp_quarantined_flow_count'] == 3
-    assert stats['timestamp_quarantined_packet_count'] == 9
-    assert stats['accepted_packet_count'] == 8
+    assert stats['timestamp_quarantined_flow_count'] == 0
+    assert stats['timestamp_quarantined_packet_count'] == 0
+    assert stats['timestamp_excluded_transport_packet_count'] == 3
+    assert stats['accepted_packet_count'] == 14
     assert stats['discarded_continuation_packet_count'] == 0
     assert stats['decoded_transport_packet_count'] == 17
     assert stats['last_ns'] - stats['first_ns'] == 13*NS
@@ -221,7 +220,7 @@ def _write_real_capture(path):
     return _pcap(path, frames)
 
 
-def test_real_capture_quarantine(tmp_path):
+def test_real_capture_excludes_only_outlier_packets(tmp_path):
     pytest.importorskip('scapy.all')
     backend = 'scapy'
     source = _write_real_capture(tmp_path/'time.pcap')
@@ -229,9 +228,10 @@ def test_real_capture_quarantine(tmp_path):
     db = tmp_path/'raw.sqlite3'
     pc._extract_to_sqlite(source, db, options, _identity(source, options))
     with pc._read_db(db) as conn:
-        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,4),(8,2),(11,2)]
+        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(1,3),(2,1),(4,4),(8,2),(11,2),(14,2)]
         stats = json.loads(conn.execute('SELECT json FROM capture_stats').fetchone()[0])
-    assert stats['timestamp_quarantined_flow_count'] == 3
+    assert stats['timestamp_quarantined_flow_count'] == 0
+    assert stats['timestamp_excluded_transport_packet_count'] == 3
     assert stats['timestamp_outlier_packet_count'] == 3
 
 
@@ -263,7 +263,7 @@ def test_stream_allows_median_shift_without_classification_change():
 
 
 def test_rolled_back_native_reader_uses_raw_capture_clock(tmp_path):
-    # FLOW_API_VERSION=1 from the rolled-back source does not implement
+    # FLOW_API_VERSION=2 from the uploaded source does not implement
     # timestamp quarantine. Preserve its raw timestamps rather than asserting
     # a removed reader property or silently skipping the native integration.
     _native_module()
@@ -280,3 +280,41 @@ def test_rolled_back_native_reader_uses_raw_capture_clock(tmp_path):
     ]
     assert stats[:4] == (3, 3, OLD, NORMAL+NS)
     assert pc._raw_parse_options(options)['timestamp_policy'] == 'native-capture-clock-v1'
+
+
+def test_missing_valid_prefix_fails_without_guessing_reference():
+    from decimal import Decimal
+    records = [SimpleNamespace(time=None)] * pc.TIMESTAMP_REFERENCE_PACKETS
+    records.append(SimpleNamespace(time=Decimal(NORMAL) / NS))
+    with pytest.raises(pc.TimestampReferenceError, match='no valid timestamps in prefix'):
+        list(pc._buffered_timestamp_packets(records))
+
+
+def test_real_scapy_skips_malformed_time_and_outlier_rst(tmp_path):
+    pytest.importorskip('scapy.all')
+    path = tmp_path / 'bad-fraction.pcap'
+    frames = [(0, _tcp(flags=2)), (1000, _tcp(flags=16)),
+              (2000, _tcp(flags=4)), (3000, _tcp(flags=16)),
+              (4000, _tcp(flags=16)), (5000, _tcp(flags=4))]
+    _pcap(path, frames)
+    data = bytearray(path.read_bytes())
+    # Corrupt the third timestamp fraction, but leave its complete record intact.
+    third = 24 + sum(16 + len(frame) for _, frame in frames[:2])
+    struct.pack_into('<I', data, third + 4, 1_000_000_000)
+    # Also corrupt the fourth record's date by decades, not its record framing.
+    fourth = third + 16 + len(frames[2][1])
+    struct.pack_into('<I', data, fourth, 915_148_800)
+    path.write_bytes(data)
+    options = pc.PcapOptions(parser_backend='scapy')
+    db = tmp_path / 'raw.sqlite3'
+    pc._extract_to_sqlite(path, db, options, _identity(path, options))
+    with pc._read_db(db) as conn:
+        assert conn.execute('SELECT id,packet_count FROM flow_stats').fetchall() == [(0,4)]
+        stats = json.loads(conn.execute('SELECT json FROM capture_stats').fetchone()[0])
+    assert stats['packet_count'] == 6 and stats['accepted_packet_count'] == 4
+    assert stats['timestamp_invalid_packet_count'] == 1
+    assert stats['timestamp_excluded_transport_packet_count'] == 1
+    assert stats['timestamp_outlier_packet_count'] == 2
+    assert pc._load_sequence(db, 0)[2].tolist() == [0, 1, 4, 5]
+    actual = pc._replay_selected_flows(path, db, {0}, lambda f, raw, *_: raw[2].tolist())
+    assert actual == {0: [0, 1, 4, 5]}

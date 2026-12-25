@@ -49,15 +49,30 @@ replay uses Scapy directly; its model environment needs no binding.
   immediately before each update. End of capture exports remaining flows.
   Feature prefix truncation does not change membership, full packet count or
   observed flow duration.
-- The rolled-back native ABI 1 uses raw capture timestamps and has no native
-  timestamp-quarantine API. Scapy retains its existing extreme-timestamp
-  quarantine; the backend-specific timestamp policy is part of raw-cache
-  identity. Ordinary timestamp flow lifecycle parity does not imply identical
-  results for timestamp-corrupt captures.
+- Native flow ABI 2 uses raw capture timestamps; no timestamp-era filtering
+  is added to DarkFlow. Scapy excludes only extreme-time records before flow
+  membership and timeout processing. The existing reference is the median UTC
+  day of the first 4096 records (valid timestamps only), with a ±180-day window
+  and a majority/EOF consistency check. A complete classic-PCAP record with an
+  invalid microsecond/nanosecond fraction is skipped at its verified record
+  boundary. Truncated/structurally invalid records still use the safe prefix
+  policy. Ambiguous or unstable reference dates fail without publishing a cache.
+  The backend-specific policy is part of raw-cache identity; the backends need
+  not produce identical flows for timestamp-corrupt captures.
 - Direction follows the first observed endpoint, except that a first SYN-ACK identifies the responder and reverses orientation. The raw 15-plane matrix
   keeps IP packet length, signed relative integer microseconds, flags, TTL
-  and fragment indicators. Model views handle non-monotonic time consistently.
-  NetMamba+ must not overwrite the cached IP length or time with frame values.
+  and fragment indicators. `pkt_usec_seq[i]` is `floor(t_i_ns / 1000) -
+  floor(t_first_ns / 1000)`, not IAT. DarkFlow's native CSV and flow binding
+  export signed integer relative microseconds, even if capture order regresses.
+  Nanosecond fractions below a microsecond are not retained by this feature.
+  Raw SQLite and NetMamba+ FT caches preserve the source order/time. For derived
+  sequences only, stable chronological sorting moves all packet fields and TCP
+  headers together; the first retained arrival is the time origin. Equal-time
+  packets preserve record order. IAT is the first difference of these actual
+  timestamps after augmentation (float64, first IAT zero), before normalization
+  or conversion to seconds. Zero padding is excluded. NetMamba+ encodes the same
+  raw 20-packet prefix for clean evaluation and temporary support FT views;
+  its original byte modality is unchanged, including capture-record order.
 - Native DarkFlow extraction preserves native IDs, sequences and frame ordinal
   membership. NetMamba+ replays those ordinals using Scapy PcapReader directly;
   no DarkFlow FrameReader is needed. Scapy flow replay uses the
@@ -72,7 +87,7 @@ in HyperTor. A native tail-only truncation can preserve complete records.
 Raw cache publishing is atomic. Per-capture effective backend and failure
 reason are recorded in statistics and paired-view metadata.
 
-Raw schema version 17 and view version 20 invalidate prior caches. Both backend
+Raw schema version 18, view version 21 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
 choices and their effective per-capture provenance enter cache identity.
 Byte and paired feature cache identities include the raw version and flow mode.
 Experiment directory names also include the new `flowdarkflow` tag. Re-extract and
@@ -87,8 +102,12 @@ splits by PCAP. Compare raw, eligible and retained counts, packet counts,
 durations and per-capture fallback before attributing accuracy changes to
 flow extraction. The native cause histogram separates idle, active, reset/FIN and EOF;
 raw logs report total/accepted/rejected records. The legacy continuation-discard
-counter stays zero for the new contract. Scapy timestamp quarantine is accounted
-for separately.
+counter stays zero for the new contract. Scapy reports
+`timestamp_outlier_packet_count` (all flagged records),
+`timestamp_excluded_transport_packet_count` (decoded TCP/UDP records dropped
+before membership), and `timestamp_invalid_packet_count` (records with missing
+or invalid time that were never decoded/admitted). Legacy whole-flow quarantine
+counters are zero for Scapy. Healthy records of a flow remain eligible.
 Do not infer parser packet loss from a smaller flow count alone. A matching lifecycle does not imply identical decoder
 coverage for malformed captures or uncommon linktypes.
 
@@ -97,7 +116,9 @@ coverage for malformed captures or uncommon linktypes.
 ```sh
 PYTHONPATH=. pytest -q tests/test_cic_flow_partition.py tests/test_darkflow_native.py \
   tests/test_pcap_fallback_policy.py tests/test_pcap_cache.py \
-  tests/test_baseline_flow_replay.py tests/test_adaptive_query_commands.py
+  tests/test_baseline_flow_replay.py tests/test_adaptive_query_commands.py \
+  tests/test_timestamp_quarantine.py tests/test_feature_extraction_integrity.py \
+  tests/test_netmambaplus_ft_augmentation.py
 ```
 
 Real-PCAP tests require Scapy, and native parity tests require an installed

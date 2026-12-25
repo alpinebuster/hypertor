@@ -1,6 +1,7 @@
 """Native NetMamba+ sequence encoding and support-only TCP augmentation."""
 import numpy as np
 
+from hypertor.sequence_time import chronological_sequence, packet_iat_us
 from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
 
 L = 20
@@ -29,6 +30,12 @@ def native_sequence(lengths, iat, size_key):
     return size, times
 
 
+def native_sequence_from_raw(raw, size_key):
+    """Encode size and IAT from raw timestamps, not an already encoded IAT."""
+    seq, _ = chronological_sequence(raw)
+    seq = seq[:, seq[0] != 0]
+    return native_sequence(seq[0] * seq[1], packet_iat_us(seq[2]) / 1e6, size_key)
+
 
 def support_views(raw, headers, protocols, clean_sizes, clean_iat, size_key, args):
     """Produce temporary views of TCP supports only; never modify cached rows."""
@@ -42,8 +49,5 @@ def support_views(raw, headers, protocols, clean_sizes, clean_iat, size_key, arg
     for i in np.flatnonzero(protocols):
         for v in range(args.ft_aug_variants):
             seq = simulator.augment_tcp_sequence(raw[i], tcp_header_bytes=headers[i])
-            seq = seq[:, seq[0] != 0]
-            elapsed = seq[2]
-            iat = np.diff(elapsed, prepend=elapsed[0]) / 1e6
-            sizes[i, v], times[i, v] = native_sequence(seq[0] * seq[1], iat, size_key)
+            sizes[i, v], times[i, v] = native_sequence_from_raw(seq, size_key)
     return sizes, times

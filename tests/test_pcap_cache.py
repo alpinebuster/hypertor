@@ -98,9 +98,8 @@ def test_pkt_usec_seq_is_signed_relative_microseconds():
             ttl=64,
         )
 
-    # 0 us, +100 us, then an out-of-order packet (-20 us -> 0 IAT),
-    # followed by +30 us relative to the latest observed timestamp.
-    # The cumulative relative clock must not count the 20 us regression twice.
+    # Raw timestamps remain in capture order, including the -20 us regression.
+    # Chronological IAT is derived separately and never rewrites this row.
     timestamps = [
         1_000_000_000,
         1_000_100_000,
