@@ -133,7 +133,7 @@ def collect_targets(
     targets: dict[tuple[str, str], Target] = {}
 
     if results:
-        # All experiment launchers in this repository write under ROOT/results.
+        # Shared experiment launchers write under ROOT/results.
         _add_target(
             targets,
             root / "results",
@@ -182,6 +182,13 @@ def collect_targets(
                     reason=f"{model} local output",
                 )
 
+        # Supervised baselines also write results next to their source scripts.
+        _add_target(
+            targets,
+            exp_root / "supervised" / "results",
+            "results",
+            reason="supervised local output",
+        )
         # Optional explicit result root; the default ROOT/results is already added.
         if result_root != root / "results":
             _add_target(
@@ -445,7 +452,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Background command files created by run_experiments.py write one .pid per
     # job. Protect both result files and shared caches while those jobs are live.
-    pid_scan_roots = [root / "results"]
+    pid_scan_roots = [
+        root / "results",
+        root / "data" / "exps" / "supervised" / "results",
+    ]
     if args.result_root is not None:
         pid_scan_roots.append(args.result_root)
     active_pids = find_active_pid_files(pid_scan_roots)
