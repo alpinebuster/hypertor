@@ -336,7 +336,8 @@ flags.DEFINE_string(
     "gpus",
     "all",
     "Comma-separated list of visible GPU ids, e.g. '0', '0,1' or 'all'. "
-    "If None or all, use all available GPUs. If set to `-1`, no GPUs are made available.",
+    "If None or all, use all available GPUs. If set to `-1`, no GPUs are made available. "
+    "If set to `visible`, preserve the inherited CUDA_VISIBLE_DEVICES mask.",
 )
 flags.DEFINE_bool(
     "use_ddp",

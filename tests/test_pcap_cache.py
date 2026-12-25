@@ -623,9 +623,10 @@ def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
     result = load(config)[1]
     assert result.shape == (2, 1, 3, 30)
     np.testing.assert_array_equal(result[0, 0, 0, :4], [1, -1, 1, -1])
-    np.testing.assert_allclose(
-        result[0, 0, 2, :4], np.log1p([0, 1000, 2000, 3000]) / np.log1p(1e6)
-    )
+    # The model view stores per-packet IAT, not cumulative elapsed time.
+    expected_iat = np.log1p([0, 1000, 1000, 1000]) / np.log1p(1e6)
+    for flow in result:
+        np.testing.assert_allclose(flow[0, 2, :4], expected_iat)
 
 
 def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):

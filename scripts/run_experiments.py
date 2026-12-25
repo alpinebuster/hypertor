@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
-import fcntl
 import hashlib
 import json
 import logging
@@ -235,27 +234,63 @@ def resolve_hypertor_python(override=None):
     return os.path.abspath(sys.executable)
 
 
+def valid_gpu_id(value):
+    return value.isdigit() or value.startswith(("GPU-", "MIG-"))
+
+
+def detect_gpus():
+    """Return CUDA selectors, preserving an inherited visibility mask."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is not None:
+        # CUDA stops enumerating at the first invalid/negative selector.
+        devices = []
+        for part in visible.split(","):
+            device = part.strip()
+            if not valid_gpu_id(device) or device in devices:
+                break
+            devices.append(device)
+        return devices
+
+    # The launcher can run outside the model's Python environment, so do
+    # not require PyTorch just to generate a command file.
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader,nounits"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        indices = result.stdout.split()
+        if indices and all(index.isdigit() for index in indices):
+            # CUDA ordinals need not match nvidia-smi's device ordering.
+            return [str(index) for index in range(len(indices))]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        import torch
+
+        return [str(index) for index in range(torch.cuda.device_count())]
+    except (ImportError, OSError, RuntimeError):
+        return []
+
+
 def gpu_pool(args):
-    """Return the physical GPU IDs used for round-robin command allocation."""
+    """Return the selected CUDA device IDs for round-robin allocation."""
     if args.gpu == "-1":
         return ["-1"]
-    raw = args.gpus if args.gpus else [args.gpu]
+    raw = args.gpus or ([args.gpu] if args.gpu is not None else detect_gpus())
     values = [part.strip() for item in raw for part in str(item).split(",")]
-    if not values or any(not value.isdigit() for value in values):
-        raise ValueError("--gpus must contain nonnegative CUDA device indices")
+    if not values:
+        raise ValueError(
+            "No CUDA devices detected; use --gpu -1 for CPU or "
+            "--gpus to plan for another machine"
+        )
+    if any(not valid_gpu_id(value) for value in values):
+        raise ValueError("--gpus must contain CUDA indices or GPU/MIG UUIDs")
     if len(values) != len(set(values)):
-        raise ValueError("--gpus must not contain duplicate device indices")
+        raise ValueError("--gpus must not contain duplicate device IDs")
     return values
-
-
-def gpu_lock_path(args, device):
-    """Return a per-user lock shared by all generated batches for a GPU."""
-    if device is None or str(device) == "-1":
-        return None
-    cache_home = Path(
-        os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
-    ).expanduser()
-    return cache_home / "hypertor" / "gpu_locks" / f"gpu_{device}.lock"
 
 
 def command_gpu_plan(args, cells):
@@ -353,7 +388,7 @@ def comparison_commands(args, cfg):
                 ),
                 "SEEDS": " ".join(map(str, args.seeds)),
                 "AUGS": "no_aug" if model == "NetMamba" else "no_aug aug",
-                "CUDA_VISIBLE_DEVICES": args.gpu if args.gpu != "-1" else "",
+                "CUDA_VISIBLE_DEVICES": args.gpu or "0",
                 "PYTHON": hypertor_python,
                 "SAMPLES_PER_LABEL": str(args.samples_per_label),
                 "Q_QUERY": str(args.q),
@@ -514,7 +549,7 @@ def supervised_commands(args, cfg, dataset):
             "PCAP_DEDUPLICATE": "1",
             "RECURSIVE": str(int(args.recursive)),
             "FINGERPRINT": "stat",
-            "CUDA_VISIBLE_DEVICES": args.gpu if args.gpu != "-1" else "",
+            "CUDA_VISIBLE_DEVICES": args.gpu or "0",
             "LEXNET_DEVICE": "cpu" if args.gpu == "-1" else "cuda:0",
         }
         command = ["bash", str(ROOT / "data/exps/supervised/run_supervised_all.sh")]
@@ -522,7 +557,7 @@ def supervised_commands(args, cfg, dataset):
 
 
 def _invocation_for_dataset(
-    argv, dataset, table, *, python=None, gpu=None, gpu_lock_file=None
+    argv, dataset, table, *, python=None, gpu=None
 ):
     """Keep launcher flags, selecting exactly one dataset, table and GPU."""
     rewritten = []
@@ -533,7 +568,7 @@ def _invocation_for_dataset(
         if value in ("--dry-run", "--include-supervised"):
             index += 1
             continue
-        if option in ("--datasets", "--tables", "--gpus", "--gpu-lock-file") or (
+        if option in ("--datasets", "--tables", "--gpus") or (
             option == "--gpu" and gpu is not None
         ) or (option == "--python" and python is not None):
             index += 1
@@ -549,8 +584,6 @@ def _invocation_for_dataset(
     rewritten.extend(("--tables", table, "--datasets", dataset))
     if gpu is not None:
         rewritten.extend(("--gpu", str(gpu)))
-    if gpu_lock_file is not None:
-        rewritten.extend(("--gpu-lock-file", str(gpu_lock_file)))
     if python is not None:
         rewritten.extend(("--python", str(python)))
     if "--adaptive-query" not in rewritten and "--no-adaptive-query" not in rewritten:
@@ -773,7 +806,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             "# Check the per-job .log and .pid files under LOG_DIR.",
             "# Partial CSV/TeX reports are isolated under LOG_DIR/reports/.",
             "# GPU IDs are allocated round-robin across all generated dataset files.",
-            "# Commands sharing a physical GPU wait on a common flock; at most one GPU job runs per device.",
+            "# CUDA_VISIBLE_DEVICES selects one GPU per command; jobs on the same GPU run concurrently.",
             f"# HyperTor/LEXNet Poetry interpreter: {args.python}",
             f"# NetMamba pyenv interpreter: {pyenv_python('netmamba')}",
             f"# NetMambaPlus pyenv interpreter: {pyenv_python('netmambaplus')}",
@@ -783,11 +816,6 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             "",
             "# Ablation experiments (with manifests and collection)",
         ]
-        lock_devices = gpu_pool(args)
-        if lock_devices != ["-1"]:
-            lock_root = gpu_lock_path(args, lock_devices[0]).parent
-            lines.append(f"mkdir -p {shlex.quote(str(lock_root))}")
-
         # Some manuscript tables are defined only for SC or SafeSurf2025.
         # Do not start commands that would fail with an empty experiment plan.
         available = {
@@ -797,15 +825,16 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
         }
         for table in dict.fromkeys(args.tables):
             assigned_gpu = gpu_assignments.get(("ablation", dataset, table), args.gpu)
-            lock_file = gpu_lock_path(args, assigned_gpu)
             ablation_command = _invocation_for_dataset(
                 argv,
                 dataset,
                 table,
                 python=args.python,
                 gpu=assigned_gpu,
-                gpu_lock_file=lock_file,
             )
+            ablation_command = [
+                "env", f"CUDA_VISIBLE_DEVICES={assigned_gpu}", *ablation_command
+            ]
             if not any(
                 value == "--pcap-flow-mode" or value.startswith("--pcap-flow-mode=")
                 for value in argv
@@ -827,29 +856,12 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             env = dict(env)
             assigned_gpu = gpu_assignments.get(("baseline", dataset, model))
             env["CUDA_VISIBLE_DEVICES"] = (
-                assigned_gpu if assigned_gpu is not None and assigned_gpu != "-1" else ""
+                assigned_gpu if assigned_gpu is not None else "-1"
             )
-            lock_file = gpu_lock_path(args, assigned_gpu)
-            if lock_file is not None:
-                env["GPU_LOCK_FILE"] = str(lock_file)
-            # Use env(1) so nohup receives a real executable; shell assignment
-            # prefixes cannot be placed directly after nohup.
+            # Use env(1) so nohup receives a real executable.
             env_command = [
-                "env",
-                *(f"{name}={value}" for name, value in env.items()),
+                "env", *(f"{name}={value}" for name, value in env.items()), *cmd
             ]
-            if lock_file is not None:
-                env_command.extend(
-                    [
-                        "bash",
-                        "-c",
-                        'flock -x "$GPU_LOCK_FILE" "$@"',
-                        "gpu-lock",
-                        *cmd,
-                    ]
-                )
-            else:
-                env_command.extend(cmd)
             if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
                 lines.append(
                     f"# {model} requires CUDA and is disabled in this CPU plan."
@@ -865,7 +877,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
                 assigned_gpu = gpu_assignments.get(("supervised", dataset, method))
                 env = dict(env)
                 env["CUDA_VISIBLE_DEVICES"] = (
-                    assigned_gpu if assigned_gpu is not None and assigned_gpu != "-1" else ""
+                    assigned_gpu if assigned_gpu is not None else "-1"
                 )
                 if assigned_gpu is None:
                     lines.append(
@@ -874,25 +886,9 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
                     lines.append("# " + shlex.join(["nohup", "env", *(f"{k}={v}" for k, v in env.items()), *cmd]))
                     lines.append("")
                     continue
-                lock_file = gpu_lock_path(args, assigned_gpu)
-                if lock_file is not None:
-                    env["GPU_LOCK_FILE"] = str(lock_file)
                 env_command = [
-                    "env",
-                    *(f"{name}={value}" for name, value in env.items()),
+                    "env", *(f"{name}={value}" for name, value in env.items()), *cmd
                 ]
-                if lock_file is not None:
-                    env_command.extend(
-                        [
-                            "bash",
-                            "-c",
-                            'flock -x "$GPU_LOCK_FILE" "$@"',
-                            "gpu-lock",
-                            *cmd,
-                        ]
-                    )
-                else:
-                    env_command.extend(cmd)
                 _append_background_job(lines, f"supervised_{method}", env_command)
 
         lines.extend(
@@ -1702,7 +1698,8 @@ def base_flags(args, config, run):
         f"--profile_episodes={args.profile_episodes}",
         f"--profile_warmup={args.profile_warmup}",
         "--use_ddp=false",
-        f"--gpus={args.gpu}",
+        # Keep GPU placement out of checkpoint identity; execute() sets the mask.
+        "--gpus=visible",
         boolean("require_cuda", args.gpu != "-1"),
     ]
     if run.u > 0:
@@ -1811,7 +1808,7 @@ def _execute_locked(args, cfg, run, spec):
     env = dict(
         os.environ,
         PYTHONUNBUFFERED="1",
-        CUDA_VISIBLE_DEVICES=args.gpu if args.gpu != "-1" else "",
+        CUDA_VISIBLE_DEVICES=args.gpu or "0",
     )
     commands_path = write_run_commands(out, train, evaluate, env)
     metadata = {
@@ -2160,21 +2157,19 @@ def parser():
             "for this checkout, then the current interpreter if Poetry is unavailable."
         ),
     )
-    p.add_argument("--gpu", default="0", help="One CUDA device; -1 for CPU smoke runs")
     p.add_argument(
-        "--gpu-lock-file",
-        type=Path,
+        "--gpu",
         default=None,
-        help=argparse.SUPPRESS,
+        help="One CUDA index or UUID; -1 for CPU. Defaults to automatic GPU detection.",
     )
     p.add_argument(
         "--gpus",
         nargs="+",
         default=None,
         help=(
-            "Physical GPU IDs for dry-run command generation, allocated round-robin "
+            "Explicit CUDA IDs for dry-run command generation, allocated round-robin "
             "across all dataset/table/baseline processes (e.g. --gpus 0 1). "
-            "Overrides the single --gpu value in generated scripts."
+            "Defaults to all detected/visible GPUs; direct runs use the first device."
         ),
     )
     p.add_argument(
@@ -2290,20 +2285,14 @@ def parser():
 def main():
     p = parser()
     args = p.parse_args()
-    if args.gpu != "-1" and not args.gpu.isdigit():
-        p.error("Use a single GPU index or -1")
+    if args.gpu is not None and args.gpu != "-1" and not valid_gpu_id(args.gpu):
+        p.error("Use a single CUDA index, GPU/MIG UUID or -1")
     if args.gpu == "-1" and args.gpus:
         p.error("Use --gpu -1 for CPU runs; do not combine it with --gpus")
-    if args.gpu == "-1" and args.gpu_lock_file is not None:
-        p.error("--gpu-lock-file is only valid for CUDA runs")
     if args.gpus and not (args.dry_run or args.collect_only):
         p.error("--gpus is for --dry-run command allocation; direct runs use --gpu")
     if args.include_supervised and not args.dry_run:
         p.error("--include-supervised is a dry-run command-generation option")
-    try:
-        gpu_pool(args)
-    except ValueError as exc:
-        p.error(str(exc))
     if not args.adaptive_query:
         p.error(
             "These experiments require adaptive K/Q. Do not use --no-adaptive-query."
@@ -2342,6 +2331,17 @@ def main():
     for name in ("data_root", "cache_root", "result_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
 
+    try:
+        if args.collect_only and args.gpu is None and not args.gpus:
+            # Collection needs no CUDA hardware; GPU identity is not a run flag.
+            args.gpu = "0"
+        devices = gpu_pool(args)
+    except ValueError as exc:
+        p.error(str(exc))
+    args.gpu = devices[0]
+    # Resolve once so command scripts and the experiment matrix agree.
+    args.gpus = devices if args.dry_run and devices != ["-1"] else None
+
     args.python = resolve_hypertor_python(args.python)
 
     if args.report_root is not None:
@@ -2362,6 +2362,8 @@ def main():
 
         print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
         print(f"[LOG] command plan/log: {log_context[3]}", flush=True)
+        if not args.collect_only:
+            print(f"[GPU] selected devices: {','.join(gpu_pool(args))}", flush=True)
         if args.dry_run:
             command_files = save_dry_run_commands(
                 log_context[3], args, cfg, jobs, sys.argv[1:]
@@ -2383,22 +2385,11 @@ def main():
                 print(f"[DRY-RUN] dataset commands: {command_file}", flush=True)
             return
 
-        gpu_lock_handle = None
         try:
-            if args.gpu_lock_file is not None and not args.collect_only:
-                lock_path = args.gpu_lock_file.expanduser()
-                lock_path.parent.mkdir(parents=True, exist_ok=True)
-                gpu_lock_handle = lock_path.open("a")
-                print(f"[GPU QUEUE] waiting for {lock_path}", flush=True)
-                fcntl.flock(gpu_lock_handle.fileno(), fcntl.LOCK_EX)
-                print(f"[GPU QUEUE] acquired {lock_path}", flush=True)
             if not args.collect_only:
                 for run, spec in jobs.items():
                     execute(args, cfg, run, spec)
         finally:
-            if gpu_lock_handle is not None:
-                fcntl.flock(gpu_lock_handle.fileno(), fcntl.LOCK_UN)
-                gpu_lock_handle.close()
             collect(args, cells, jobs)
     finally:
         stop_batch_logging(log_context)
@@ -2409,7 +2400,6 @@ if __name__ == "__main__":
         --tables main tcpaug vp vp_context seqlen component cost efficiency auxiliary \
         --datasets cicdarknet tcub safesurf2025 sc \
         --comparison-shots 5 10 20 \
-        --gpu 1 \
         --q 15 \
         --adaptive-query \
         --dry-run

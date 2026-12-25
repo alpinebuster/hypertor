@@ -497,7 +497,7 @@ def main(argv):
     gpus: str = FLAGS.gpus
     if gpus is None or gpus == "all":
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-    else:
+    elif gpus != "visible":
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
     if FLAGS.require_cuda and not torch.cuda.is_available():
         raise RuntimeError(

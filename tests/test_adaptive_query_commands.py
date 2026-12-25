@@ -158,6 +158,7 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         ]
         assert len(ablation_lines) == 1
         assert "--gpu 1" in ablation_lines[0]
+        assert "CUDA_VISIBLE_DEVICES=1" in ablation_lines[0]
         assert "--adaptive-query" in ablation_lines[0]
         assert "--pcap-flow-mode darkflow" in ablation_lines[0]
         comparison_lines = [line for line in launch_lines if "bash " in line]
@@ -176,13 +177,18 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         assert str(command_file) in manifest_text
 
 
-def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
+@pytest.mark.parametrize("auto", [False, True])
+def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
+    tmp_path, monkeypatch, auto
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5" if auto else "0,1")
+    devices = ("2", "5") if auto else ("0", "1")
     subprocess.run(
         [
             sys.executable,
             str(launcher.ROOT / "scripts/run_experiments.py"),
             "--dry-run",
-            "--gpus", "0", "1",
+            *([] if auto else ["--gpus", *devices]),
             "--include-supervised",
             "--datasets", "sc",
             "--tables", "tcpaug",
@@ -201,9 +207,9 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
     assert len(launches) == 1 + len(launcher.COMPARISON_LAUNCHERS) + 3
 
     ablation = next(line for line in launches if "scripts/run_experiments.py" in line)
-    assert "--gpu 0" in ablation
+    assert f"--gpu {devices[0]}" in ablation
     assert "--adaptive-query" in ablation
-    assert "--gpu-lock-file" in ablation and "gpu_0.lock" in ablation
+    assert f"CUDA_VISIBLE_DEVICES={devices[0]}" in ablation
 
     comparison = [line for line in launches if "data/exps/supervised/" not in line and "bash " in line]
     supervised = [line for line in launches if "data/exps/supervised/" in line]
@@ -211,14 +217,16 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
     assert len(supervised) == 3
     gpu_counts = {
         gpu: sum(
-            f"CUDA_VISIBLE_DEVICES={gpu}" in line
-            or ("scripts/run_experiments.py" in line and f"--gpu {gpu}" in line)
+            f"CUDA_VISIBLE_DEVICES={gpu}" in shlex.split(line)
             for line in launches
         )
-        for gpu in ("0", "1")
+        for gpu in devices
     }
-    assert gpu_counts == {"0": 5, "1": 5}
-    assert all("GPU_LOCK_FILE=" in line and "flock -x" in line for line in comparison + supervised)
+    assert gpu_counts == dict.fromkeys(devices, 5)
+    assert all(
+        token not in command_file.read_text()
+        for token in ("GPU_LOCK_FILE", "flock", "--gpu-lock-file", "gpu_locks")
+    )
     plus_fewshot = next(line for line in comparison if "run_netmambaplus_all.sh" in line)
     assert "HYPERTOR_PYTHON=/poetry/env/bin/python" in plus_fewshot
     assert "NETMAMBAPLUS_PYTHON=" in plus_fewshot
@@ -230,7 +238,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
     # dataset; individual jobs are background commands within that file.
     table_command = ablation
     assert "--datasets sc" in table_command and "--tables tcpaug" in table_command
-    assert "--adaptive-query" in table_command and "--gpu-lock-file" in table_command
+    assert "--adaptive-query" in table_command
 
     assert not (tmp_path / "runs").exists()
 
@@ -239,6 +247,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
     matrix_paths = list(log_root.glob("*.experiment_matrix.json"))
     assert len(matrix_paths) == 1
     matrix = json.loads(matrix_paths[0].read_text())
+    assert matrix["protocol"]["gpu_pool"] == list(devices)
     assert matrix["protocol"]["pcap_backend"] == "darkflow"
     assert matrix["protocol"]["pcap_flow_mode"] == "darkflow"
     assert matrix["protocol"]["comparison_pcap_policies"]["NetMamba"] == {
@@ -270,6 +279,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(tmp_path):
         and row["aug"] == "no_aug"
         and row["seed"] == 2026
     )
+    assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
         "sc/5shot/no_aug/samples0_train0p8_split2026_flowdarkflow_"
         "idle240p0_udp1_dedup1_clean_support_query_val_v6_"
@@ -335,7 +345,8 @@ def test_dry_run_splits_every_table_and_isolates_reports(tmp_path):
                 continue
             active = line.startswith("nohup ")
             command = shlex.split(line.removeprefix("# ").split(' > ', 1)[0])
-            args = launcher.parser().parse_args(command[3:])
+            assert command[1:3] == ["env", "CUDA_VISIBLE_DEVICES=1"]
+            args = launcher.parser().parse_args(command[5:])
             assert len(args.tables) == 1 and args.datasets == [dataset]
             table = args.tables[0]
             represented.append(table)
@@ -350,7 +361,7 @@ def test_dry_run_splits_every_table_and_isolates_reports(tmp_path):
                 assert f'"$LOG_DIR/ablation_{table}.pid"' in text
         assert represented == list(launcher.TABLES)
         assert launched == expected[dataset]
-        assert sum(line.startswith("nohup env ") for line in text.splitlines()) == len(launcher.COMPARISON_LAUNCHERS)
+        assert sum(line.startswith("nohup env ") and " bash " in line for line in text.splitlines()) == len(launcher.COMPARISON_LAUNCHERS)
     assert not (tmp_path / "runs").exists()
     (manifest,) = [path for path in (tmp_path / "_logs").glob("*.commands.txt")
                    if not any(path.name.endswith(f"_{d}.commands.txt") for d in launcher.DATASETS)]
@@ -714,7 +725,7 @@ def test_supervised_python_environments_are_method_specific():
     )
 
 
-def test_gpu_allocation_is_global_round_robin_and_uses_shared_locks():
+def test_gpu_allocation_is_global_round_robin():
     args = launcher.parser().parse_args(
         [
             "--dry-run",
@@ -730,7 +741,62 @@ def test_gpu_allocation_is_global_round_robin_and_uses_shared_locks():
     assert gpu_plan[("baseline", "cicdarknet", "ProtoNet")] == "1"
     assert gpu_plan[("ablation", "tcub", "main")] == "0"
     assert gpu_plan[("ablation", "tcub", "tcpaug")] == "1"
-    assert launcher.gpu_lock_path(args, "0") != launcher.gpu_lock_path(args, "1")
+    assert list(gpu_plan.values()).count("0") == 8
+    assert list(gpu_plan.values()).count("1") == 8
+
+
+def test_auto_gpu_detection_and_six_command_distribution(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def fake_smi(command, **kwargs):
+        assert command[0] == "nvidia-smi"
+        return SimpleNamespace(stdout="0\n1\n")
+
+    monkeypatch.setattr(launcher.subprocess, "run", fake_smi)
+    args = launcher.parser().parse_args(["--dry-run", "--datasets", "sc"])
+    assignments = launcher.command_gpu_plan(args, {})
+    assert list(assignments.values()) == ["0", "1"] * 3
+    args.tables = ["main"]
+    assignments = launcher.command_gpu_plan(args, launcher.plan(args))
+    assert list(assignments.values()).count("0") == 4
+    assert list(assignments.values()).count("1") == 3
+
+
+@pytest.mark.parametrize(
+    "mask,expected",
+    [
+        ("5,2", ["5", "2"]),
+        ("GPU-abc,GPU-def", ["GPU-abc", "GPU-def"]),
+        ("", []),
+        ("-1", []),
+        ("2,-1,5", ["2"]),
+    ],
+)
+def test_gpu_detection_respects_visibility_mask(monkeypatch, mask, expected):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    assert launcher.detect_gpus() == expected
+    args = launcher.parser().parse_args(["--dry-run"])
+    if expected:
+        assert launcher.gpu_pool(args) == expected
+    else:
+        with pytest.raises(ValueError, match="No CUDA devices detected"):
+            launcher.gpu_pool(args)
+        args.gpu = "-1"
+        assert launcher.gpu_pool(args) == ["-1"]
+
+
+def test_gpu_assignment_does_not_change_run_identity():
+    args = launcher.parser().parse_args(["--datasets", "sc", "--gpu", "0"])
+    run = launcher.Run("sc", 5, 32)
+    first = launcher.job(args, {}, run, "test")
+    args.gpu = "5"
+    second = launcher.job(args, {}, run, "test")
+    assert first == second
+    assert "--gpus=visible" in first[2] and "--gpus=visible" in first[3]
+    args.gpu = "-1"
+    cpu = launcher.job(args, {}, run, "test")
+    assert cpu[0] != first[0]
+    assert "--require_cuda=false" in cpu[2]
 
 
 def test_adaptive_query_preserves_outer_train_test_ratio():
