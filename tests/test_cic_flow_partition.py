@@ -58,7 +58,7 @@ def extract(tmp_path, monkeypatch, packets, **kwargs):
             yield packet
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
-    # Exercise the production defaults, not test-only timeout/protocol overrides.
+    # Exercise production defaults unless a test explicitly overrides the policy.
     options = pc.PcapOptions(parser_backend="scapy", **kwargs)
     pc._extract_to_sqlite(source, output, options, {"stat": pc._stat(source)})
     with pc._read_db(output) as db:
@@ -243,7 +243,7 @@ def test_same_tcp_tuple_idle_gap_not_new_handshake(tmp_path, monkeypatch):
     packets = [pkt(0, flags=2, seq=10), pkt(1, flags=16), pkt(7, flags=16),
                pkt(8, flags=2, seq=10), pkt(9, flags=2, seq=20),
                pkt(10, flags=16), pkt(11, port=10001)]
-    _, rows, capture = extract(tmp_path, monkeypatch, packets)
+    _, rows, capture = extract(tmp_path, monkeypatch, packets, idle_timeout=5)
     assert rows == [(2, NS, 6, 2), (4, 3*NS, 6, 4), (1, 0, 6, 1)]
     assert capture.get("discarded_continuation_packet_count", 0) == 0
 
@@ -251,7 +251,7 @@ def test_same_tcp_tuple_idle_gap_not_new_handshake(tmp_path, monkeypatch):
 def test_udp_timeout_tail_reopens_immediately(tmp_path, monkeypatch):
     packets = [pkt(i, protocol=17) for i in range(126)]
     packets += [pkt(130, protocol=17), pkt(136, protocol=17), pkt(137, protocol=17)]
-    _, rows, capture = extract(tmp_path, monkeypatch, packets)
+    _, rows, capture = extract(tmp_path, monkeypatch, packets, idle_timeout=5)
     assert rows == [(121, 120*NS, 17, 121), (6, 9*NS, 17, 6), (2, NS, 17, 2)]
     assert capture["discarded_continuation_packet_count"] == 0
 
@@ -263,6 +263,16 @@ def test_syn_with_payload_and_delayed_syn_ack_not_new(tmp_path, monkeypatch):
                pkt(9, reverse=True, flags=18, seq=500, ack=109),
                pkt(10, flags=2, seq=100, payload=8),
                pkt(11, reverse=True, flags=18, seq=600, ack=201)]
-    _, rows, capture = extract(tmp_path, monkeypatch, packets)
+    _, rows, capture = extract(tmp_path, monkeypatch, packets, idle_timeout=5)
     assert rows == [(3, 2*NS, 6, 3), (4, 3*NS, 6, 4)]
     assert capture.get("discarded_continuation_packet_count", 0) == 0
+
+
+@pytest.mark.parametrize("protocol", [6, 17])
+def test_default_idle_timeout_keeps_30_second_gap_and_expires_at_31(tmp_path, monkeypatch, protocol):
+    options = pc.PcapOptions()
+    assert (options.idle_timeout, options.active_timeout) == (30.0, 120)
+    packets = [pkt(t, protocol=protocol) for t in (0, 30, 60.999999, 91.999999)]
+    _, rows, capture = extract(tmp_path, monkeypatch, packets)
+    assert rows == [(3, 60_999_999_000, protocol, 3), (1, 0, protocol, 1)]
+    assert capture["decoded_transport_packet_count"] == 4

@@ -57,7 +57,7 @@ def parse_args():
         "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
         default="darkflow", help="DarkFlow PCAP extraction backend",
     )
-    p.add_argument("--idle-timeout", type=float, default=5.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--samples-per-label", type=int, default=0)
@@ -95,8 +95,10 @@ def parse_args():
                    help="Validation interval in steps; 0 uses nominal training passes.")
     p.add_argument("--val-passes", type=float, default=10.0,
                    help="Nominal training passes between automatic validations.")
-    p.add_argument("--val-patience", type=int, default=8,
+    p.add_argument("--val-patience", type=int, default=20,
                    help="Regular validation intervals to wait; 0 disables early stopping.")
+    p.add_argument("--val-min-patience-steps", type=int, default=3000,
+                   help="Minimum primary optimizer steps without improvement after warm/growth; ignored when patience is 0.")
     p.add_argument("--log-every", type=int, default=100)
     return p.parse_args()
 
@@ -272,6 +274,7 @@ def main():
         patience=args.val_patience, warm_steps=args.source_warm_steps,
         growth_until=args.growth_until, grow_source=args.grow_source,
         push_every=args.push_every, max_steps=args.train_steps,
+        min_patience_steps=args.val_min_patience_steps,
     )
     stop_reason = "max_steps"
     print(f"[LEXNet VALIDATION POLICY] interval_steps={schedule.interval} "

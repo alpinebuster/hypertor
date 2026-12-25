@@ -250,6 +250,9 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert matrix["protocol"]["gpu_pool"] == list(devices)
     assert matrix["protocol"]["pcap_backend"] == "darkflow"
     assert matrix["protocol"]["pcap_flow_mode"] == "darkflow"
+    assert matrix["protocol"]["pcap_idle_timeout"] == 30.0
+    assert matrix["protocol"]["pcap_active_timeout"] == 120
+    assert matrix["protocol"]["comparison_val_patience"] == 20
     assert matrix["protocol"]["comparison_pcap_policies"]["NetMamba"] == {
         "pcap_backend": "scapy", "pcap_flow_mode": "darkflow"
     }
@@ -282,7 +285,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
         "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowdarkflow_"
-        "idle5p0_active120_udp1_dedup0_clean_support_query_val_v7_"
+        "idle30p0_active120_udp1_dedup0_clean_support_query_val_v7_"
         "adaptivekq15_samples0/seed2026"
     )
     blocked = [
@@ -412,6 +415,7 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     assert args.samples_per_label == 0
     assert args.adaptive_query is True
     assert args.pcap_backend == "darkflow"
+    assert (args.idle_timeout, args.active_timeout, args.val_patience) == (30.0, 120, 20)
     assert args.train_fraction == 0.8
     assert args.val_fraction == 0.1
     assert args.simulation_samples == 0
@@ -432,10 +436,13 @@ def test_experiment_pcap_backend_forwarded_and_isolated(backend):
     out, manifest, train, evaluate = launcher.job(args, {}, run, "test")
     for command in (train, evaluate):
         assert f"--pcap_backend={backend}" in command
+        assert "--pcap_idle_timeout=30.0" in command
+        assert "--pcap_active_timeout=120" in command
         assert not any(flag.startswith("--pcap_flow_mode") for flag in command)
     for _, model, env, _ in launcher.comparison_commands(args, {}):
         effective = "scapy" if model == "NetMamba" else backend
         assert env["PCAP_BACKEND"] == effective
+        assert (env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "120")
         tag = launcher.comparison_split_tag(args, model)
         assert f"_backend{effective}_flowdarkflow_" in tag
     if backend != "darkflow":
@@ -531,6 +538,9 @@ def test_baseline_commands_use_full_selected_augmentation_and_budget():
         assert command[command.index("--simulation-samples-perclass") + 1] == "0"
         assert command[command.index("--simulation-views-per-flow") + 1] == "2"
         assert {"--nagle", "--shift", "--loss"} <= set(command)
+    for model in ("MAML", "ProtoNet", "MetaRockETC", "LEXNet"):
+        command = commands[model][1]
+        assert command[command.index("--val-patience") + 1] == "20"
     lexnet = commands["LEXNet"][1]
     assert lexnet[lexnet.index("--aug-variants") + 1] == "2"
     assert lexnet[lexnet.index("--val-fraction") + 1] == "0.1"
@@ -579,6 +589,8 @@ def test_all_comparison_launchers_default_to_adaptive_kq_and_recursive_inventory
         assert "adaptive_args+=(--adaptive-query)" in source
         assert "adaptive_args+=(--no-adaptive-query)" in source
         assert ': "${RECURSIVE:=1}"' in source
+        assert ': "${IDLE_TIMEOUT:=30}"' in source
+        assert ': "${ACTIVE_TIMEOUT:=120}"' in source
         assert "--no-recursive" in source
 
 
@@ -706,6 +718,7 @@ def test_supervised_python_environments_are_method_specific():
     envs = {method: env for method, env, _ in commands}
 
     assert set(envs) == {"lexnet", "netmamba", "netmambaplus"}
+    assert all((env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "120") for env in envs.values())
     assert envs["lexnet"]["LEXNET_PYTHON"] == args.python
     assert envs["lexnet"]["HYPERTOR_PYTHON"] == args.python
     assert envs["netmamba"]["NETMAMBA_PYTHON"].endswith(

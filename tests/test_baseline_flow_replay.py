@@ -236,7 +236,9 @@ def test_adapter_backend_flags(relative):
         assert not hasattr(defaults, "pcap_backend")
     else:
         assert defaults.pcap_backend == "darkflow"
-    assert defaults.idle_timeout == 5.0
+    assert (defaults.idle_timeout, defaults.active_timeout) == (30.0, 120)
+    if hasattr(defaults, "val_patience"):
+        assert defaults.val_patience == 20
     assert defaults.include_udp is True and defaults.deduplicate is False
     if relative.startswith(("MAML/", "ProtoNet/", "MetaRockETC/")):
         assert defaults.simulation_views_per_flow == 2
@@ -246,6 +248,28 @@ def test_adapter_backend_flags(relative):
         assert explicit.pcap_backend == "scapy"
     with pytest.raises(SystemExit):
         parser.parse_args(required + ["--pcap-flow-mode", "legacy"])
+
+
+@pytest.mark.parametrize("relative", [
+    "supervised/lexnet_supervised.py",
+    "supervised/prepare_netmamba_supervised.py",
+    "supervised/prepare_netmambaplus_supervised.py",
+])
+def test_supervised_timeout_and_patience_defaults(relative, monkeypatch):
+    import sys
+    parse_args = load_functions(relative, {"parse_args"})["parse_args"]
+    required = ["--hypertor-root", "dummy", "--data-pcap-dir", "dummy",
+                "--cache-dir", "dummy", "--output-dir", "dummy", "--dataset", "sc"]
+    model = relative.split("/")[1].split("_")[1] if "prepare_" in relative else "lexnet"
+    required += [f"--{model}-root", "dummy", f"--{model}-adapter-root", "dummy"]
+    monkeypatch.setattr(sys, "argv", [relative, *required])
+    defaults = parse_args()
+    assert (defaults.idle_timeout, defaults.active_timeout) == (30.0, 120)
+    if model == "lexnet":
+        assert (defaults.val_patience, defaults.val_min_patience_steps) == (20, 3000)
+        assert defaults.val_every == 0 and defaults.val_passes == 10
+    monkeypatch.setattr(sys, "argv", [relative, *required, "--idle-timeout", "5"])
+    assert parse_args().idle_timeout == 5
 
 
 def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):

@@ -552,6 +552,7 @@ def prepare(args):
             "pcap_backend": options.parser_backend,
             "pcap_fallback_backend": options.fallback_backend,
             "idle_timeout": args.idle_timeout,
+            "active_timeout": options.active_timeout,
             "deduplicate": args.deduplicate,
             "protocol_counts": {
                 str(proto): int(np.sum(np.asarray(protocols) == proto))
@@ -648,7 +649,7 @@ def main():
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
         default="local-zero-ip-port",
     )
-    p.add_argument("--idle-timeout", type=float, default=5.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument(

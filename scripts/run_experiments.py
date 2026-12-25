@@ -465,6 +465,8 @@ def comparison_commands(args, cfg):
                     str(args.val_fraction),
                     "--val-every",
                     str(args.val_every),
+                    "--val-patience",
+                    str(args.val_patience),
                     "--val-episodes",
                     str(args.val_episodes),
                     "--drop-seq-len",
@@ -1131,6 +1133,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
             "pcap_flow_mode": "darkflow",
             "pcap_idle_timeout": args.idle_timeout,
             "pcap_active_timeout": args.active_timeout,
+            "comparison_val_patience": args.val_patience,
             "drop_seq_len": args.drop_seq_len,
             "include_udp": args.include_udp,
             "adaptive_kq": args.adaptive_query,
@@ -2252,6 +2255,8 @@ def parser():
     )
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-episodes", type=int, default=64)
+    p.add_argument("--val-patience", type=int, default=20,
+                   help="Consecutive non-improving validation checks for episodic baselines with early stopping.")
     p.add_argument(
         "--support-conditioned-bn", action=argparse.BooleanOptionalAction, default=True
     )
@@ -2265,7 +2270,7 @@ def parser():
     )
     p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
     p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--idle-timeout", type=float, default=5.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
@@ -2304,7 +2309,7 @@ def main():
             args.save_every,
         )
         <= 0
-        or min(args.val_every, args.val_episodes) < 1
+        or min(args.val_every, args.val_episodes, args.val_patience) < 1
         or not 0 < args.train_fraction < 1
         or not 0 <= args.val_fraction < 1
         or not 2 <= args.seq_len <= 256

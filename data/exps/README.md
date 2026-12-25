@@ -9,6 +9,17 @@ All six adapters and supervised preparation share the `darkflow` flow
 contract (native or matching Scapy lifecycle). See
 [the PCAP cache contract](../../docs/darkflow-pcap-cache.md). Re-extract old
 `cicflowmeter` data and retrain; launcher output tags now use `flowdarkflow`.
+All adapters and HyperTor default to `IDLE_TIMEOUT=30`, `ACTIVE_TIMEOUT=120`
+(seconds). Cache identities include both timeouts, so old 5-second caches
+are not reused for the new configuration.
+
+MAML, ProtoNet, MetaRockETC and few-shot LEXNet now wait 20 validation
+checks without improvement (default interval: 250 optimizer steps), rather
+than 8. `--val-patience` overrides the default in direct adapters, launchers
+and the central experiment runner. The supervised LEXNet schedule is
+described in [its README](supervised/README.md). HyperTor and the NetMamba
+variants retain their fixed training/adaptation budgets and validation-based
+checkpoint selection; they do not use patience-based early stopping.
 
 ## Capacity-aware few-shot episodes
 

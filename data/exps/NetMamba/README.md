@@ -45,4 +45,4 @@ It does not require DarkFlow, including when the global sequence backend is
 DarkFlow. Keep the original CPython 3.10.13 environment. There is no byte-only
 backend selector. The same five-tuple generation, timeout and per-PCAP
 isolation rules apply as in the shared sequence pipeline. `IDLE_TIMEOUT` and
-`ACTIVE_TIMEOUT` control lifecycle limits (defaults 60 and 120 seconds).
+`ACTIVE_TIMEOUT` control lifecycle limits (defaults 30 and 120 seconds).

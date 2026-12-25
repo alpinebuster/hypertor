@@ -148,7 +148,9 @@ def _records():
             packet(NORMAL + 13*NS, port=10004)]
 
 
-def test_scapy_quarantine_whole_instance_and_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("idle_timeout,expected", [(5, [(4,3), (8,2), (11,2), (16,1)]),
+                                                    (30, [(4,4), (8,2), (11,2)])])
+def test_scapy_quarantine_whole_instance_and_replay(tmp_path, monkeypatch, idle_timeout, expected):
     records = _records()
     def decode(path, capture=None, *, with_native=False, **kwargs):
         reference, first = pc._timestamp_reference(r.time_ns for r in records)
@@ -166,12 +168,12 @@ def test_scapy_quarantine_whole_instance_and_replay(tmp_path, monkeypatch):
             yield (packet, Frame()) if with_native else packet
     monkeypatch.setattr(pc, '_iter_packet_records', decode)
     source = tmp_path / 'chat.pcap'; source.write_bytes(b'synthetic')
-    options = pc.PcapOptions(parser_backend='scapy', packet_limit=1)
+    options = pc.PcapOptions(parser_backend='scapy', packet_limit=1, idle_timeout=idle_timeout)
     db = tmp_path / 'raw.sqlite3'
     pc._extract_to_sqlite(source, db, options, _identity(source, options))
     with pc._read_db(db) as conn:
-        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,3), (8,2), (11,2), (16,1)]
-        assert conn.execute('SELECT id FROM flows ORDER BY id').fetchall() == [(4,), (8,), (11,), (16,)]
+        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == expected
+        assert conn.execute('SELECT id FROM flows ORDER BY id').fetchall() == [(fid,) for fid, _ in expected]
         stats = json.loads(conn.execute('SELECT json FROM capture_stats').fetchone()[0])
     assert stats['timestamp_outlier_packet_count'] == 3
     assert stats['timestamp_quarantined_flow_count'] == 3
@@ -180,7 +182,7 @@ def test_scapy_quarantine_whole_instance_and_replay(tmp_path, monkeypatch):
     assert stats['discarded_continuation_packet_count'] == 0
     assert stats['decoded_transport_packet_count'] == 17
     assert stats['last_ns'] - stats['first_ns'] == 13*NS
-    assert pc._replay_selected_flows(source, db, {4,8,11,16}, lambda f,*args:f.full_n) == {4:3,8:2,11:2,16:1}
+    assert pc._replay_selected_flows(source, db, {fid for fid, _ in expected}, lambda f,*args:f.full_n) == dict(expected)
 
 
 def test_native_cache_removes_previously_exported_id_in_all_tables(tmp_path, monkeypatch):
@@ -227,7 +229,7 @@ def test_real_capture_quarantine(tmp_path):
     db = tmp_path/'raw.sqlite3'
     pc._extract_to_sqlite(source, db, options, _identity(source, options))
     with pc._read_db(db) as conn:
-        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,3),(8,2),(11,2),(16,1)]
+        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,4),(8,2),(11,2)]
         stats = json.loads(conn.execute('SELECT json FROM capture_stats').fetchone()[0])
     assert stats['timestamp_quarantined_flow_count'] == 3
     assert stats['timestamp_outlier_packet_count'] == 3

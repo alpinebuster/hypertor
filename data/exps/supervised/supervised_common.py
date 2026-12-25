@@ -115,9 +115,9 @@ class ValidationSchedule:
     @classmethod
     def build(cls, *, train_count, batch_size, val_every, val_passes,
               patience, warm_steps, growth_until, grow_source, push_every,
-              max_steps):
+              max_steps, min_patience_steps=0):
         if (train_count < 1 or batch_size < 1 or max_steps < 1 or
-                val_every < 0 or patience < 0 or push_every < 0 or
+                val_every < 0 or patience < 0 or min_patience_steps < 0 or push_every < 0 or
                 warm_steps < 0 or growth_until < 0 or
                 not math.isfinite(val_passes) or val_passes <= 0):
             raise ValueError("Invalid validation schedule")
@@ -131,7 +131,7 @@ class ValidationSchedule:
         last_growth = (min(growth_until, max_steps) // push_every * push_every
                        if grow_source and push_every else 0)
         phase_end = min(max_steps, max(warm_steps, last_growth))
-        horizon = max(patience * interval, 2 * push_every) if patience else 0
+        horizon = max(patience * interval, 2 * push_every, min_patience_steps) if patience else 0
         return cls(interval, horizon, phase_end, push_every, max_steps,
                    automatic, train_count, batch_count)
 

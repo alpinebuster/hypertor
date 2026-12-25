@@ -229,7 +229,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
     options = pc.PcapOptions(packet_limit=2)
     inventory = {"path": source.name, **pc._stat(source)}
     db = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
-    assert calls == [dict(active_timeout=120, idle_timeout=5, expiration_check_interval=5,
+    assert calls == [dict(active_timeout=120, idle_timeout=30, expiration_check_interval=5,
                           include_udp=True, packet_limit=2)]
     assert pc._raw_parse_options(options) != pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))
     with pc._read_db(db) as connection:
@@ -262,12 +262,12 @@ def test_native_flow_rejects_unsupported_options_and_incompatible_binding(monkey
         pc._raw_parse_options(dataclasses.replace(options, idle_timeout=0.5))
     monkeypatch.setitem(sys.modules, "darkflow_native", SimpleNamespace(
         API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
-        FLOW_API_VERSION=2, FlowReader=object, FrameReader=object,
+        FLOW_API_VERSION=pc.DARKFLOW_FLOW_API_VERSION + 1, FlowReader=object, FrameReader=object,
     ))
     with pytest.raises(RuntimeError, match="flow-level ABI"):
         pc._load_darkflow_flow_native()
     module = sys.modules["darkflow_native"]
-    module.FLOW_API_VERSION = 1
+    module.FLOW_API_VERSION = pc.DARKFLOW_FLOW_API_VERSION
     assert pc._load_darkflow_flow_native() is module
     del module.FLOW_API_VERSION
     with pytest.raises(RuntimeError, match="flow-level ABI"):
@@ -924,7 +924,7 @@ def test_native_tcp_and_udp_idle_expiry_matches_scapy(tmp_path):
               (64, _tcp(flags=16)), (119, _tcp(flags=16)),
               (121, _tcp(flags=16)), (122, _tcp(flags=16))]
     source = _pcap(tmp_path / "chat-gap.pcap", [(t * 10**9, frame) for t, frame in frames])
-    reader = pc._native_flow_reader(source, pc.PcapOptions())
+    reader = pc._native_flow_reader(source, pc.PcapOptions(idle_timeout=5))
     flows, stats = _collect_native_flows(reader)
     assert sorted(f[:3] for f in flows) == [(0, 6, 2), (2, 17, 1), (3, 17, 1), (4, 6, 3), (7, 6, 3)]
     assert {f[0]: f[5] for f in flows} == {0: "Idle Timeout", 2: "Idle Timeout", 3: "Idle Timeout", 4: "Idle Timeout", 7: "Exporter Shutdown"}
@@ -933,7 +933,7 @@ def test_native_tcp_and_udp_idle_expiry_matches_scapy(tmp_path):
     assert np.frombuffer(tcp[8], dtype="<u8").tolist() == [0, 1]
     pytest.importorskip("scapy.all")
     for backend in ("scapy", "darkflow"):
-        options = pc.PcapOptions(parser_backend=backend)
+        options = pc.PcapOptions(parser_backend=backend, idle_timeout=5)
         output = tmp_path / f"{backend}.sqlite3"
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
         with pc._read_db(output) as db:
@@ -960,12 +960,12 @@ def test_native_scapy_whole_second_boundary_and_nontransport_sweep(tmp_path):
     source = _pcap(tmp_path / "boundary.pcap", frames)
     expected = [(0, 3, 6_499_999_000, 6), (3, 1, 0, 6),
                 (5, 2, 1000, 6), (7, 1, 0, 6)]
-    native_flows, stats = _collect_native_flows(pc._native_flow_reader(source, pc.PcapOptions()))
+    native_flows, stats = _collect_native_flows(pc._native_flow_reader(source, pc.PcapOptions(idle_timeout=5)))
     assert stats[:2] == (8, 7)
     assert [f[5] for f in native_flows] == ["Idle Timeout", "Idle Timeout", "TCP Reset", "Exporter Shutdown"]
     assert [np.frombuffer(f[8], dtype="<u8").tolist() for f in native_flows] == [[0, 1, 2], [3], [5, 6], [7]]
     for backend in ("darkflow", "scapy"):
-        options = pc.PcapOptions(parser_backend=backend)
+        options = pc.PcapOptions(parser_backend=backend, idle_timeout=5)
         output = tmp_path / f"{backend}.sqlite3"
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
         with pc._read_db(output) as db:
@@ -993,3 +993,21 @@ def test_native_cache_rejects_stale_continuation_discarder(tmp_path, monkeypatch
     with pytest.raises(pc.DarkFlowUnavailableError, match="discarded continuations"):
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
     assert not output.exists()
+
+
+@pytest.mark.parametrize("protocol", [6, 17])
+def test_default_30_second_idle_boundary_native_scapy(tmp_path, protocol):
+    _native_module()
+    pytest.importorskip("scapy.all")
+    frame = _tcp(flags=16) if protocol == 6 else _udp()
+    source = _pcap(tmp_path / "idle30.pcap", [
+        (t, frame) for t in (0, 30_000_000_000, 60_999_999_000, 91_999_999_000)
+    ])
+    for backend in ("darkflow", "scapy"):
+        options = pc.PcapOptions(parser_backend=backend)
+        output = tmp_path / f"{backend}.sqlite3"
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+        with pc._read_db(output) as db:
+            assert db.execute("SELECT id,packet_count,duration_ns,protocol FROM flow_stats ORDER BY id").fetchall() == [
+                (0, 3, 60_999_999_000, protocol), (3, 1, 0, protocol)
+            ]

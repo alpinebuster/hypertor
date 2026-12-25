@@ -31,7 +31,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${PCAP_SAMPLING_SEED:=2026}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PACKET_LIMIT:=256}"
-: "${IDLE_TIMEOUT:=5}"
+: "${IDLE_TIMEOUT:=30}"
 : "${ACTIVE_TIMEOUT:=120}"
 : "${INCLUDE_UDP:=1}"
 : "${PCAP_BACKEND:=darkflow}"
@@ -48,7 +48,8 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${LEXNET_BATCH_SIZE:=64}"
 : "${LEXNET_VAL_EVERY:=0}"
 : "${LEXNET_VAL_PASSES:=10}"
-: "${LEXNET_VAL_PATIENCE:=8}"
+: "${LEXNET_VAL_PATIENCE:=20}"
+: "${LEXNET_VAL_MIN_PATIENCE_STEPS:=3000}"
 
 : "${NETMAMBA_CHECKPOINT:=}"
 : "${NETMAMBA_EPOCHS:=120}"
@@ -212,7 +213,7 @@ for dataset in $DATASETS; do
 
   if want_method lexnet; then
     for seed in $SEEDS; do
-      out="$RESULT_ROOT/$dataset/lexnet/$split_tag/steps${LEXNET_TRAIN_STEPS}_batch${LEXNET_BATCH_SIZE}_ve${LEXNET_VAL_EVERY}_vp${LEXNET_VAL_PASSES//./p}_pat${LEXNET_VAL_PATIENCE}/seed$seed"
+      out="$RESULT_ROOT/$dataset/lexnet/$split_tag/steps${LEXNET_TRAIN_STEPS}_batch${LEXNET_BATCH_SIZE}_ve${LEXNET_VAL_EVERY}_vp${LEXNET_VAL_PASSES//./p}_pat${LEXNET_VAL_PATIENCE}_minpat${LEXNET_VAL_MIN_PATIENCE_STEPS}/seed$seed"
       run_logged "$out" env \
         "PYTHONPATH=$LEXNET_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
         "$LEXNET_PYTHON" "$HERE/lexnet_supervised.py" \
@@ -239,6 +240,7 @@ for dataset in $DATASETS; do
         --val-every "$LEXNET_VAL_EVERY" \
         --val-passes "$LEXNET_VAL_PASSES" \
         --val-patience "$LEXNET_VAL_PATIENCE" \
+        --val-min-patience-steps "$LEXNET_VAL_MIN_PATIENCE_STEPS" \
         --seed "$seed" \
         --device "$LEXNET_DEVICE" \
         --output-dir "$out"

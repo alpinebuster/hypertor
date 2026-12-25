@@ -36,7 +36,7 @@ shared HyperTor raw SQLite cache. `PCAP_BACKEND=scapy` selects Scapy for
 sequences. NetMamba bytes always use Scapy; NetMamba+ bytes are replayed
 with Scapy using the sequence flow's packet ordinals. Both backends use the
 same capture-local DarkFlow lifecycle. `ACTIVE_TIMEOUT=120` and
-`IDLE_TIMEOUT=5` apply to both TCP and UDP using strict whole-second expiry.
+`IDLE_TIMEOUT=30` apply to both TCP and UDP using strict whole-second expiry.
 TCP reset or acknowledged FINs close a flow. A new SYN does not split a live
 flow; after any export, any next transport packet can create a new instance.
 The 5-second expiration sweep interval does not itself define a new flow.
@@ -50,9 +50,12 @@ The model, objective, optimizer, batch sampling and prototype schedule are
 unchanged. By default `LEXNET_VAL_EVERY=0`, `LEXNET_VAL_PASSES=10` means
 validate every ten nominal passes over the training pool, plus immediately
 after each prototype push. A nominal pass counts primary random batch draws,
-not actual epochs or head-only updates. `LEXNET_VAL_PATIENCE=8` requires at
-least eight regular intervals without a better validation checkpoint (and at
-least two push intervals), after warm-up/prototype growth has completed.
+not actual epochs or head-only updates. `LEXNET_VAL_PATIENCE=20` requires at
+least twenty regular intervals without a better validation checkpoint, at
+least two push intervals, and at least `LEXNET_VAL_MIN_PATIENCE_STEPS=3000`
+primary optimizer steps, after warm-up/prototype growth has completed or the
+last best checkpoint (whichever is later). The step floor protects small
+training pools; it can be overridden independently.
 Extra push evaluations do not shorten the patience horizon. Selection remains
 highest validation accuracy, then weighted F1. Set `LEXNET_VAL_EVERY=250`
 for a fixed-step cadence or `LEXNET_VAL_PATIENCE=0` to disable early stopping.

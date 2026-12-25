@@ -56,3 +56,20 @@ def test_no_growth_or_push_small_training_pool():
 def test_invalid_policy(kwargs):
     with pytest.raises(ValueError):
         schedule(**kwargs)
+
+
+@pytest.mark.parametrize("n,interval,horizon", [(272, 43, 3000), (1419, 222, 4440), (1964, 307, 6140)])
+def test_relaxed_patience_and_minimum_step_floor(n, interval, horizon):
+    policy = schedule(n, patience=20, min_patience_steps=3000)
+    assert policy.interval == interval
+    assert policy.patience_steps == horizon
+    assert not policy.should_stop(1000 + horizon - 1, 1)
+    assert policy.should_stop(1000 + horizon, 1)
+    assert not policy.should_stop(2000 + horizon - 1, 2000)
+    assert policy.should_stop(2000 + horizon, 2000)
+    assert not schedule(n, patience=0, min_patience_steps=3000).should_stop(10000, 1)
+
+
+def test_negative_minimum_patience_rejected():
+    with pytest.raises(ValueError):
+        schedule(min_patience_steps=-1)

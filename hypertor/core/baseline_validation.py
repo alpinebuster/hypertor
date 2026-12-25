@@ -144,7 +144,7 @@ def add_validation_flags(parser):
     parser.add_argument(
         "--val-patience",
         type=int,
-        default=8,
+        default=20,
         help="Stop after this many validations without improvement.",
     )
 

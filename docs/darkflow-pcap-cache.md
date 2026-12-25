@@ -37,10 +37,10 @@ replay uses Scapy directly; its model environment needs no binding.
   live tuple. RST or both FINs acknowledged closes the flow. After any export,
   the next packet of that tuple starts a new flow (including ACK/DATA/FIN/RST).
   No retired-tuple history or handshake admission gate is used.
-- HyperTor defaults to idle=5 and active=120 seconds for **both TCP and UDP**;
+- HyperTor defaults to idle=30 and active=120 seconds for **both TCP and UDP**;
   these are HyperTor experiment settings, not the standalone Rust defaults.
   DarkFlow compares elapsed whole seconds using integer truncation and strict
-  `>` (idle=5 expires at 6 seconds, not at 5 seconds plus one microsecond).
+  `>` (idle=30 expires at 31 seconds, not at 30 seconds plus one microsecond).
   Zero is not disabled. Active expiry takes precedence over idle expiry.
   Configure both with `--pcap_idle_timeout` and `--pcap_active_timeout` (ABSl),
   `--idle-timeout` and `--active-timeout` (runner), or `IDLE_TIMEOUT` and

@@ -1216,7 +1216,7 @@ def parser():
 
     p.add_argument("--active-timeout", type=int, default=120)
     for k, v in dict(
-        idle_timeout=5.0,
+        idle_timeout=30.0,
         train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,
@@ -1237,7 +1237,7 @@ def parser():
     p.add_argument("--val-fraction", type=float, default=0.1)
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-episodes", type=int, default=16)
-    p.add_argument("--val-patience", type=int, default=8)
+    p.add_argument("--val-patience", type=int, default=20)
     return p
 
 

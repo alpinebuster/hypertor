@@ -184,7 +184,7 @@ def _native_packet_part(packet):
         return "0" * 640  # upstream read_5hp_list fallback
 
 
-def capture_arrays(path, idle_timeout=5.0, min_packets=5, include_udp=True, active_timeout=120):
+def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=True, active_timeout=120):
     """Standalone capture encoding uses the same per-PCAP cache and replay."""
     path = Path(path).resolve()
     options = pc.PcapOptions(idle_timeout=idle_timeout, active_timeout=active_timeout, include_udp=include_udp,
@@ -1375,7 +1375,7 @@ def parser():
         help="Include UDP packets in the shared HyperTor flow pool (default: true)",
     )
     p.add_argument("--packet-limit", type=int, default=256)
-    p.add_argument("--idle-timeout", type=float, default=5.0)
+    p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument(
         "--pcap-sampling-seed",

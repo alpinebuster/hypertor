@@ -40,7 +40,7 @@ SCHEMA = "hypertor-pcap"
 RAW_CACHE_VERSION = 17
 VIEW_CACHE_VERSION = 20  # DarkFlow lifecycle, including timeout continuations.
 # Single flow contract: native DarkFlow bidirectional transport lifecycle.
-DARKFLOW_IDLE_TIMEOUT = 5.0
+DARKFLOW_IDLE_TIMEOUT = 30.0
 FLOW_MODE = "darkflow"
 DARKFLOW_FLOW_API_VERSION = 2
 DARKFLOW_ACTIVE_TIMEOUT = 120

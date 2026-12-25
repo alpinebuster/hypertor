@@ -32,7 +32,7 @@ flags.DEFINE_enum(
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
-    5.0,
+    30.0,
     "TCP/UDP idle expiry in whole seconds (strict whole-second comparison; zero is not disabled).",
 )
 flags.DEFINE_integer("pcap_active_timeout", 120, "Maximum flow age in seconds (strict expiry).")
