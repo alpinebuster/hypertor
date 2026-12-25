@@ -32,3 +32,4 @@ test
 *.run
 *.whl
 cli.txt
+*result*.csv
