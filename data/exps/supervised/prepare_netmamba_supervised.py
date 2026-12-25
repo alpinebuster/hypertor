@@ -41,7 +41,7 @@ def parse_args():
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
-    p.add_argument("--idle-timeout", type=float, default=60.0)
+    p.add_argument("--idle-timeout", type=float, default=5.0)
     p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--min-flow-packets", type=int, default=5)

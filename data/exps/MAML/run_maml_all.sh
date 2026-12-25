@@ -46,7 +46,7 @@ fi
 : "${INCLUDE_UDP:=1}"
 : "${PCAP_BACKEND:=darkflow}"
 : "${PCAP_DEDUPLICATE:=0}"
-: "${IDLE_TIMEOUT:=60}"
+: "${IDLE_TIMEOUT:=5}"
 : "${ACTIVE_TIMEOUT:=120}"
 : "${RECURSIVE:=1}"
 : "${LABEL_MAP_ROOT:=}"

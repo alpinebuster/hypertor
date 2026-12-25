@@ -196,7 +196,7 @@ def test_tcp_header_metadata_round_trip(tmp_path, monkeypatch):
     source.write_bytes(b"fixture")
     database = tmp_path / "fixture.sqlite"
     packets = [dataclasses.replace(p, tcp_header_bytes=52) for p in records(1, 8)]
-    monkeypatch.setattr(pc, "_iter_packet_records", lambda *a, **kw: iter(packets))
+    monkeypatch.setattr(pc, "_iter_packet_records", lambda path, capture=None, **kw: counted_records(packets, capture))
     pc._extract_to_sqlite(source, database, pc.PcapOptions(packet_limit=4, parser_backend="scapy"),
                           {"stat": pc._stat(source)})
     raw, protocol = pc._load_sequence_and_protocol(database, 0)
@@ -225,6 +225,13 @@ def records(nflows=5, npackets=8):
             )
 
 
+def counted_records(packets, capture=None):
+    for packet in packets:
+        if capture is not None:
+            pc._update_capture_stats(capture, packet.time_ns)
+        yield packet
+
+
 @pytest.fixture
 def setup_data(tmp_path, monkeypatch):
     root = tmp_path / "pcaps"
@@ -235,7 +242,7 @@ def setup_data(tmp_path, monkeypatch):
 
     def decode(path, capture=None, **kwargs):
         calls.append(path.name)
-        yield from records()
+        yield from counted_records(records(), capture)
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
     config = SimpleNamespace(
@@ -508,7 +515,7 @@ def test_shape_and_num_flows_fail_fast(setup_data):
 def test_empty_or_short_flows_fail(setup_data, monkeypatch):
     config, _ = setup_data
     monkeypatch.setattr(
-        pc, "_iter_packet_records", lambda path, *args, **kwargs: records(npackets=2)
+        pc, "_iter_packet_records", lambda path, capture=None, **kwargs: counted_records(records(npackets=2), capture)
     )
     with pytest.raises(ValueError, match="No transport flow"):
         load(config)
@@ -518,7 +525,7 @@ def test_parse_failure_no_published_partial_cache(setup_data, monkeypatch):
     config, _ = setup_data
 
     def broken(path, capture=None, **kwargs):
-        yield from records(nflows=1)
+        yield from counted_records(records(nflows=1), capture)
         raise RuntimeError("bad capture")
 
     monkeypatch.setattr(pc, "_iter_packet_records", broken)
@@ -541,7 +548,7 @@ def test_same_syn_retransmission_and_new_isn(setup_data, monkeypatch):
     monkeypatch.setattr(
         pc,
         "_iter_packet_records",
-        lambda path, *args, **kwargs: iter(sequence + next_connection),
+        lambda path, capture=None, **kwargs: counted_records(sequence + next_connection, capture),
     )
     assert load(config)[1].shape[0] == 2
 
@@ -552,7 +559,7 @@ def test_prefix_cap_does_not_create_extra_flow(setup_data, monkeypatch):
     monkeypatch.setattr(
         pc,
         "_iter_packet_records",
-        lambda path, *args, **kwargs: records(nflows=1, npackets=100),
+        lambda path, capture=None, **kwargs: counted_records(records(nflows=1, npackets=100), capture),
     )
     assert load(config)[1].shape == (1, 1, 3, 30)
 
@@ -639,7 +646,7 @@ def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
     def decoder(path, capture=None, **kwargs):
         with parsed.open("a") as stream:
             stream.write(path.name + "\n")
-        yield from records()
+        yield from counted_records(records(), capture)
 
     monkeypatch.setattr(pc, "_iter_packet_records", decoder)
     context = multiprocessing.get_context("fork")
@@ -849,9 +856,9 @@ def test_view_skips_bad_capture_and_records_it(setup_data, monkeypatch, caplog):
 
     def decode(path, capture=None, **kwargs):
         if "chat" in path.name:
-            yield from records(nflows=1)
+            yield from counted_records(records(nflows=1), capture)
             raise pc.PcapReadError("corrupt record at offset 24: invalid length")
-        yield from records()
+        yield from counted_records(records(), capture)
 
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
     result = load(config)

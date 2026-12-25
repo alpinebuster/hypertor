@@ -2265,7 +2265,7 @@ def parser():
     )
     p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
     p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--idle-timeout", type=float, default=60.0)
+    p.add_argument("--idle-timeout", type=float, default=5.0)
     p.add_argument("--active-timeout", type=int, default=120)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")

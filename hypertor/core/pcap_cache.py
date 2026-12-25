@@ -21,6 +21,7 @@ from pathlib import Path
 import random
 import re
 import sqlite3
+import struct
 import tempfile
 import time
 from collections import defaultdict
@@ -35,13 +36,13 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 11
-VIEW_CACHE_VERSION = 14  # Bounded lifetime defaults and capture-clock sweeps.
+RAW_CACHE_VERSION = 13
+VIEW_CACHE_VERSION = 16  # Connection-only reopening after expiry.
 # Single flow contract: CIC-style bidirectional transport flows, with native
 # DarkFlow lifecycle semantics also implemented by the Scapy fallback.
-CIC_IDLE_TIMEOUT = 60.0
+CIC_IDLE_TIMEOUT = 5.0
 FLOW_MODE = "cicflowmeter"
-DARKFLOW_FLOW_API_VERSION = 4
+DARKFLOW_FLOW_API_VERSION = 6
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
 PARSER_BACKENDS = ("darkflow", "scapy")
@@ -256,6 +257,7 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "flow_mode": options.flow_mode,
         "parser_backend": options.parser_backend,
         "expiration_check_interval": DARKFLOW_EXPIRATION_CHECK_INTERVAL,
+        "reopen_policy": "new-tcp-handshake-or-udp-idle-v1",
     }
     _validate_pcap_options(options)
     if options.parser_backend == "darkflow":
@@ -609,6 +611,70 @@ def _iter_packet_records(path, capture=None, *, include_udp=True,
                                     with_native=with_native, progress_callback=progress_callback)
 
 
+def _checked_scapy_packets(path, reader, capture=None):
+    """Stop at the first unsafe classic-PCAP record, before Scapy decodes it.
+
+    Scapy can treat a damaged record header as a giant frame or invalid time.
+    Keep the structurally valid prefix, with identical record ordinals on replay.
+    No resynchronization guesses; PCAPNG and other formats use Scapy's reader.
+    """
+    formats = {
+        b"\xd4\xc3\xb2\xa1": ("<", 1_000_000),
+        b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
+        b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000),
+        b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
+    }
+    with Path(path).open("rb") as stream:
+        header = stream.read(24)
+        fmt = formats.get(header[:4])
+        if fmt is None:
+            yield from reader
+            return
+        if len(header) != 24:
+            raise PcapReadError(f"Incomplete PCAP header: {path}")
+        endian, fraction_limit = fmt
+        unpack = struct.Struct(endian + "IIII").unpack
+        size = os.fstat(stream.fileno()).st_size
+        packets = iter(reader)
+        valid = 0
+        while True:
+            offset = stream.tell()
+            record = stream.read(16)
+            if not record:
+                return
+            reason = None
+            truncated = len(record) != 16
+            if truncated:
+                reason = "incomplete record header"
+            else:
+                _, fraction, caplen, _ = unpack(record)
+                # Match DarkFlow's classic-PCAP structural bounds.
+                if fraction >= fraction_limit:
+                    reason = "timestamp fraction out of range"
+                elif caplen > 262_144:
+                    reason = f"capture length {caplen} exceeds 262144"
+                elif caplen > size - stream.tell():
+                    reason = "incomplete record payload"
+                    truncated = True
+            if reason is not None:
+                if not valid and not truncated:
+                    raise PcapReadError(f"corrupt record at offset {offset}: {reason}")
+                if capture is not None:
+                    capture["prefix_only"] = True
+                    capture["prefix_stop_reason"] = reason
+                    capture["truncated_tail_offset" if truncated else "corrupt_record_offset"] = offset
+                LOG.warning("[SCAPY PCAP PREFIX ONLY] %s | offset=%d | reason=%s | retained_complete_packets=%d",
+                            path, offset, reason, valid)
+                return
+            stream.seek(caplen, os.SEEK_CUR)
+            try:
+                packet = next(packets)
+            except StopIteration as exc:
+                raise PcapReadError(f"Scapy stopped before complete record at offset {offset}") from exc
+            valid += 1
+            yield packet
+
+
 def _iter_scapy_packet_records(
     path: Path,
     capture: dict[str, Any] | None = None,
@@ -638,7 +704,7 @@ def _iter_scapy_packet_records(
             next_sweep = None
             pending_sweep = None
             capture_clock = None
-            for packet in packets:
+            for packet in _checked_scapy_packets(path, packets, capture):
                 packet_count += 1
                 time_ns = int(packet.time * 1_000_000_000)
                 clock = time_ns // 1000 * 1000
@@ -697,7 +763,13 @@ def _iter_scapy_packet_records(
                     and int(ip_total_length) >= ip_header_length
                 )
                 captured_ip_length = len(ip.original or bytes(ip))
-                packet_length = int(ip_total_length) if valid_ip_length else captured_ip_length
+                # Use declared L3 length, not link padding or snaplen, in both backends.
+                if ipv4:
+                    if not valid_ip_length:
+                        continue
+                    packet_length = int(ip_total_length)
+                else:
+                    packet_length = min(65535, 40 + int(ip.plen))
                 # Only merge when both headers are known and the entire IP packet
                 # was captured. Fragmented/truncated packets remain untouched.
                 tcp_header_bytes = 0
@@ -747,16 +819,61 @@ def _iter_scapy_packet_records(
         raise PcapReadError(f"Scapy cannot decode capture: {exc}") from exc
 
 
-def _flow_events(packets, options: PcapOptions):
-    """Scapy lifecycle, aligned with the native DarkFlow five-tuple contract.
+@dataclasses.dataclass
+class _TcpHandshake:
+    seen: bool = False
+    initiator: tuple | None = None
+    syn_payload: int = 0
+    inferred: bool = False
+    responder: tuple | None = None
 
-    Each invocation owns one capture. IDs identify generations by first record
-    ordinal, not by the reusable five-tuple. Prefix limits never affect expiry.
+    def starts_new(self, packet, src, dst, bare_syn, syn_ack):
+        if not self.seen:
+            return False
+        if bare_syn:
+            if self.initiator is None or self.initiator[0] != src:
+                return True
+            seq = self.initiator[1]
+            return ((seq - packet.sequence) & 0xffffffff) > packet.payload_length if self.inferred else seq != packet.sequence
+        if syn_ack:
+            acked = (packet.acknowledgment - 1) & 0xffffffff
+            matches = (self.initiator is not None and self.initiator[0] == dst
+                       and ((acked - self.initiator[1]) & 0xffffffff) <= self.syn_payload)
+            return not matches or (self.responder is not None and self.responder != (src, packet.sequence))
+        return False
+
+    def observe(self, packet, src, dst, bare_syn, syn_ack):
+        if not self.seen:
+            self.seen = True
+            if bare_syn:
+                self.initiator = (src, packet.sequence)
+                self.syn_payload = packet.payload_length
+            elif syn_ack:
+                self.initiator = (dst, (packet.acknowledgment - 1) & 0xffffffff)
+                self.inferred = True
+        elif bare_syn and self.inferred and not self.starts_new(packet, src, dst, bare_syn, syn_ack):
+            self.initiator = (src, packet.sequence)
+            self.syn_payload = packet.payload_length
+            self.inferred = False
+        elif bare_syn and self.initiator == (src, packet.sequence):
+            self.syn_payload = max(self.syn_payload, packet.payload_length)
+        if syn_ack:
+            self.responder = (src, packet.sequence)
+
+
+def _flow_events(packets, options: PcapOptions, inventory=None):
+    """Capture-local bidirectional flows, not consecutive timeout windows.
+
+    Export stops feature collection. A previously seen TCP tuple can reopen
+    only with new handshake evidence, not with DATA/ACK/FIN/RST from its tail.
+    UDP has no handshake: a gap greater than idle_timeout starts a new session.
     """
     _validate_pcap_options(options)
     active = {}
+    history = {}  # Small handshake/timestamp records, never packet arrays.
     second = 1_000_000_000
     next_check = None
+    clock = None
 
     def expired(flow, now):
         return (max(0, now - flow.first_ns) > options.active_timeout * second
@@ -768,11 +885,13 @@ def _flow_events(packets, options: PcapOptions):
     for ordinal, (packet, native) in enumerate(packets):
         if packet.protocol not in (6, 17) or (packet.protocol == 17 and not options.include_udp):
             continue
-        # Native capture timestamps are truncated to integer microseconds.
+        if inventory is not None:
+            inventory["decoded_transport_packet_count"] = inventory.get("decoded_transport_packet_count", 0) + 1
         now = packet.time_ns // 1000 * 1000
+        clock = now if clock is None else max(clock, now)
         sweep = packet.sweep_ns
-        if packet.ordinal is None and (next_check is None or now >= next_check):
-            sweep = now
+        if packet.ordinal is None and (next_check is None or clock >= next_check):
+            sweep = clock
         if sweep is not None:
             for key, old in list(active.items()):
                 if expired(old, sweep):
@@ -781,37 +900,39 @@ def _flow_events(packets, options: PcapOptions):
             next_check = sweep + DARKFLOW_EXPIRATION_CHECK_INTERVAL * second
         src, dst = (packet.src, packet.sport), (packet.dst, packet.dport)
         key = (packet.version, packet.protocol, *sorted((src, dst)))
-        bare_syn = packet.protocol == 6 and packet.flags & 2 and not packet.flags & 16
-        syn_ack = packet.protocol == 6 and packet.flags & 0x12 == 0x12
+        tcp = packet.protocol == 6
+        bare_syn = tcp and packet.flags & 2 and not packet.flags & 16
+        syn_ack = tcp and packet.flags & 0x12 == 0x12
+        previous = history.get(key)
+        handshake, last = previous if previous is not None else (_TcpHandshake(), now)
+        restart = tcp and handshake.starts_new(packet, src, dst, bare_syn, syn_ack)
+        allow_new = previous is None or (restart if tcp else max(0, now - last) > options.idle_timeout * second)
         flow = active.get(key)
-        restart = flow is not None and (
-            (bare_syn and (flow.syn_origin, flow.syn_sequence) != (src, packet.sequence))
-            or (syn_ack and (
-                (flow.syn_origin, flow.syn_sequence) != (dst, (packet.acknowledgment - 1) & 0xffffffff)
-                or (flow.responder_syn is not None and flow.responder_syn != (src, packet.sequence))
-            ))
-        )
         if flow is not None and (expired(flow, now) or restart):
             del active[key]
             yield flow, None, None
             flow = None
         if flow is None:
-            # FlowTable orients a first SYN-ACK toward the inferred initiator.
+            if not allow_new:
+                if tcp:
+                    handshake.observe(packet, src, dst, bare_syn, syn_ack)
+                history[key] = (handshake, max(last, now))
+                if inventory is not None:
+                    inventory["discarded_continuation_packet_count"] = inventory.get("discarded_continuation_packet_count", 0) + 1
+                continue
+            handshake = _TcpHandshake()
             flow = _Flow(packet.ordinal if packet.ordinal is not None else ordinal,
                          dst if syn_ack else src, now, now, None, packet.protocol)
-            if bare_syn:
-                flow.syn_origin, flow.syn_sequence = src, packet.sequence
-            elif syn_ack:
-                flow.syn_origin, flow.syn_sequence = dst, (packet.acknowledgment - 1) & 0xffffffff
             active[key] = flow
-        if syn_ack:
-            flow.responder_syn = (src, packet.sequence)
+        if tcp:
+            handshake.observe(packet, src, dst, bare_syn, syn_ack)
+        history[key] = (handshake, max(last, now))
         flow.first_ns = min(flow.first_ns, now)
         flow.last_ns = max(flow.last_ns, now)
         flow.min_packet_ns, flow.max_packet_ns = flow.first_ns, flow.last_ns
         flow.full_n += 1
         yield flow, packet, native
-        if packet.protocol == 6:
+        if tcp:
             if packet.flags & 16:
                 prev = flow.highest_ack.get(src)
                 if prev is None or acknowledges(packet.acknowledgment, prev):
@@ -908,22 +1029,37 @@ def _extract_native_flows(connection, path, options, capture, progress):
     reader = _native_flow_reader(path, options)
     count = processed = 0
     done = False
+    # A record may belong to only one finalized flow. Validate the retained
+    # ordinal prefixes across all batches, not just within each exported flow.
+    connection.execute("CREATE TEMP TABLE native_prefix_ordinals (ordinal INTEGER PRIMARY KEY)")
     while not done:
         flows, stats, done = _read_native_capture(path, reader.read_batch)
         for flow in flows:
             fid, n, data, headers, full_n, duration, protocol, first, last, cause, ordinals = (
                 _native_flow_values(flow, options.packet_limit)
             )
+            indices = np.frombuffer(ordinals, dtype="<u8")
+            if int(indices[-1]) >= int(stats[0]):
+                raise RuntimeError(f"DarkFlow ordinal outside capture records: {fid}")
             connection.execute("INSERT INTO flows VALUES (?, ?, ?, ?)", (fid, n, data, headers))
+            connection.executemany("INSERT INTO native_prefix_ordinals VALUES (?)",
+                                   ((int(i),) for i in indices))
             connection.execute("INSERT INTO flow_stats VALUES (?, ?, ?, ?)", (fid, full_n, duration, protocol))
             connection.execute("INSERT INTO native_flow_meta VALUES (?, ?, ?, ?, ?)", (fid, first, last, cause, ordinals))
             processed += full_n
             count += 1
         (capture["packet_count"], capture["accepted_packet_count"], capture["first_ns"],
          capture["last_ns"], capture["timestamp_regressions"], capture["max_backward_ns"]) = stats
+        capture["discarded_continuation_packet_count"] = int(
+            getattr(reader, "discarded_continuation_packet_count", 0)
+        )
+        capture["decoded_transport_packet_count"] = (
+            capture["accepted_packet_count"] + capture["discarded_continuation_packet_count"]
+        )
         progress(capture["packet_count"], capture["accepted_packet_count"], count,
                  completed_packets=processed,
                  pending_flows=getattr(reader, "pending_flow_counts", None))
+    connection.execute("DROP TABLE native_prefix_ordinals")
     if processed != capture["accepted_packet_count"]:
         raise RuntimeError("DarkFlow flow/packet inventory mismatch; no cache published")
     # The native reader has already validated and retained every complete
@@ -970,6 +1106,8 @@ def _extract_to_sqlite(
         "timestamp_regressions": 0,
         "max_backward_ns": 0,
         "_last_seen_ns": None,
+        "discarded_continuation_packet_count": 0,
+        "decoded_transport_packet_count": 0,
     }
     initial_stat = _stat(path)
     if initial_stat != identity["stat"]:
@@ -997,13 +1135,14 @@ def _extract_to_sqlite(
                         if capture["first_ns"] is not None else 0.0)
         LOG.info(
             "[RAW BUILD PROGRESS] %s | packets=%d | transport=%d | "
-            "completed_flows=%d | pending_packets=%d | active/queued_flows=%s | "
+            "completed_flows=%d | pending_packets=%d | discarded_continuations=%d | active/queued_flows=%s | "
             "capture_span_s=%.3f | elapsed=%.1fs | speed=%.0f pkt/s",
             path.name,
             packet_count,
             accepted,
             count if native_count is None else native_count,
             accepted - finalized,
+            capture["discarded_continuation_packet_count"],
             pending_flows if pending_flows is not None else "n/a",
             capture_span,
             elapsed,
@@ -1080,7 +1219,7 @@ def _extract_to_sqlite(
                 parser_backend=options.parser_backend,
                 progress_callback=report_progress,
             )
-            for flow, packet, _ in _flow_events(((p, None) for p in packets), options):
+            for flow, packet, _ in _flow_events(((p, None) for p in packets), options, capture):
                 if packet is None:
                     finish(flow)
                     count += 1
@@ -1111,14 +1250,18 @@ def _extract_to_sqlite(
             ).fetchone()[0] != count
         ):
             raise RuntimeError("Native flow metadata inventory mismatch; no cache published")
+        discarded = capture["discarded_continuation_packet_count"]
+        decoded = capture["decoded_transport_packet_count"]
+        if decoded != processed + discarded or decoded > capture["packet_count"]:
+            raise RuntimeError("Transport admission inventory mismatch; no cache published")
         capture.update(stored_packet_count=stored_packets, max_flow_packets=max_packets,
                        max_flow_duration_ns=max_duration_ns, prefix_capped_flows=capped)
         capture_span = ((capture["last_ns"] - capture["first_ns"]) / 1e9
                         if capture["first_ns"] is not None else 0.0)
         LOG.info("[RAW FLOW INVENTORY] %s | capture_span_s=%.3f | flows=%d | "
-                 "full_packets=%d | stored_packets=%d | prefix_capped_flows=%d | "
+                 "full_packets=%d | discarded_continuations=%d | decoded_transport=%d | stored_packets=%d | prefix_capped_flows=%d | "
                  "max_flow_packets=%d | max_flow_duration_s=%.3f",
-                 path.name, capture_span, count, full_packets, stored_packets, capped,
+                 path.name, capture_span, count, full_packets, discarded, decoded, stored_packets, capped,
                  max_packets, max_duration_ns / 1e9)
         capture["flow_count"] = count
         capture["accepted_packet_count"] = processed
@@ -1206,7 +1349,7 @@ def _replay_darkflow_selected(path, database, wanted, encode, options, identity,
     # The sequence partition is already fixed by DarkFlow. Scapy reads the
     # original capture directly; no native frame decoder or second partition.
     with PcapReader(str(path)) as reader:
-        for ordinal, packet in enumerate(reader):
+        for ordinal, packet in enumerate(_checked_scapy_packets(path, reader)):
             if ordinal not in requests:
                 continue
             fid, position = requests.pop(ordinal)
@@ -1386,7 +1529,8 @@ def _replay_selected_flows(
         with_native=True,
         progress_callback=report_progress,
     )
-    for flow, record, native in _flow_events(packets, options):
+    replay_inventory = {}
+    for flow, record, native in _flow_events(packets, options, replay_inventory):
         fid = flow.identity
         if record is not None:
             processed += 1
@@ -1424,6 +1568,8 @@ def _replay_selected_flows(
         count != expected_count
         or count != capture["flow_count"]
         or processed != capture["accepted_packet_count"]
+        or replay_inventory.get("discarded_continuation_packet_count", 0) != capture["discarded_continuation_packet_count"]
+        or replay_inventory.get("decoded_transport_packet_count", 0) != capture["decoded_transport_packet_count"]
         or set(result) != wanted
         or pending
         or _stat(path) != identity["stat"]
@@ -1469,6 +1615,11 @@ def _raw_cache(
                         raise ValueError("missing capture statistics")
                     if options.parser_backend == "darkflow":
                         connection.execute("SELECT id,ordinals FROM native_flow_meta LIMIT 1").fetchall()
+                    stats = json.loads(row[0])
+                    if stats.get("prefix_only"):
+                        LOG.warning("[RAW HIT PREFIX ONLY] %s | reason=%s | offset=%s",
+                                    source["path"], stats.get("prefix_stop_reason"),
+                                    stats.get("corrupt_record_offset", stats.get("truncated_tail_offset")))
                     LOG.info("[RAW HIT] %s", source["path"])
                     return output
         except (sqlite3.DatabaseError, ValueError):
@@ -1671,11 +1822,12 @@ def _log_raw_flow_inventory(raw_sources, options: PcapOptions) -> dict[str, int]
             )
         counts[source["path"]] = int(capture["flow_count"])
         LOG.info(
-            "[RAW FLOW COUNT] %s: %d | records=%d accepted=%d rejected=%d | parser=%s mode=%s fallback=%s",
+            "[RAW FLOW COUNT] %s: %d | records=%d accepted=%d rejected=%d discarded_continuations=%d | parser=%s mode=%s fallback=%s",
             source["path"],
             counts[source["path"]],
             capture["packet_count"], capture["accepted_packet_count"],
-            capture["packet_count"] - capture["accepted_packet_count"],
+            capture["packet_count"] - capture["decoded_transport_packet_count"],
+            capture["discarded_continuation_packet_count"],
             source.get("_effective_parser_backend", options.parser_backend),
             source.get("_effective_flow_mode", options.flow_mode),
             source.get("_fallback_reason") or "none",
@@ -1832,8 +1984,13 @@ def _dataset_statistics(
                 "flow_mode": effective_mode,
                 "fallback_reason": fallback_reason,
                 "truncated_tail_offset": tail_offset,
+                "prefix_only": bool(capture.get("prefix_only") or tail_offset is not None),
+                "corrupt_record_offset": capture.get("corrupt_record_offset"),
+                "prefix_stop_reason": capture.get("prefix_stop_reason"),
                 "complete_packet_count": int(capture.get("packet_count", 0)),
                 "transport_packet_count": int(capture.get("accepted_packet_count", 0)),
+                "decoded_transport_packet_count": int(capture.get("decoded_transport_packet_count", 0)),
+                "discarded_continuation_packet_count": int(capture.get("discarded_continuation_packet_count", 0)),
                 "flow_count": int(capture["flow_count"]),
             }
             if fallback_reason:

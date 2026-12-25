@@ -22,8 +22,8 @@ def metarocketc_feature_view(normalized_arrays: np.ndarray) -> np.ndarray:
     """Convert HyperTor's normalized raw view to MeTaRockETC's native 2-channel TS.
 
     The original MeTaRockETC preprocessing consumes packet-size and time series.
-    Here packet sizes are signed by direction, and elapsed microseconds are
-    converted to per-packet inter-arrival seconds. The inverse scales mirror
+    Here packet sizes are signed by direction, and already-normalized per-packet IAT microseconds are
+    converted to seconds. The inverse scales mirror
     ``pcap_cache._normalize_features``; zero-padded packets remain zero.
 
     Input:  [N, 1, 15, T] normalized raw-flow arrays.
@@ -47,13 +47,12 @@ def metarocketc_feature_view(normalized_arrays: np.ndarray) -> np.ndarray:
     packet_length = np.rint(
         selected[:, :, 1, :] * pc.NORMALIZATION["packet_length_bytes"]
     )
-    elapsed_us = np.expm1(
+    iat_us = np.expm1(
         selected[:, :, 2, :] * np.log1p(pc.NORMALIZATION["elapsed_time_us"])
     )
-    elapsed_us = np.maximum.accumulate(np.maximum(elapsed_us, 0.0), axis=-1)
-    iat_seconds = np.diff(
-        elapsed_us, axis=-1, prepend=elapsed_us[..., :1]
-    ) / 1_000_000.0
+    # _normalize_features already differentiates cumulative timestamps. A
+    # second difference (or cumulative maximum) destroys real packet gaps.
+    iat_seconds = np.where(direction != 0, np.maximum(iat_us, 0.0) / 1_000_000.0, 0.0)
     signed_packet_size = direction * packet_length
 
     output = np.stack((signed_packet_size, iat_seconds), axis=2).astype(

@@ -32,8 +32,8 @@ flags.DEFINE_enum(
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
-    60.0,
-    "Idle expiry in whole seconds; both backends use the strict DarkFlow timeout rule (zero is not disabled).",
+    5.0,
+    "Idle expiry in whole seconds; a known TCP tuple needs a new handshake after export (zero is not disabled).",
 )
 flags.DEFINE_integer("pcap_active_timeout", 120, "Maximum flow age in seconds (strict expiry).")
 flags.DEFINE_bool(

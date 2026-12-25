@@ -55,7 +55,7 @@ fi
 : "${PCAP_DEDUPLICATE:=0}"
 : "${AUG_SEED:=2000}"
 : "${PACKET_LIMIT:=256}"
-: "${IDLE_TIMEOUT:=60}"
+: "${IDLE_TIMEOUT:=5}"
 : "${ACTIVE_TIMEOUT:=120}"
 : "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"

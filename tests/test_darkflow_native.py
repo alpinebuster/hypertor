@@ -157,9 +157,9 @@ def test_native_scapy_parity_reused_tuple_and_syn_ack_first(tmp_path):
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
         with pc._read_db(output) as db:
             assert db.execute("SELECT * FROM flow_stats ORDER BY id").fetchall() == [
-                (0, 3, 2000, 6), (3, 2, 1000, 6), (5, 1, 0, 6)]
+                (0, 3, 2000, 6), (3, 2, 1000, 6)]
         outputs.append(output)
-    for fid in (0, 3, 5):
+    for fid in (0, 3):
         np.testing.assert_array_equal(pc._load_sequence(outputs[0], fid), pc._load_sequence(outputs[1], fid))
     assert pc._load_sequence(outputs[1], 0)[0].tolist() == [-1, 1, 1]
 
@@ -214,7 +214,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
             return 54
 
     module = SimpleNamespace(API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
-                             FLOW_API_VERSION=4, FlowReader=Reader)
+                             FLOW_API_VERSION=pc.DARKFLOW_FLOW_API_VERSION, FlowReader=Reader)
     monkeypatch.setitem(sys.modules, "darkflow_native", module)
     class ScapyReader:
         def __init__(self, path): pass
@@ -229,7 +229,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
     options = pc.PcapOptions(packet_limit=2)
     inventory = {"path": source.name, **pc._stat(source)}
     db = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
-    assert calls == [dict(active_timeout=120, idle_timeout=60, expiration_check_interval=5,
+    assert calls == [dict(active_timeout=120, idle_timeout=5, expiration_check_interval=5,
                           include_udp=True, packet_limit=2)]
     assert pc._raw_parse_options(options) != pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))
     with pc._read_db(db) as connection:
@@ -316,10 +316,10 @@ def test_real_native_flow_splits_and_signed_time(tmp_path):
               (3_000_000_000, _tcp(flags=0x10)), (4_000_000_000, _udp())]
     path = _pcap(tmp_path / "splits.pcap", frames)
     flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=1, expiration_check_interval=1, packet_limit=2))
-    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 1), (4, 6, 1), (5, 17, 1)]
-    assert [f[5] for f in flows] == ["TCP Reset", "Idle Timeout", "Exporter Shutdown", "Exporter Shutdown"]
+    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 1), (5, 17, 1)]
+    assert [f[5] for f in flows] == ["TCP Reset", "Idle Timeout", "Exporter Shutdown"]
     np.testing.assert_array_equal(_flow_matrix(flows[0])[[0, 2]], [[-1, 1], [0, -5]])
-    assert stats[:2] == (6, 6)
+    assert stats[:2] == (6, 5)
 
 
 def test_real_native_flow_matches_cli(tmp_path):
@@ -668,7 +668,7 @@ def test_native_reused_tuple_has_independent_generations_and_pcaps(tmp_path, cap
         path = _pcap(tmp_path / name, timed)
         flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=240, active_timeout=3600, packet_limit=5))
         assert [f[:3] for f in flows] == [(0, 6, 5), (5, 6, 5), (10, 6, 5)]
-        assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout", "Exporter Shutdown"]
+        assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout"]
         assert stats[:2] == (15, 15)
         assert [np.frombuffer(f[8], dtype="<u8").tolist() for f in flows] == [list(range(i,i+5)) for i in (0,5,10)]
         sources.append({"path": name, "label": 1, **pc._stat(path)})
@@ -745,11 +745,12 @@ def test_native_default_long_connection_bounded_and_packet_conservation(tmp_path
     source = _pcap(tmp_path / "long.pcap", [(t * 1_000_000_000, _tcp(flags=16)) for t in range(301)])
     reader = module.FlowReader(str(source), packet_limit=5)
     flows, stats = _collect_native_flows(reader)
-    assert [f[:3] for f in flows] == [(0, 6, 121), (121, 6, 121), (242, 6, 59)]
-    assert [f[5] for f in flows] == ["Active Timeout", "Active Timeout", "Exporter Shutdown"]
-    assert stats[:2] == (301, 301)
+    assert [f[:3] for f in flows] == [(0, 6, 121)]
+    assert [f[5] for f in flows] == ["Active Timeout"]
+    assert stats[:2] == (301, 121)
+    assert reader.discarded_continuation_packet_count == 180
     assert reader.pending_flow_counts == (0, 0)
-    assert [len(f[8]) // 8 for f in flows] == [5, 5, 5]
+    assert [len(f[8]) // 8 for f in flows] == [5]
     uncapped, _ = _collect_native_flows(module.FlowReader(str(source)))
     assert [f[:6] for f in flows] == [f[:6] for f in uncapped]
 
@@ -766,9 +767,9 @@ def test_native_synack_restart_and_precise_timeout(tmp_path):
         (1_000_006_000, _tcp(flags=16, seq=21)),
     ])
     flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=1, active_timeout=100))
-    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 3), (6, 6, 1)]
-    assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout", "Exporter Shutdown"]
-    assert stats[:2] == (7, 7)
+    assert [f[:3] for f in flows] == [(0, 6, 3), (3, 6, 3)]
+    assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout"]
+    assert stats[:2] == (7, 6)
 
 
 def _cache_test_flow(fid, value, cause="Exporter Shutdown"):
@@ -841,3 +842,72 @@ def test_native_cache_duplicate_instance_id_fails_without_overwriting(tmp_path, 
     with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed: flows.id"):
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
     assert not output.exists() and not list(tmp_path.glob("*.tmp"))
+
+
+def test_native_reopen_policy_matches_scapy_after_active_timeout(tmp_path):
+    _native_module()
+    pytest.importorskip("scapy.all")
+    frames = [(0, _tcp(flags=2, seq=100)),
+              (1_000_000_000, _tcp(reverse=True, flags=18, seq=500, ack=101))]
+    frames += [(i * 1_000_000_000, _tcp(flags=16)) for i in range(2, 125)]
+    frames += [(125_000_000_000, _tcp(flags=2, seq=100)),
+               (126_000_000_000, _tcp(reverse=True, flags=18, seq=500, ack=101)),
+               (127_000_000_000, _tcp(flags=4)),
+               (128_000_000_000, _tcp(flags=2, seq=200)),
+               (129_000_000_000, _tcp(reverse=True, flags=18, seq=600, ack=201)),
+               (130_000_000_000, _tcp(flags=16))]
+    source = _pcap(tmp_path / "reopen.pcap", frames)
+    outputs = []
+    for backend in ("darkflow", "scapy"):
+        options = pc.PcapOptions(parser_backend=backend, packet_limit=3)
+        output = tmp_path / f"{backend}.sqlite3"
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+        with pc._read_db(output) as db:
+            assert db.execute("SELECT * FROM flow_stats ORDER BY id").fetchall() == [
+                (0, 121, 120_000_000_000, 6), (128, 3, 2_000_000_000, 6)]
+            capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
+            assert capture["accepted_packet_count"] == 124
+            assert capture["discarded_continuation_packet_count"] == 7
+            assert capture["decoded_transport_packet_count"] == 131
+        outputs.append(output)
+    for fid in (0, 128):
+        np.testing.assert_array_equal(pc._load_sequence(outputs[0], fid), pc._load_sequence(outputs[1], fid))
+
+
+def test_native_cache_counts_deliberately_discarded_tail(tmp_path, monkeypatch):
+    class Reader:
+        discarded_continuation_packet_count = 7
+        def read_batch(self):
+            return ([_cache_test_flow(0, 80)], (12, 5, 100_000, 104_000, 0, 0), True)
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: Reader())
+    source = tmp_path / "capture.pcap"
+    source.write_bytes(b"capture")
+    options = pc.PcapOptions(packet_limit=5)
+    output = tmp_path / "raw.sqlite3"
+    pc._extract_to_sqlite(source, output, options, _identity(source, options))
+    with pc._read_db(output) as db:
+        capture = json.loads(db.execute("SELECT json FROM capture_stats").fetchone()[0])
+        assert capture["accepted_packet_count"] == 5
+        assert capture["decoded_transport_packet_count"] == 12
+        assert capture["discarded_continuation_packet_count"] == 7
+        assert db.execute("SELECT id,packet_count FROM flow_stats").fetchall() == [(0, 5)]
+
+
+def test_native_cache_different_ids_cannot_share_retained_packet(tmp_path, monkeypatch):
+    import sqlite3
+    class Reader:
+        def __init__(self):
+            self.batches = iter([
+                ([_cache_test_flow(0, 80)], (5, 5, 100_000, 104_000, 0, 0), False),
+                ([_cache_test_flow(3, 120)], (10, 10, 100_000, 104_000, 0, 0), True),
+            ])
+        def read_batch(self):
+            return next(self.batches)
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *args: Reader())
+    source = tmp_path / "capture.pcap"
+    source.write_bytes(b"capture")
+    options = pc.PcapOptions(packet_limit=5)
+    output = tmp_path / "raw.sqlite3"
+    with pytest.raises(sqlite3.IntegrityError, match="native_prefix_ordinals.ordinal"):
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+    assert not output.exists()

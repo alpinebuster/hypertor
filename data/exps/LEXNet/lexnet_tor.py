@@ -1216,7 +1216,7 @@ def parser():
 
     p.add_argument("--active-timeout", type=int, default=120)
     for k, v in dict(
-        idle_timeout=60.0,
+        idle_timeout=5.0,
         train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,

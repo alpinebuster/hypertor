@@ -38,10 +38,17 @@ replay uses Scapy directly; its model environment needs no binding.
   inferred initiating sequence. A SYN-ACK with a different initiating or
   responder ISN can also start a new generation if the new SYN was missed.
   RST or both FINs acknowledged closes the flow.
-- Idle timeout defaults to 60 whole seconds, active timeout to 120 seconds;
+- Idle timeout defaults to 5 whole seconds, active timeout to 120 seconds;
   the native strict microsecond expiry rule and 5-second capture-clock sweep are used.
-  On lookup, an expired flow closes before the new packet joins it, regardless
-  of sweep timing. Configure both with `--pcap_idle_timeout` and
+  These numeric defaults match CICFlowMeter's 120s flow timeout and 5s
+  activity timeout; upstream uses the latter for active/idle statistics,
+  not as a strict eviction rule. Here it is a hard idle expiry.
+  An expired flow is exported once. TCP history remains until capture EOF:
+  packets of the same tuple cannot open another sample unless a distinct
+  initiating SYN or SYN-ACK supplies new handshake evidence. A first-seen
+  tuple can start midstream. FIN/RST and idle export use the same guard.
+  UDP has no handshake: it can reopen after a genuine gap greater than the
+  idle timeout, measured including discarded packets. Configure both with `--pcap_idle_timeout` and
   `--pcap_active_timeout` (ABSl), `--idle-timeout` and `--active-timeout`
   (runner), or `IDLE_TIMEOUT` and `ACTIVE_TIMEOUT` (shell).
   End of capture closes remaining flows. Capture-clock sweeps use the greatest
@@ -66,7 +73,7 @@ in HyperTor. A native tail-only truncation can preserve complete records.
 Raw cache publishing is atomic. Per-capture effective backend and failure
 reason are recorded in statistics and paired-view metadata.
 
-Raw schema version 10 and view version 13 invalidate prior caches. Both backend
+Raw schema version 13 and view version 16 invalidate prior caches. Both backend
 choices and their effective per-capture provenance enter cache identity.
 Byte and paired feature caches have their own bumped schemas. Re-extract and
 retrain; do not compare new results against checkpoints using old flow pools.
@@ -79,7 +86,7 @@ For evaluation of cross-capture generalization, audit or separately group
 splits by PCAP. Compare raw, eligible and retained counts, packet counts,
 durations and per-capture fallback before attributing accuracy changes to
 flow extraction. The native cause histogram separates TCP restart, idle,
-active, reset/FIN and EOF; raw logs report total/accepted/rejected records.
+active, reset/FIN and EOF; raw logs report total/accepted/rejected records plus deliberately discarded continuations. Accepted means assigned to an exported flow, not all decodable transport packets.
 Do not infer parser packet loss from a smaller flow count alone. A matching lifecycle does not imply identical decoder
 coverage for malformed captures or uncommon linktypes.
 
@@ -98,4 +105,4 @@ without the native compiler or GPU.
 
 ### Diagnosing low flow counts
 
-`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, new TCP generation, or EOF. The new default bounds the lifetime of a continuously active connection; it does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.
+`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, new TCP generation, or EOF. The timeout exports one prefix-bearing sample for the connection, not repeated samples of its middle or tail. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.

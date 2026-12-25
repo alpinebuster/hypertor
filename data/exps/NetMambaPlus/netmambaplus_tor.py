@@ -574,7 +574,7 @@ def evaluate(data, args, model, groups, device):
         pcap_flow_mode=data["meta"].get("pcap_flow_mode", "cicflowmeter"),
         pcap_backend=data["meta"].get("pcap_backend", "unknown"),
         sequence_source=data["meta"].get("sequence_source", "unknown"),
-        idle_timeout=data["meta"].get("idle_timeout", 120.0),
+        idle_timeout=data["meta"].get("idle_timeout", 5.0),
         deduplicate=data["meta"].get("deduplicate", True),
         protocol_counts=data["meta"].get("protocol_counts", {}),
         meta_model_params_m=None,

@@ -236,7 +236,7 @@ def test_adapter_backend_flags(relative):
         assert not hasattr(defaults, "pcap_backend")
     else:
         assert defaults.pcap_backend == "darkflow"
-    assert defaults.idle_timeout == 60.0
+    assert defaults.idle_timeout == 5.0
     assert defaults.include_udp is True and defaults.deduplicate is False
     if relative.startswith(("MAML/", "ProtoNet/", "MetaRockETC/")):
         assert defaults.simulation_views_per_flow == 2

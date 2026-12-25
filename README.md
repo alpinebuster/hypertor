@@ -19,57 +19,6 @@ We integrate adaptive prototype allocation with Transformer-based weight generat
 We design a hypernetwork that generates task-conditioned CNN parameters from a small labeled support set. Class-specific query tokens aggregate relevant support features through attention to generate class-specific weights, emulating the feature aggregation effect of a single MAML gradient step. The high-capacity Transformer handles much of the task-adaptation complexity, allowing the generated classifier to remain lightweight. The attention mechanism further supports the incorporation of unlabeled traffic into weight generation.
 
 ## Getting Started
-
-```txt
-   ┌───────────────────────────────┐
-   │ (a) Generate a Few-Shot       │
-   │     Episode (Support + Query) │
-   └───────────────┬───────────────┘
-                   │
-          ┌────────┴──────────────┐
-          ▼                       ▼
-   ┌──────────────────┐  ┌─────────────────┐
-   │ Extract Handshake│  │ Encode Labeled  │
-   │ Fingerprints     │  │ Support Samples │
-   └────────┬─────────┘  └─────────┬───────┘
-            ▼                      │
-   ┌─────────────────┐             │
-   │ Fingerprint-    │             │
-   │ Guided Retrieval│             │
-   │ of Unlabeled    │             │
-   │ Auxiliary Flows │             │
-   └────────┬────────┘             │
-            ▼                      ▼
-   ┌─────────────────┐  ┌─────────────────┐
-   │ Unlabeled       │  │ Labeled Support │
-   │ Context Tokens  │  │ Tokens          │
-   └────────┬────────┘  └──────────┬──────┘
-            └──────────┬───────────┘
-                       ▼
-   ┌───────────────────────────────┐
-   │ (b) Transformer-Based         │
-   │     Hypernetwork              │
-   │     Context-Aware Attention   │
-   │     Generates CNN + VP + PL   │
-   └───────────────┬───────────────┘
-                   │
-                   ▼
-   ┌───────────────────────────────┐
-   │ (c) Pass Query Samples through│
-   │     Generated Target Model    │
-   │     and Compute Query Loss    │
-   └───────────────┬───────────────┘
-                   │
-                   ▼
-   ┌───────────────────────────────┐
-   │ Backpropagate to Update       │
-   │ Transformer and VP            │
-   │                               │
-   │ Small-Batch PL Updates        │
-   │ within the Push Cycle         │
-   └───────────────────────────────┘
-```
-
 ### Native DarkFlow PCAP extraction
 
 For direct `.pcap`/`.pcapng` input, HyperTor uses the Rust DarkFlow submodule
