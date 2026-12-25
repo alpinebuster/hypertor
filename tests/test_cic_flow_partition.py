@@ -97,14 +97,14 @@ def test_fin_ack_and_syn_ack_first(tmp_path, monkeypatch):
 
 def test_idle_and_signed_time(tmp_path, monkeypatch):
     db, rows, _ = extract(tmp_path, monkeypatch, [pkt(100), pkt(70, reverse=True), pkt(110),
-                                                  pkt(350), pkt(591, reverse=True)])
+                                                  pkt(350), pkt(591, reverse=True)], idle_timeout=240, active_timeout=3600)
     assert rows == [(4, 280*NS, 6, 4), (1, 0, 6, 1)]
     assert pc._load_sequence(db, 0)[2].tolist() == [0, -30e6, 10e6, 250e6]
 
 
 def test_active_timeout_and_tcp_only(tmp_path, monkeypatch):
     packets = [pkt(t) for t in range(0, 3601, 200)] + [pkt(3601), pkt(3602, protocol=17)]
-    _, rows, _ = extract(tmp_path, monkeypatch, packets, include_udp=False)
+    _, rows, _ = extract(tmp_path, monkeypatch, packets, include_udp=False, idle_timeout=240, active_timeout=3600)
     assert rows == [(19, 3600*NS, 6, 19), (1, 0, 6, 1)]
 
 
@@ -191,3 +191,23 @@ def test_syn_ack_only_generation_and_subsecond_expiry(tmp_path, monkeypatch):
     _, rows, _ = extract(tmp_path, monkeypatch, [pkt(0), pkt(1), pkt(2), pkt(2.000001)],
                          idle_timeout=100, active_timeout=2)
     assert [row[0] for row in rows] == [3, 1]
+
+
+def test_default_bounded_lifetime_and_prefix_inventory(tmp_path, monkeypatch):
+    # 301 continuously active packets, no SYN/FIN/RST. Native/Scapy default
+    # active timeout is strict >120s, not packet_limit-based fragmentation.
+    packets = [pkt(t) for t in range(301)]
+    db, rows, capture = extract(tmp_path, monkeypatch, packets, packet_limit=5)
+    assert rows == [(121, 120*NS, 6, 5), (121, 120*NS, 6, 5), (59, 58*NS, 6, 5)]
+    assert capture["stored_packet_count"] == 15
+    assert capture["max_flow_packets"] == 121
+    assert capture["prefix_capped_flows"] == 3
+    with pc._read_db(db) as conn:
+        assert conn.execute("SELECT id FROM flows ORDER BY id").fetchall() == [(0,), (121,), (242,)]
+    _, rows_full, _ = extract(tmp_path, monkeypatch, packets, packet_limit=256)
+    assert [r[:3] for r in rows_full] == [r[:3] for r in rows]
+
+
+def test_default_idle_expiry_before_active_timeout(tmp_path, monkeypatch):
+    _, rows, _ = extract(tmp_path, monkeypatch, [pkt(0), pkt(1), pkt(62), pkt(63)])
+    assert rows == [(2, NS, 6, 2), (2, NS, 6, 2)]

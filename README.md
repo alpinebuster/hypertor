@@ -109,8 +109,6 @@ and retains Python 3.10.13; no native binding is needed. NetMamba+ preparation
 uses the selected sequence backend and Scapy byte replay of the same flow
 ordinals. Install the native binding only in sequence-extraction environments
 (CPython 3.11+); the NetMamba+ model environment does not need it.
-Use `--pcap_idle_timeout=120 --pcap_active_timeout=600` to test shorter
-lifetimes; the existing defaults (240/3600 seconds) are unchanged.
 See [native PCAP cache integration](docs/darkflow-pcap-cache.md) for details.
 
 ### Running Examples

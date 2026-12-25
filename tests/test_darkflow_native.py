@@ -214,7 +214,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
             return 54
 
     module = SimpleNamespace(API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
-                             FLOW_API_VERSION=3, FlowReader=Reader)
+                             FLOW_API_VERSION=4, FlowReader=Reader)
     monkeypatch.setitem(sys.modules, "darkflow_native", module)
     class ScapyReader:
         def __init__(self, path): pass
@@ -229,7 +229,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
     options = pc.PcapOptions(packet_limit=2)
     inventory = {"path": source.name, **pc._stat(source)}
     db = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
-    assert calls == [dict(active_timeout=3600, idle_timeout=240, expiration_check_interval=60,
+    assert calls == [dict(active_timeout=120, idle_timeout=60, expiration_check_interval=5,
                           include_udp=True, packet_limit=2)]
     assert pc._raw_parse_options(options) != pc._raw_parse_options(dataclasses.replace(options, parser_backend="scapy"))
     with pc._read_db(db) as connection:
@@ -341,7 +341,7 @@ def test_real_native_flow_matches_cli(tmp_path):
         rows = csv.DictReader(stream)
         assert tuple(rows.fieldnames) == pc.FEATURE_NAMES
         expected = sorted(np.asarray([ast.literal_eval(row[name]) for name in pc.FEATURE_NAMES], dtype="<f8").tobytes() for row in rows)
-    flows, _ = _collect_native_flows(module.FlowReader(str(source)))
+    flows, _ = _collect_native_flows(module.FlowReader(str(source), active_timeout=3600, idle_timeout=120, expiration_check_interval=60))
     assert sorted(f[6] for f in flows) == expected
 
 
@@ -666,7 +666,7 @@ def test_native_reused_tuple_has_independent_generations_and_pcaps(tmp_path, cap
     sources = []
     for name in ("a.pcap", "b.pcap"):
         path = _pcap(tmp_path / name, timed)
-        flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=240, packet_limit=5))
+        flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=240, active_timeout=3600, packet_limit=5))
         assert [f[:3] for f in flows] == [(0, 6, 5), (5, 6, 5), (10, 6, 5)]
         assert [f[5] for f in flows] == ["TCP New SYN", "Idle Timeout", "Exporter Shutdown"]
         assert stats[:2] == (15, 15)
@@ -738,6 +738,20 @@ def test_view_hash_logs_actual_identity_on_every_call(caplog, tmp_path):
             pc.log_pcap_view_hash("a" * 64, "tcub", "maml/train-test", tmp_path / "cache.npz")
     assert caplog.text.count("[PCAP VIEW HASH] hash=" + "a" * 64) == 2
 
+
+def test_native_default_long_connection_bounded_and_packet_conservation(tmp_path):
+    _native_module()
+    module = pc._load_darkflow_flow_native()
+    source = _pcap(tmp_path / "long.pcap", [(t * 1_000_000_000, _tcp(flags=16)) for t in range(301)])
+    reader = module.FlowReader(str(source), packet_limit=5)
+    flows, stats = _collect_native_flows(reader)
+    assert [f[:3] for f in flows] == [(0, 6, 121), (121, 6, 121), (242, 6, 59)]
+    assert [f[5] for f in flows] == ["Active Timeout", "Active Timeout", "Exporter Shutdown"]
+    assert stats[:2] == (301, 301)
+    assert reader.pending_flow_counts == (0, 0)
+    assert [len(f[8]) // 8 for f in flows] == [5, 5, 5]
+    uncapped, _ = _collect_native_flows(module.FlowReader(str(source)))
+    assert [f[:6] for f in flows] == [f[:6] for f in uncapped]
 
 def test_native_synack_restart_and_precise_timeout(tmp_path):
     _native_module()

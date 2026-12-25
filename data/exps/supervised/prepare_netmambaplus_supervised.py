@@ -49,8 +49,8 @@ def parse_args():
         help="Fallback for recognized DarkFlow compatibility/binding failures",
     )
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
-    p.add_argument("--idle-timeout", type=float, default=240.0)
-    p.add_argument("--active-timeout", type=int, default=3600)
+    p.add_argument("--idle-timeout", type=float, default=60.0)
+    p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--min-flow-packets", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
@@ -186,7 +186,7 @@ def main():
         size_key=args.size_key,
         debias=args.debias,
         idle_timeout=args.idle_timeout,
-        active_timeout=getattr(args, "active_timeout", 3600),
+        active_timeout=getattr(args, "active_timeout", 120),
         packet_limit=args.packet_limit,
         min_flow_packets=args.min_flow_packets,
         samples_per_label=args.samples_per_label,

@@ -107,7 +107,7 @@ def load_pool(args, augment):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
-        active_timeout=getattr(args, "active_timeout", 3600),
+        active_timeout=getattr(args, "active_timeout", 120),
         label_map=args.label_map,
         strict_labels=True,
         deduplicate=args.deduplicate,
@@ -1053,7 +1053,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         pcap_flow_mode="cicflowmeter",
         pcap_backend=args.pcap_backend,
         idle_timeout=args.idle_timeout,
-        active_timeout=getattr(args, "active_timeout", 3600),
+        active_timeout=getattr(args, "active_timeout", 120),
         deduplicate=args.deduplicate,
         meta_model_params_m=None,
         **stats,
@@ -1214,9 +1214,9 @@ def parser():
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
 
-    p.add_argument("--active-timeout", type=int, default=3600)
+    p.add_argument("--active-timeout", type=int, default=120)
     for k, v in dict(
-        idle_timeout=240.0,
+        idle_timeout=60.0,
         train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,

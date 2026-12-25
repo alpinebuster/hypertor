@@ -35,15 +35,15 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 10
-VIEW_CACHE_VERSION = 13  # New native TCP generation semantics and per-PCAP fallback.
+RAW_CACHE_VERSION = 11
+VIEW_CACHE_VERSION = 14  # Bounded lifetime defaults and capture-clock sweeps.
 # Single flow contract: CIC-style bidirectional transport flows, with native
 # DarkFlow lifecycle semantics also implemented by the Scapy fallback.
-CIC_IDLE_TIMEOUT = 240.0
+CIC_IDLE_TIMEOUT = 60.0
 FLOW_MODE = "cicflowmeter"
-DARKFLOW_FLOW_API_VERSION = 3
-DARKFLOW_ACTIVE_TIMEOUT = 3600
-DARKFLOW_EXPIRATION_CHECK_INTERVAL = 60
+DARKFLOW_FLOW_API_VERSION = 4
+DARKFLOW_ACTIVE_TIMEOUT = 120
+DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
 PARSER_BACKENDS = ("darkflow", "scapy")
 FALLBACK_BACKENDS = ("none", "scapy")
 DARKFLOW_API_VERSION = 1
@@ -255,12 +255,12 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "include_udp": bool(options.include_udp),
         "flow_mode": options.flow_mode,
         "parser_backend": options.parser_backend,
+        "expiration_check_interval": DARKFLOW_EXPIRATION_CHECK_INTERVAL,
     }
     _validate_pcap_options(options)
     if options.parser_backend == "darkflow":
         settings.update(
             native_flow_api_version=DARKFLOW_FLOW_API_VERSION,
-            expiration_check_interval=DARKFLOW_EXPIRATION_CHECK_INTERVAL,
         )
     return settings
 
@@ -637,10 +637,13 @@ def _iter_scapy_packet_records(
             packet_count = 0
             next_sweep = None
             pending_sweep = None
+            capture_clock = None
             for packet in packets:
                 packet_count += 1
                 time_ns = int(packet.time * 1_000_000_000)
                 clock = time_ns // 1000 * 1000
+                capture_clock = clock if capture_clock is None else max(capture_clock, clock)
+                clock = capture_clock
                 if next_sweep is None or clock >= next_sweep:
                     pending_sweep = clock
                     next_sweep = clock + DARKFLOW_EXPIRATION_CHECK_INTERVAL * 1_000_000_000
@@ -918,7 +921,9 @@ def _extract_native_flows(connection, path, options, capture, progress):
             count += 1
         (capture["packet_count"], capture["accepted_packet_count"], capture["first_ns"],
          capture["last_ns"], capture["timestamp_regressions"], capture["max_backward_ns"]) = stats
-        progress(capture["packet_count"], capture["accepted_packet_count"], count)
+        progress(capture["packet_count"], capture["accepted_packet_count"], count,
+                 completed_packets=processed,
+                 pending_flows=getattr(reader, "pending_flow_counts", None))
     if processed != capture["accepted_packet_count"]:
         raise RuntimeError("DarkFlow flow/packet inventory mismatch; no cache published")
     # The native reader has already validated and retained every complete
@@ -957,7 +962,7 @@ def _extract_to_sqlite(
     )
     os.close(fd)
     connection = sqlite3.connect(name)
-    count = processed = 0
+    count = processed = finalized_packet_count = 0
     capture = {
         "packet_count": 0,
         "first_ns": None,
@@ -976,7 +981,8 @@ def _extract_to_sqlite(
     last_report_at = started_at
     last_report_packet = 0
 
-    def report_progress(packet_count: int, native_processed=None, native_count=None) -> None:
+    def report_progress(packet_count: int, native_processed=None, native_count=None,
+                        *, completed_packets=None, pending_flows=None) -> None:
         nonlocal last_report_at, last_report_packet
         now = time.monotonic()
         if (
@@ -985,13 +991,21 @@ def _extract_to_sqlite(
         ):
             return
         elapsed = max(now - started_at, 1e-9)
+        accepted = processed if native_processed is None else native_processed
+        finalized = finalized_packet_count if completed_packets is None else completed_packets
+        capture_span = ((capture["last_ns"] - capture["first_ns"]) / 1e9
+                        if capture["first_ns"] is not None else 0.0)
         LOG.info(
             "[RAW BUILD PROGRESS] %s | packets=%d | transport=%d | "
-            "completed_flows=%d | elapsed=%.1fs | speed=%.0f pkt/s",
+            "completed_flows=%d | pending_packets=%d | active/queued_flows=%s | "
+            "capture_span_s=%.3f | elapsed=%.1fs | speed=%.0f pkt/s",
             path.name,
             packet_count,
-            processed if native_processed is None else native_processed,
+            accepted,
             count if native_count is None else native_count,
+            accepted - finalized,
+            pending_flows if pending_flows is not None else "n/a",
+            capture_span,
             elapsed,
             packet_count / elapsed,
         )
@@ -999,13 +1013,14 @@ def _extract_to_sqlite(
         last_report_packet = packet_count
 
     LOG.info(
-        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | backend=%s | udp=%s | packet_limit=%d",
+        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | backend=%s | udp=%s | packet_limit=%d | idle_s=%s | active_s=%s | sweep_s=%s",
         path.name,
         initial_stat["size"] / (1024 * 1024),
         options.flow_mode,
         options.parser_backend,
         options.include_udp,
         options.packet_limit,
+        options.idle_timeout, options.active_timeout, DARKFLOW_EXPIRATION_CHECK_INTERVAL,
     )
 
     try:
@@ -1069,6 +1084,7 @@ def _extract_to_sqlite(
                 if packet is None:
                     finish(flow)
                     count += 1
+                    finalized_packet_count += flow.full_n
                 else:
                     processed += 1
                     if flow.rows is not None:
@@ -1077,6 +1093,33 @@ def _extract_to_sqlite(
                         if len(flow.rows) >= options.packet_limit:
                             flush(flow)
 
+        # Validate the completed inventory before atomically publishing the DB.
+        # Full-flow counts and saved prefix counts are different quantities.
+        row_count, full_packets, stored_packets, max_packets, max_duration_ns, capped = connection.execute(
+            "SELECT COUNT(*), COALESCE(SUM(s.packet_count),0), COALESCE(SUM(f.n),0), "
+            "COALESCE(MAX(s.packet_count),0), COALESCE(MAX(s.duration_ns),0), "
+            "COALESCE(SUM(s.packet_count > f.n),0) FROM flow_stats s JOIN flows f ON s.id=f.id"
+        ).fetchone()
+        if (row_count != count or full_packets != processed
+                or connection.execute("SELECT COUNT(*) FROM flows").fetchone()[0] != count
+                or connection.execute("SELECT COUNT(*) FROM flow_stats").fetchone()[0] != count):
+            raise RuntimeError("Raw flow/cache inventory mismatch; no cache published")
+        if options.parser_backend == "darkflow" and (
+            connection.execute("SELECT COUNT(*) FROM native_flow_meta").fetchone()[0] != count
+            or connection.execute(
+                "SELECT COUNT(*) FROM native_flow_meta m JOIN flows f ON m.id=f.id"
+            ).fetchone()[0] != count
+        ):
+            raise RuntimeError("Native flow metadata inventory mismatch; no cache published")
+        capture.update(stored_packet_count=stored_packets, max_flow_packets=max_packets,
+                       max_flow_duration_ns=max_duration_ns, prefix_capped_flows=capped)
+        capture_span = ((capture["last_ns"] - capture["first_ns"]) / 1e9
+                        if capture["first_ns"] is not None else 0.0)
+        LOG.info("[RAW FLOW INVENTORY] %s | capture_span_s=%.3f | flows=%d | "
+                 "full_packets=%d | stored_packets=%d | prefix_capped_flows=%d | "
+                 "max_flow_packets=%d | max_flow_duration_s=%.3f",
+                 path.name, capture_span, count, full_packets, stored_packets, capped,
+                 max_packets, max_duration_ns / 1e9)
         capture["flow_count"] = count
         capture["accepted_packet_count"] = processed
         capture.pop("_last_seen_ns", None)

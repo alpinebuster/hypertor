@@ -335,7 +335,7 @@ def prepare(args):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
-        active_timeout=getattr(args, "active_timeout", 3600),
+        active_timeout=getattr(args, "active_timeout", 120),
         label_map=str(Path(args.label_map).expanduser().resolve())
         if args.label_map
         else "",
@@ -647,8 +647,8 @@ def main():
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
         default="local-zero-ip-port",
     )
-    p.add_argument("--idle-timeout", type=float, default=240.0)
-    p.add_argument("--active-timeout", type=int, default=3600)
+    p.add_argument("--idle-timeout", type=float, default=60.0)
+    p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument(
         "--min-flow-packets",

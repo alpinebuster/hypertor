@@ -282,7 +282,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
         "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowcicflowmeter_"
-        "idle240p0_active3600_udp1_dedup0_clean_support_query_val_v7_"
+        "idle60p0_active120_udp1_dedup0_clean_support_query_val_v7_"
         "adaptivekq15_samples0/seed2026"
     )
     blocked = [

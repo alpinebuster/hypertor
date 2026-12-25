@@ -56,8 +56,8 @@ def parse_args():
         "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
         default="darkflow", help="DarkFlow PCAP extraction backend",
     )
-    p.add_argument("--idle-timeout", type=float, default=240.0)
-    p.add_argument("--active-timeout", type=int, default=3600)
+    p.add_argument("--idle-timeout", type=float, default=60.0)
+    p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument(
