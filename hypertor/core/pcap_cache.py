@@ -2579,6 +2579,17 @@ def load_pcap_dataset(
     }
     identity = _digest(signature)
     view_path = cache / "views" / (identity + ".npz")
+    # Log the effective view cache identity on every invocation, independently
+    # of whether the NPZ is served from cache or rebuilt below.
+    LOG.info(
+        "[PCAP VIEW HASH] hash=%s | dataset=%s | split=%s | "
+        "augmentation_view_index=%d | path=%s",
+        identity,
+        dataset,
+        split,
+        augmentation_view_index,
+        view_path,
+    )
     output = _load_view(view_path, identity, target, unlabeled=options.unlabeled)
     if output is None:
         LOG.info("[PCAP VIEW] Cache miss: %s", view_path)
