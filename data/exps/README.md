@@ -5,6 +5,11 @@ flow-level train/test split where supported. Use the corresponding
 `run_*_all.sh` launcher for full comparison runs; each launcher now records its
 own invocation and every child Python command automatically.
 
+All six adapters and supervised preparation share the `darkflow` flow
+contract (native or matching Scapy lifecycle). See
+[the PCAP cache contract](../../docs/darkflow-pcap-cache.md). Re-extract old
+`cicflowmeter` data and retrain; launcher output tags now use `flowdarkflow`.
+
 ## Capacity-aware few-shot episodes
 
 All six `run_*_all.sh` comparison launchers now use

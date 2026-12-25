@@ -43,12 +43,12 @@ def parse_labels(text):
 
 
 def validate_sequence_source(meta):
-    from hypertor.core.pcap_cache import sequence_source_from_manifest
+    from hypertor.core.pcap_cache import FLOW_MODE, sequence_source_from_manifest
     if meta.get("byte_backend") != "scapy" or meta.get("byte_source") != "scapy_packet_decoder":
         raise ValueError("NetMamba+ byte inputs must be decoded by Scapy")
     captures = meta.get("effective_capture_modes")
     expected = sequence_source_from_manifest(meta.get("pcap_backend"), captures)
-    if (meta.get("pcap_flow_mode") != "cicflowmeter"
+    if (meta.get("pcap_flow_mode") != FLOW_MODE
         or meta.get("sequence_source") != expected
         or (any(row.get("fallback_reason") for row in captures)
             and meta.get("pcap_fallback_backend") != "scapy")):
@@ -571,7 +571,7 @@ def evaluate(data, args, model, groups, device):
         ),
         augmentation_protocol="disabled_clean_support_clean_query_pretrained_checkpoint",
         include_udp=bool(data["meta"].get("include_udp", False)),
-        pcap_flow_mode=data["meta"].get("pcap_flow_mode", "cicflowmeter"),
+        pcap_flow_mode=data["meta"].get("pcap_flow_mode", "darkflow"),
         pcap_backend=data["meta"].get("pcap_backend", "unknown"),
         sequence_source=data["meta"].get("sequence_source", "unknown"),
         idle_timeout=data["meta"].get("idle_timeout", 5.0),
@@ -804,13 +804,13 @@ def main():
                 "augmentation_protocol": "disabled_clean_support_clean_query",
                 "byte_backend": "scapy",
                 "byte_source": "scapy_packet_decoder",
-                "pcap_flow_mode": "cicflowmeter",
+                "pcap_flow_mode": "darkflow",
                 "sequence_source": "darkflow_native_flow",
                 "effective_capture_modes": [
                     {
                         "path": "synthetic",
                         "parser_backend": "darkflow",
-                        "flow_mode": "cicflowmeter",
+                        "flow_mode": "darkflow",
                         "fallback_reason": None,
                     }
                 ],

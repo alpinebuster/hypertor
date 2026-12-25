@@ -376,13 +376,13 @@ def test_netmamba_cold_and_warm_cache_without_binding(tmp_path, monkeypatch):
         k_shot=1, q_query=1, adaptive_query=True, train_fraction=0.5, split_seed=2026, rebuild_cache=False)
     train, test, key, info = byte["prepare_data"](args, upstream)
     assert calls == [False, True]
-    assert info["pcap_backend"] == "scapy" and info["pcap_flow_mode"] == "cicflowmeter"
+    assert info["pcap_backend"] == "scapy" and info["pcap_flow_mode"] == "darkflow"
     assert train[1].shape == test[1].shape == (2, 1600)
     assert train[1].dtype == test[1].dtype == np.uint8
     raw_db, = (tmp_path / "cache/pcap/sc/raw").glob("*.sqlite3")
     with pc._read_db(raw_db) as db:
         options = json.loads(db.execute("SELECT json FROM meta").fetchone()[0])["parser_options"]
-        assert options["parser_backend"] == "scapy" and options["flow_mode"] == "cicflowmeter"
+        assert options["parser_backend"] == "scapy" and options["flow_mode"] == "darkflow"
     # The same backend must reuse its cache.
     train2, test2, key2, _ = byte["prepare_data"](args, upstream)
     assert key2 == key and calls == [False, True]

@@ -1153,7 +1153,7 @@ def main():
         augmentation_protocol="fit_only_sample_clean_or_augmented_view_clean_validation_and_test",
         train_fraction=args.train_fraction,
         include_udp=bool(args.include_udp),
-        pcap_flow_mode="cicflowmeter",
+        pcap_flow_mode=pc.FLOW_MODE,
         pcap_backend=args.pcap_backend,
         idle_timeout=args.idle_timeout,
         active_timeout=getattr(args, "active_timeout", 120),

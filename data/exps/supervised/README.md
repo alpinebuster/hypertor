@@ -35,12 +35,12 @@ Sequence extraction defaults to DarkFlow's native Rust FlowTable via the
 shared HyperTor raw SQLite cache. `PCAP_BACKEND=scapy` selects Scapy for
 sequences. NetMamba bytes always use Scapy; NetMamba+ bytes are replayed
 with Scapy using the sequence flow's packet ordinals. Both backends use the
-same capture-local lifecycle. `ACTIVE_TIMEOUT=120` ends feature collection;
-subsequent TCP packets do not create another sample without new handshake
-evidence. CICFlowMeter's 5-second activity threshold is not a TCP hard
-idle timeout. `IDLE_TIMEOUT=5` applies to UDP session boundaries only.
-TCP remains active until the active deadline, termination, new handshake or
-EOF. The 5-second expiration sweep interval does not define a new flow.
+same capture-local DarkFlow lifecycle. `ACTIVE_TIMEOUT=120` and
+`IDLE_TIMEOUT=5` apply to both TCP and UDP using strict whole-second expiry.
+TCP reset or acknowledged FINs close a flow. A new SYN does not split a live
+flow; after any export, any next transport packet can create a new instance.
+The 5-second expiration sweep interval does not itself define a new flow.
+Rebuild any data or checkpoints produced under the old `cicflowmeter` policy.
 Validation is used for checkpoint selection.
 Test metrics are computed only after loading the best Validation checkpoint.
 

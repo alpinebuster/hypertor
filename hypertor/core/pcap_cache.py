@@ -37,12 +37,11 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 16
-VIEW_CACHE_VERSION = 19  # Exclude flows with extreme capture timestamp outliers.
-# Single flow contract: CIC-style bidirectional transport flows, with native
-# DarkFlow lifecycle semantics also implemented by the Scapy fallback.
-CIC_IDLE_TIMEOUT = 5.0
-FLOW_MODE = "cicflowmeter"
+RAW_CACHE_VERSION = 17
+VIEW_CACHE_VERSION = 20  # DarkFlow lifecycle, including timeout continuations.
+# Single flow contract: native DarkFlow bidirectional transport lifecycle.
+DARKFLOW_IDLE_TIMEOUT = 5.0
+FLOW_MODE = "darkflow"
 DARKFLOW_FLOW_API_VERSION = 1
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
@@ -166,7 +165,7 @@ _DATASETS = {
 class PcapOptions:
     recursive: bool = False
     packet_limit: int = 256
-    idle_timeout: float = CIC_IDLE_TIMEOUT
+    idle_timeout: float = DARKFLOW_IDLE_TIMEOUT
     active_timeout: int = DARKFLOW_ACTIVE_TIMEOUT
     label_map: str = ""
     strict_labels: bool = True
@@ -213,12 +212,9 @@ class _Flow:
     origin: tuple[str, int]
     first_ns: int
     last_ns: int
-    syn_sequence: int | None
     protocol: int
     # First observed timestamp, in integer microseconds (not the minimum).
     sequence_first_us: int | None = None
-    syn_origin: tuple[str, int] | None = None
-    responder_syn: tuple[tuple[str, int], int] | None = None
     highest_ack: dict = dataclasses.field(default_factory=dict)
     fin_expected: dict = dataclasses.field(default_factory=dict)
     rows: list[list[float]] | None = dataclasses.field(default_factory=list)
@@ -262,9 +258,10 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "flow_mode": options.flow_mode,
         "parser_backend": options.parser_backend,
         "expiration_check_interval": DARKFLOW_EXPIRATION_CHECK_INTERVAL,
-        "reopen_policy": "new-tcp-handshake-or-udp-idle-v2",
-        "tcp_idle_policy": "activity-gap-not-expiration",
-        "timestamp_policy": "stream-prefix-median-day-verified-quarantine-v2",
+        "reopen_policy": "any-transport-after-export-v1",
+        "timeout_policy": "strict-whole-seconds-tcp-udp-v1",
+        "timestamp_policy": ("native-capture-clock-v1" if options.parser_backend == "darkflow"
+                             else "stream-prefix-median-day-verified-quarantine-v2"),
         "timestamp_reference_packets": TIMESTAMP_REFERENCE_PACKETS,
         "timestamp_outlier_days": TIMESTAMP_OUTLIER_DAYS,
     }
@@ -804,10 +801,11 @@ def _iter_scapy_packet_records(
                 # Never allow their original time to drive the capture clock.
                 time_ns, outlier = _trusted_packet_time(raw_ns, reference_day, first_inlier, capture_clock)
                 clock = time_ns // 1000 * 1000
+                # Native sweeps follow the current record, not a high-water mark.
+                # Keep the high-water mark only to place timestamp outliers.
                 capture_clock = clock if capture_clock is None else max(capture_clock, clock)
-                clock = capture_clock
                 if next_sweep is None or clock >= next_sweep:
-                    pending_sweep = clock
+                    pending_sweep = clock if pending_sweep is None else max(pending_sweep, clock)
                     next_sweep = clock + DARKFLOW_EXPIRATION_CHECK_INTERVAL * 1_000_000_000
                 # Include all captured packets, even non-TCP/UDP traffic.
                 _update_capture_stats(capture, raw_ns, outlier=outlier)
@@ -916,71 +914,25 @@ def _iter_scapy_packet_records(
         raise PcapReadError(f"Scapy cannot decode capture: {exc}") from exc
 
 
-@dataclasses.dataclass
-class _TcpHandshake:
-    seen: bool = False
-    initiator: tuple | None = None
-    syn_payload: int = 0
-    inferred: bool = False
-    responder: tuple | None = None
-
-    def starts_new(self, packet, src, dst, bare_syn, syn_ack):
-        if not self.seen:
-            return False
-        if bare_syn:
-            if self.initiator is None or self.initiator[0] != src:
-                return True
-            seq = self.initiator[1]
-            return ((seq - packet.sequence) & 0xffffffff) > packet.payload_length if self.inferred else seq != packet.sequence
-        if syn_ack:
-            acked = (packet.acknowledgment - 1) & 0xffffffff
-            matches = (self.initiator is not None and self.initiator[0] == dst
-                       and ((acked - self.initiator[1]) & 0xffffffff) <= self.syn_payload)
-            return not matches or (self.responder is not None and self.responder != (src, packet.sequence))
-        return False
-
-    def observe(self, packet, src, dst, bare_syn, syn_ack):
-        if not self.seen:
-            self.seen = True
-            if bare_syn:
-                self.initiator = (src, packet.sequence)
-                self.syn_payload = packet.payload_length
-            elif syn_ack:
-                self.initiator = (dst, (packet.acknowledgment - 1) & 0xffffffff)
-                self.inferred = True
-        elif bare_syn and self.inferred and not self.starts_new(packet, src, dst, bare_syn, syn_ack):
-            self.initiator = (src, packet.sequence)
-            self.syn_payload = packet.payload_length
-            self.inferred = False
-        elif bare_syn and self.initiator == (src, packet.sequence):
-            self.syn_payload = max(self.syn_payload, packet.payload_length)
-        if syn_ack:
-            self.responder = (src, packet.sequence)
-
-
 def _flow_events(packets, options: PcapOptions, inventory=None):
-    """Capture-local bidirectional flows, not consecutive timeout windows.
+    """Mirror FlowTable/BasicFlow: no handshake gate or retired-tuple history.
 
-    Export stops feature collection. A previously seen TCP tuple can reopen
-    only with new handshake evidence, not with DATA/ACK/FIN/RST from its tail.
-    CICFlowMeter activity timeout is not a TCP termination condition.
-    TCP collects through idle gaps until active timeout, actual termination,
-    new handshake, or EOF. UDP has no handshake: a gap greater than
-    idle_timeout starts a new session.
+    A live tuple is reused until active/idle expiry or TCP teardown. Any
+    subsequent transport packet can start a fresh instance, even midstream.
     """
     _validate_pcap_options(options)
     active = {}
-    history = {}  # Small handshake/timestamp records, never packet arrays.
-    last_instance = {}
     quarantined = set() if inventory is None else inventory.setdefault("_timestamp_quarantined_ids", set())
     second = 1_000_000_000
     next_check = None
-    clock = None
 
     def expired(flow, now):
-        return (max(0, now - flow.first_ns) > options.active_timeout * second
-                or (flow.protocol == 17
-                    and max(0, now - flow.last_ns) > options.idle_timeout * second))
+        # Rust uses saturating elapsed microseconds, integer division by one
+        # second, then strict >. E.g. idle=5 expires at 6s, not 5s + 1us.
+        def elapsed_seconds(start):
+            return min(max(0, (now - start) // 1000), 2**63 - 1) // 1_000_000
+        return (elapsed_seconds(flow.first_ns) > options.active_timeout
+                or elapsed_seconds(flow.last_ns) > options.idle_timeout)
 
     def acknowledges(ack, expected):
         return ack is not None and ((ack - expected) & 0xffffffff) < 0x80000000
@@ -991,52 +943,32 @@ def _flow_events(packets, options: PcapOptions, inventory=None):
         if inventory is not None:
             inventory["decoded_transport_packet_count"] = inventory.get("decoded_transport_packet_count", 0) + 1
         now = packet.time_ns // 1000 * 1000
-        clock = now if clock is None else max(clock, now)
         sweep = packet.sweep_ns
-        if packet.ordinal is None and (next_check is None or clock >= next_check):
-            sweep = clock
+        if packet.ordinal is None and (next_check is None or now >= next_check):
+            sweep = now
+            next_check = now + DARKFLOW_EXPIRATION_CHECK_INTERVAL * second
         if sweep is not None:
             for key, old in list(active.items()):
                 if expired(old, sweep):
                     del active[key]
                     yield old, None, None
-            next_check = sweep + DARKFLOW_EXPIRATION_CHECK_INTERVAL * second
         src, dst = (packet.src, packet.sport), (packet.dst, packet.dport)
         key = (packet.version, packet.protocol, *sorted((src, dst)))
         tcp = packet.protocol == 6
-        bare_syn = tcp and packet.flags & 2 and not packet.flags & 16
         syn_ack = tcp and packet.flags & 0x12 == 0x12
-        previous = history.get(key)
-        handshake, last = previous if previous is not None else (_TcpHandshake(), now)
-        restart = tcp and handshake.starts_new(packet, src, dst, bare_syn, syn_ack)
-        allow_new = previous is None or (restart if tcp else max(0, now - last) > options.idle_timeout * second)
         flow = active.get(key)
-        if flow is not None and (expired(flow, now) or restart):
+        if flow is not None and expired(flow, now):
             del active[key]
             yield flow, None, None
             flow = None
         if flow is None:
-            if not allow_new:
-                if packet.timestamp_outlier and key in last_instance:
-                    quarantined.add(last_instance[key])
-                if tcp:
-                    handshake.observe(packet, src, dst, bare_syn, syn_ack)
-                history[key] = (handshake, max(last, now))
-                if inventory is not None:
-                    inventory["discarded_continuation_packet_count"] = inventory.get("discarded_continuation_packet_count", 0) + 1
-                continue
-            handshake = _TcpHandshake()
             flow = _Flow(packet.ordinal if packet.ordinal is not None else ordinal,
-                         dst if syn_ack else src, now, now, None, packet.protocol)
+                         dst if syn_ack else src, now, now, packet.protocol)
             active[key] = flow
-        if tcp:
-            handshake.observe(packet, src, dst, bare_syn, syn_ack)
-        history[key] = (handshake, max(last, now))
         flow.first_ns = min(flow.first_ns, now)
         flow.last_ns = max(flow.last_ns, now)
         flow.min_packet_ns, flow.max_packet_ns = flow.first_ns, flow.last_ns
         flow.full_n += 1
-        last_instance[key] = flow.identity
         if packet.timestamp_outlier:
             quarantined.add(flow.identity)
         yield flow, packet, native
@@ -1158,12 +1090,11 @@ def _extract_native_flows(connection, path, options, capture, progress):
             count += 1
         (capture["packet_count"], capture["accepted_packet_count"], capture["first_ns"],
          capture["last_ns"], capture["timestamp_regressions"], capture["max_backward_ns"]) = stats
-        capture["discarded_continuation_packet_count"] = int(
-            getattr(reader, "discarded_continuation_packet_count", 0)
-        )
-        capture["decoded_transport_packet_count"] = (
-            capture["accepted_packet_count"] + capture["discarded_continuation_packet_count"]
-        )
+        # ABI 1 admits every decoded transport packet. Refuse a stale
+        # handshake-gated reader even if it advertises a compatible ABI.
+        if getattr(reader, "discarded_continuation_packet_count", 0):
+            raise DarkFlowUnavailableError("Incompatible DarkFlow lifecycle: discarded continuations")
+        capture["decoded_transport_packet_count"] = capture["accepted_packet_count"]
         progress(capture["packet_count"], capture["accepted_packet_count"], count,
                  completed_packets=processed,
                  pending_flows=getattr(reader, "pending_flow_counts", None))
@@ -1263,7 +1194,7 @@ def _extract_to_sqlite(
         last_report_packet = packet_count
 
     LOG.info(
-        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | backend=%s | udp=%s | packet_limit=%d | udp_idle_s=%s | active_s=%s | sweep_s=%s | tcp_idle_expiration=disabled",
+        "[RAW BUILD START] %s | size=%.2f MiB | mode=%s | backend=%s | udp=%s | packet_limit=%d | idle_s=%s | active_s=%s | sweep_s=%s | tcp_idle_expiration=enabled",
         path.name,
         initial_stat["size"] / (1024 * 1024),
         options.flow_mode,
@@ -1499,7 +1430,7 @@ def _replay_darkflow_selected(path, database, wanted, encode, options, identity,
                 prefix.append(packet)
             if position + 1 == total:
                 flow = _Flow(
-                    fid, ("", 0), first * 1000, last * 1000, None, protocol,
+                    fid, ("", 0), first * 1000, last * 1000, protocol,
                     full_n=full_n, min_packet_ns=first * 1000, max_packet_ns=last * 1000,
                 )
                 result[fid] = encode(flow, raw, prefix, lengths, times)
@@ -2091,7 +2022,7 @@ def _dataset_statistics(
     cache_key,
     *,
     include_udp: bool = True,
-    flow_mode: str = "cicflowmeter",
+    flow_mode: str = FLOW_MODE,
     parser_backend: str = "darkflow",
     fallback_backend: str = "scapy",
     skipped_pcaps=(),

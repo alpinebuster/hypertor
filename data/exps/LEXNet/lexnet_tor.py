@@ -1050,7 +1050,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         **query_metadata(args),
         tcp_aug=args.tcp_aug,
         include_udp=bool(args.include_udp),
-        pcap_flow_mode="cicflowmeter",
+        pcap_flow_mode=pc.FLOW_MODE,
         pcap_backend=args.pcap_backend,
         idle_timeout=args.idle_timeout,
         active_timeout=getattr(args, "active_timeout", 120),

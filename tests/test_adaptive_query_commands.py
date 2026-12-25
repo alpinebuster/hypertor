@@ -249,12 +249,12 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     matrix = json.loads(matrix_paths[0].read_text())
     assert matrix["protocol"]["gpu_pool"] == list(devices)
     assert matrix["protocol"]["pcap_backend"] == "darkflow"
-    assert matrix["protocol"]["pcap_flow_mode"] == "cicflowmeter"
+    assert matrix["protocol"]["pcap_flow_mode"] == "darkflow"
     assert matrix["protocol"]["comparison_pcap_policies"]["NetMamba"] == {
-        "pcap_backend": "scapy", "pcap_flow_mode": "cicflowmeter"
+        "pcap_backend": "scapy", "pcap_flow_mode": "darkflow"
     }
     assert matrix["protocol"]["comparison_pcap_policies"]["NetMambaPlus"] == {
-        "pcap_backend": "darkflow", "pcap_flow_mode": "cicflowmeter"
+        "pcap_backend": "darkflow", "pcap_flow_mode": "darkflow"
     }
     assert matrix["protocol"]["effective_split"] == [0.72, 0.08, 0.2]
     assert matrix["protocol"]["comparison_shots"] == [5, 10]
@@ -281,7 +281,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     )
     assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
-        "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowcicflowmeter_"
+        "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowdarkflow_"
         "idle5p0_active120_udp1_dedup0_clean_support_query_val_v7_"
         "adaptivekq15_samples0/seed2026"
     )
@@ -437,7 +437,7 @@ def test_experiment_pcap_backend_forwarded_and_isolated(backend):
         effective = "scapy" if model == "NetMamba" else backend
         assert env["PCAP_BACKEND"] == effective
         tag = launcher.comparison_split_tag(args, model)
-        assert f"_backend{effective}_flowcicflowmeter_" in tag
+        assert f"_backend{effective}_flowdarkflow_" in tag
     if backend != "darkflow":
         native = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
         assert out != launcher.job(native, {}, run, "test")[0]

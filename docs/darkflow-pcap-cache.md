@@ -1,8 +1,8 @@
 # PCAP backends and flow identity
 
 Only two backend choices are supported: `darkflow` (default) and `scapy`.
-The single flow contract is recorded as `cicflowmeter` in metadata; it is
-not a selectable mode or a promise of exact parity with upstream CICFlowMeter.
+The single flow contract is recorded as `darkflow` in metadata; it is
+not a selectable mode.
 DarkFlow's native flow lifecycle is the reference for this contract.
 
 ## Usage
@@ -33,28 +33,27 @@ replay uses Scapy directly; its model environment needs no binding.
   TCP/UDP are supported; UDP can be disabled. TCP and UDP cannot merge.
 - Identity is the first capture record ordinal, local to its source-specific
   raw SQLite file. The same five-tuple can produce several independent flows.
-  A new initiating SYN starts a new generation; retransmitted SYN with the
-  same initiator and initial sequence does not. SYN-ACK-first capture uses the
-  inferred initiating sequence. A SYN-ACK with a different initiating or
-  responder ISN can also start a new generation if the new SYN was missed.
-  RST or both FINs acknowledged closes the flow.
-- Idle timeout defaults to 5 whole seconds, active timeout to 120 seconds;
-  the native strict microsecond expiry rule and 5-second capture-clock sweep are used.
-  These numeric defaults match CICFlowMeter's 120s flow timeout and 5s
-  activity timeout; upstream uses the latter for active/idle statistics,
-  not as a strict eviction rule. Here it is a hard idle expiry.
-  An expired flow is exported once. TCP history remains until capture EOF:
-  packets of the same tuple cannot open another sample unless a distinct
-  initiating SYN or SYN-ACK supplies new handshake evidence. A first-seen
-  tuple can start midstream. FIN/RST and idle export use the same guard.
-  UDP has no handshake: it can reopen after a genuine gap greater than the
-  idle timeout, measured including discarded packets. Configure both with `--pcap_idle_timeout` and
-  `--pcap_active_timeout` (ABSl), `--idle-timeout` and `--active-timeout`
-  (runner), or `IDLE_TIMEOUT` and `ACTIVE_TIMEOUT` (shell).
-  End of capture closes remaining flows. Capture-clock sweeps use the greatest
-  observed timestamp (including nontransport records); raw feature timestamps
-  are unchanged. Feature prefix truncation does not
-  change membership, full packet count or observed flow duration.
+  A SYN or SYN-ACK, even with a different sequence number, does not split a
+  live tuple. RST or both FINs acknowledged closes the flow. After any export,
+  the next packet of that tuple starts a new flow (including ACK/DATA/FIN/RST).
+  No retired-tuple history or handshake admission gate is used.
+- HyperTor defaults to idle=5 and active=120 seconds for **both TCP and UDP**;
+  these are HyperTor experiment settings, not the standalone Rust defaults.
+  DarkFlow compares elapsed whole seconds using integer truncation and strict
+  `>` (idle=5 expires at 6 seconds, not at 5 seconds plus one microsecond).
+  Zero is not disabled. Active expiry takes precedence over idle expiry.
+  Configure both with `--pcap_idle_timeout` and `--pcap_active_timeout` (ABSl),
+  `--idle-timeout` and `--active-timeout` (runner), or `IDLE_TIMEOUT` and
+  `ACTIVE_TIMEOUT` (shell). Sweeps run on the current capture timestamp every
+  5 seconds, including nontransport records; a matching tuple is also checked
+  immediately before each update. End of capture exports remaining flows.
+  Feature prefix truncation does not change membership, full packet count or
+  observed flow duration.
+- The rolled-back native ABI 1 uses raw capture timestamps and has no native
+  timestamp-quarantine API. Scapy retains its existing extreme-timestamp
+  quarantine; the backend-specific timestamp policy is part of raw-cache
+  identity. Ordinary timestamp flow lifecycle parity does not imply identical
+  results for timestamp-corrupt captures.
 - Direction follows the first observed endpoint, except that a first SYN-ACK identifies the responder and reverses orientation. The raw 15-plane matrix
   keeps IP packet length, signed relative integer microseconds, flags, TTL
   and fragment indicators. Model views handle non-monotonic time consistently.
@@ -73,9 +72,10 @@ in HyperTor. A native tail-only truncation can preserve complete records.
 Raw cache publishing is atomic. Per-capture effective backend and failure
 reason are recorded in statistics and paired-view metadata.
 
-Raw schema version 13 and view version 16 invalidate prior caches. Both backend
+Raw schema version 17 and view version 20 invalidate prior caches. Both backend
 choices and their effective per-capture provenance enter cache identity.
-Byte and paired feature caches have their own bumped schemas. Re-extract and
+Byte and paired feature cache identities include the raw version and flow mode.
+Experiment directory names also include the new `flowdarkflow` tag. Re-extract and
 retrain; do not compare new results against checkpoints using old flow pools.
 
 File deduplication is disabled by default to preserve independent PCAPs,
@@ -85,8 +85,10 @@ identical or highly related captures may still produce correlated samples.
 For evaluation of cross-capture generalization, audit or separately group
 splits by PCAP. Compare raw, eligible and retained counts, packet counts,
 durations and per-capture fallback before attributing accuracy changes to
-flow extraction. The native cause histogram separates TCP restart, idle,
-active, reset/FIN and EOF; raw logs report total/accepted/rejected records plus deliberately discarded continuations. Accepted means assigned to an exported flow, not all decodable transport packets.
+flow extraction. The native cause histogram separates idle, active, reset/FIN and EOF;
+raw logs report total/accepted/rejected records. The legacy continuation-discard
+counter stays zero for the new contract. Scapy timestamp quarantine is accounted
+for separately.
 Do not infer parser packet loss from a smaller flow count alone. A matching lifecycle does not imply identical decoder
 coverage for malformed captures or uncommon linktypes.
 
@@ -105,4 +107,4 @@ without the native compiler or GPU.
 
 ### Diagnosing low flow counts
 
-`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, new TCP generation, or EOF. The timeout exports one prefix-bearing sample for the connection, not repeated samples of its middle or tail. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.
+`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, or EOF. Each timeout exports one prefix-bearing flow instance; the next packet of that tuple can start another instance. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.

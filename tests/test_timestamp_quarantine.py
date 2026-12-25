@@ -80,12 +80,9 @@ def test_timestamp_reference_failure_is_not_decoder_fallback(tmp_path):
     assert pc._darkflow_fallback_reason(error.value) is None
 
 
-@pytest.mark.parametrize('backend', ['scapy', 'darkflow'])
-def test_unstable_reference_never_publishes_cache(tmp_path, backend):
-    if backend == 'darkflow':
-        _native_module()
-    else:
-        pytest.importorskip('scapy.all')
+def test_unstable_reference_never_publishes_cache(tmp_path):
+    pytest.importorskip('scapy.all')
+    backend = 'scapy'
     source = tmp_path/'unstable.pcap'
     # First 4096 records all in the wrong era, then a larger normal era.
     # At least one early flow is finalized before the EOF rejection.
@@ -131,7 +128,7 @@ def _records():
     def packet(ns, **kw):
         return dataclasses.replace(pkt(0, **kw), time_ns=ns)
     # A has a bad leading SYN. B has a bad record after its prefix is full.
-    # C has a bad late tail after export, then a genuine new SYN. D is healthy.
+    # C has a bad late tail after export; its new flow is quarantined. D is healthy.
     return [packet(OLD, port=10001, flags=2, seq=10),
             packet(NORMAL, port=10002, flags=2, seq=20),
             packet(NORMAL + NS, port=10001),
@@ -173,17 +170,17 @@ def test_scapy_quarantine_whole_instance_and_replay(tmp_path, monkeypatch):
     db = tmp_path / 'raw.sqlite3'
     pc._extract_to_sqlite(source, db, options, _identity(source, options))
     with pc._read_db(db) as conn:
-        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,4), (8,2), (14,2)]
-        assert conn.execute('SELECT id FROM flows ORDER BY id').fetchall() == [(4,), (8,), (14,)]
+        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,3), (8,2), (11,2), (16,1)]
+        assert conn.execute('SELECT id FROM flows ORDER BY id').fetchall() == [(4,), (8,), (11,), (16,)]
         stats = json.loads(conn.execute('SELECT json FROM capture_stats').fetchone()[0])
     assert stats['timestamp_outlier_packet_count'] == 3
     assert stats['timestamp_quarantined_flow_count'] == 3
-    assert stats['timestamp_quarantined_packet_count'] == 8
+    assert stats['timestamp_quarantined_packet_count'] == 9
     assert stats['accepted_packet_count'] == 8
-    assert stats['discarded_continuation_packet_count'] == 1
+    assert stats['discarded_continuation_packet_count'] == 0
     assert stats['decoded_transport_packet_count'] == 17
     assert stats['last_ns'] - stats['first_ns'] == 13*NS
-    assert pc._replay_selected_flows(source, db, {4,8,14}, lambda f,*args:f.full_n) == {4:4,8:2,14:2}
+    assert pc._replay_selected_flows(source, db, {4,8,11,16}, lambda f,*args:f.full_n) == {4:3,8:2,11:2,16:1}
 
 
 def test_native_cache_removes_previously_exported_id_in_all_tables(tmp_path, monkeypatch):
@@ -198,8 +195,7 @@ def test_native_cache_removes_previously_exported_id_in_all_tables(tmp_path, mon
                 return [_cache_test_flow(0,80)], (5,5,100000,104000,0,0), False
             self.timestamp_outlier_packet_count = 1
             self.timestamp_quarantined_flow_ids = [0]
-            self.discarded_continuation_packet_count = 1
-            return [_cache_test_flow(5,120)], (11,10,100000,104000,1,1000), True
+            return [_cache_test_flow(5,120)], (10,10,100000,104000,1,1000), True
     monkeypatch.setattr(pc, '_native_flow_reader', lambda *args: Reader())
     source = tmp_path / 'chat.pcap'; source.write_bytes(b'synthetic')
     db = tmp_path / 'raw.sqlite3'; options = pc.PcapOptions(packet_limit=5)
@@ -211,7 +207,7 @@ def test_native_cache_removes_previously_exported_id_in_all_tables(tmp_path, mon
     assert stats['timestamp_quarantined_flow_count'] == 1
     assert stats['timestamp_quarantined_packet_count'] == 5
     assert stats['accepted_packet_count'] == 5
-    assert stats['decoded_transport_packet_count'] == 11
+    assert stats['decoded_transport_packet_count'] == 10
 
 
 def _write_real_capture(path):
@@ -223,26 +219,18 @@ def _write_real_capture(path):
     return _pcap(path, frames)
 
 
-@pytest.mark.parametrize('backend', ['scapy','darkflow'])
-def test_real_capture_quarantine(tmp_path, backend):
-    if backend == 'darkflow':
-        _native_module()
-    else:
-        pytest.importorskip('scapy.all')
+def test_real_capture_quarantine(tmp_path):
+    pytest.importorskip('scapy.all')
+    backend = 'scapy'
     source = _write_real_capture(tmp_path/'time.pcap')
     options = pc.PcapOptions(parser_backend=backend, packet_limit=1)
     db = tmp_path/'raw.sqlite3'
     pc._extract_to_sqlite(source, db, options, _identity(source, options))
     with pc._read_db(db) as conn:
-        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,4),(8,2),(14,2)]
+        assert conn.execute('SELECT id,packet_count FROM flow_stats ORDER BY id').fetchall() == [(4,3),(8,2),(11,2),(16,1)]
         stats = json.loads(conn.execute('SELECT json FROM capture_stats').fetchone()[0])
     assert stats['timestamp_quarantined_flow_count'] == 3
     assert stats['timestamp_outlier_packet_count'] == 3
-    if backend == 'darkflow':
-        reader = pc._native_flow_reader(source, options)
-        flows, _ = _collect_native_flows(reader, batch_size=1)
-        assert reader.timestamp_quarantined_flow_ids == [0,1,11]
-        assert [f[0] for f in flows if f[0] not in reader.timestamp_quarantined_flow_ids] == [4,8,14]
 
 
 def test_late_native_reference_failure_removes_provisional_cache(tmp_path, monkeypatch):
@@ -270,3 +258,23 @@ def test_stream_allows_median_shift_without_classification_change():
     times = [NORMAL]*4096 + [NORMAL+34*pc.TIMESTAMP_DAY_NS]*4097 + [FUTURE]
     source = (SimpleNamespace(time=Decimal(ns) / NS) for ns in times)
     assert [row[1] for row in pc._buffered_timestamp_packets(source)] == times
+
+
+def test_rolled_back_native_reader_uses_raw_capture_clock(tmp_path):
+    # FLOW_API_VERSION=1 from the rolled-back source does not implement
+    # timestamp quarantine. Preserve its raw timestamps rather than asserting
+    # a removed reader property or silently skipping the native integration.
+    _native_module()
+    source = _pcap(tmp_path / 'native-clock.pcap', [
+        (OLD-1_700_000_000*NS, _tcp(flags=2)),
+        (NORMAL-1_700_000_000*NS, _tcp(flags=16)),
+        (NORMAL+NS-1_700_000_000*NS, _tcp(flags=4)),
+    ])
+    options = pc.PcapOptions()
+    flows, stats = _collect_native_flows(pc._native_flow_reader(source, options))
+    assert [(f[0], f[2], f[3], f[4], f[5]) for f in flows] == [
+        (0, 1, OLD//1000, OLD//1000, 'Active Timeout'),
+        (1, 2, NORMAL//1000, (NORMAL+NS)//1000, 'TCP Reset'),
+    ]
+    assert stats[:4] == (3, 3, OLD, NORMAL+NS)
+    assert pc._raw_parse_options(options)['timestamp_policy'] == 'native-capture-clock-v1'

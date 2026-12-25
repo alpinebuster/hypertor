@@ -47,7 +47,7 @@ def test_collect_raw_sources_retries_unsupported_capture_with_scapy(tmp_path, mo
         if requested.parser_backend == "darkflow":
             raise pc.PcapReadError("unsupported PCAP linktype 147")
         assert requested.parser_backend == "scapy"
-        assert requested.flow_mode == "cicflowmeter"
+        assert requested.flow_mode == "darkflow"
         db = Path(cache_dir) / "scapy-fallback.sqlite"
         db.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(db) as connection:
@@ -66,7 +66,7 @@ def test_collect_raw_sources_retries_unsupported_capture_with_scapy(tmp_path, mo
     assert not skipped
     assert len(calls) == 2
     assert sources[0][0]["_effective_parser_backend"] == "scapy"
-    assert sources[0][0]["_effective_flow_mode"] == "cicflowmeter"
+    assert sources[0][0]["_effective_flow_mode"] == "darkflow"
     assert "unsupported PCAP linktype" in sources[0][0]["_fallback_reason"]
 
 
@@ -79,12 +79,14 @@ def test_default_pcap_backend_uses_darkflow_with_scapy_fallback():
 def test_netmambaplus_sequence_source_records_darkflow_scapy_fallback():
     choose = pc.sequence_source_from_manifest
 
-    native = [{"flow_mode": "cicflowmeter", "parser_backend": "darkflow", "fallback_reason": None}]
-    fallback = [{"flow_mode": "cicflowmeter", "parser_backend": "scapy", "fallback_reason": "missing binding"}]
+    native = [{"flow_mode": "darkflow", "parser_backend": "darkflow", "fallback_reason": None}]
+    fallback = [{"flow_mode": "darkflow", "parser_backend": "scapy", "fallback_reason": "unsupported PCAP linktype"}]
     mixed = native + fallback
     assert choose("darkflow", native) == "darkflow_native_flow"
     assert choose("darkflow", fallback) == "scapy_fallback"
     assert choose("darkflow", mixed) == "darkflow_native_flow_with_scapy_fallback"
+    with pytest.raises(ValueError, match="flow contract"):
+        choose("darkflow", [dict(native[0], flow_mode="cicflowmeter")])
 
 
 def test_missing_native_flow_binding_does_not_downgrade_dataset(tmp_path, monkeypatch):

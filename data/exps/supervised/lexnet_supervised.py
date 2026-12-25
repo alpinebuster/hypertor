@@ -225,7 +225,7 @@ def main():
 
     print(
         f"[LEXNet] loading signed-size flow pool: "
-        f"backend={args.pcap_backend} flow_mode=cicflowmeter",
+        f"backend={args.pcap_backend} flow_mode={lx.pc.FLOW_MODE}",
         flush=True,
     )
     all_data = lx.load_pool(args, augment=False)
@@ -414,7 +414,7 @@ def main():
         "few_shot": False,
         "dataset": args.dataset,
         "pcap_backend": args.pcap_backend,
-        "pcap_flow_mode": "cicflowmeter",
+        "pcap_flow_mode": lx.pc.FLOW_MODE,
         "sequence_source": (
             "darkflow_native_flow" if args.pcap_backend == "darkflow"
             else "python_flow_partition"

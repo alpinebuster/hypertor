@@ -245,6 +245,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
                 ]
                 or meta.get("sequence_source_features")
                 != list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES)
+                or meta.get("pcap_flow_mode") != pc.FLOW_MODE
                 or meta.get("pcap_backend") != args.pcap_backend
                 or meta.get("sequence_source") != pc.sequence_source_from_manifest(
                     args.pcap_backend, meta.get("effective_capture_modes")

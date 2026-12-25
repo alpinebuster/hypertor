@@ -121,11 +121,11 @@ def make_json_row(
 
 
 def validate_sequence_source(metadata, args):
-    from hypertor.core.pcap_cache import sequence_source_from_manifest
+    from hypertor.core.pcap_cache import FLOW_MODE, sequence_source_from_manifest
     captures = metadata.get("effective_capture_modes")
     expected = sequence_source_from_manifest(args.pcap_backend, captures)
     if (metadata.get("pcap_backend") != args.pcap_backend
-        or metadata.get("pcap_flow_mode") != "cicflowmeter"
+        or metadata.get("pcap_flow_mode") != FLOW_MODE
         or metadata.get("pcap_fallback_backend") != args.pcap_fallback_backend
         or metadata.get("sequence_source") != expected
         or metadata.get("byte_backend") != "scapy"

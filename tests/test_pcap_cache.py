@@ -79,7 +79,6 @@ def test_pkt_usec_seq_is_signed_relative_microseconds():
         origin=("10.0.0.1", 1234),
         first_ns=1_000_000_000,
         last_ns=1_000_000_000,
-        syn_sequence=None,
         protocol=6,
     )
 
@@ -114,7 +113,7 @@ def test_pkt_usec_seq_is_signed_relative_microseconds():
 
 
 def test_raw_timestamps_match_native_integer_microseconds():
-    flow = pc._Flow(0, ("10.0.0.1", 1234), 0, 0, None, 6)
+    flow = pc._Flow(0, ("10.0.0.1", 1234), 0, 0, 6)
     packet = pc.PacketRecord(0, 4, 6, "10.0.0.1", "10.0.0.2", 1234, 443,
                              40, 16, 0, 4096, 64)
     elapsed = [pc._feature_row(flow, dataclasses.replace(packet, time_ns=t))[2]
@@ -535,7 +534,7 @@ def test_parse_failure_no_published_partial_cache(setup_data, monkeypatch):
     assert not list(Path(config.cache_path).rglob("*.npz"))
 
 
-def test_same_syn_retransmission_and_new_isn(setup_data, monkeypatch):
+def test_same_syn_retransmission_and_new_isn_stay_in_live_flow(setup_data, monkeypatch):
     config, _ = setup_data
     source = list(records(nflows=1, npackets=4))
     sequence = [source[0], source[0], *source[1:]]
@@ -550,7 +549,7 @@ def test_same_syn_retransmission_and_new_isn(setup_data, monkeypatch):
         "_iter_packet_records",
         lambda path, capture=None, **kwargs: counted_records(sequence + next_connection, capture),
     )
-    assert load(config)[1].shape[0] == 2
+    assert load(config)[1].shape[0] == 1
 
 
 def test_prefix_cap_does_not_create_extra_flow(setup_data, monkeypatch):

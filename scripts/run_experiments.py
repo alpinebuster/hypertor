@@ -615,7 +615,7 @@ def comparison_split_tag(args, model):
 
     tag = (
         f"samples{args.samples_per_label}_train{train}_split{args.split_seed}"
-        f"_backend{'scapy' if model == 'NetMamba' else args.pcap_backend}_flowcicflowmeter_idle{idle}_active{args.active_timeout}_udp{int(args.include_udp)}"
+        f"_backend{'scapy' if model == 'NetMamba' else args.pcap_backend}_flowdarkflow_idle{idle}_active{args.active_timeout}_udp{int(args.include_udp)}"
         f"_dedup{int(args.pcap_deduplicate)}_{protocol_suffix}"
     )
     if args.q != 15:
@@ -1128,7 +1128,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
         "protocol": {
             "pcap_backend": args.pcap_backend,
             "pcap_fallback_backend": "scapy",
-            "pcap_flow_mode": "cicflowmeter",
+            "pcap_flow_mode": "darkflow",
             "pcap_idle_timeout": args.idle_timeout,
             "pcap_active_timeout": args.active_timeout,
             "drop_seq_len": args.drop_seq_len,
@@ -1143,7 +1143,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
             "comparison_pcap_policies": {
                 model: {
                     "pcap_backend": "scapy" if model == "NetMamba" else args.pcap_backend,
-                    "pcap_flow_mode": "cicflowmeter",
+                    "pcap_flow_mode": "darkflow",
                 }
                 for model in COMPARISON_LAUNCHERS
             },
