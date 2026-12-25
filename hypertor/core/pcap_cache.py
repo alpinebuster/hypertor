@@ -42,7 +42,7 @@ VIEW_CACHE_VERSION = 20  # DarkFlow lifecycle, including timeout continuations.
 # Single flow contract: native DarkFlow bidirectional transport lifecycle.
 DARKFLOW_IDLE_TIMEOUT = 5.0
 FLOW_MODE = "darkflow"
-DARKFLOW_FLOW_API_VERSION = 1
+DARKFLOW_FLOW_API_VERSION = 2
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
 TIMESTAMP_DAY_NS = 86_400_000_000_000
