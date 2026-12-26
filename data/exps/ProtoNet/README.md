@@ -31,3 +31,13 @@ episodic-training notebook's optimizer recipe is used by default: SGD,
 momentum 0.9, weight decay 5e-4, 200 epochs, 500 episodes per epoch, and
 MultiStepLR milestones 120/160 with gamma 0.1. One episode is used per
 optimizer update by default.
+
+## Normalization under train/test distribution shift
+
+The default encoder uses `--norm group` (`GroupNorm(1, channels)`) rather
+than BatchNorm running statistics. GroupNorm has no train-set running mean or
+variance and normalizes each flow independently, so query predictions do not
+depend on other queries in the evaluation batch. `--norm batch` remains an
+explicit transductive ablation using current support/query batch statistics;
+`--norm running-batch` is retained only for reproducing the previous
+train-running-statistics behavior and may be sensitive to domain shift.

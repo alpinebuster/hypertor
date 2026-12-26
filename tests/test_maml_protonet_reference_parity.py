@@ -98,19 +98,57 @@ def test_maml_reference_optimizer_defaults():
     assert parsed.inner_lr == 0.1
 
 
-def test_protonet_easyfsl_backbone_uses_running_batch_norm_by_default():
+def _normalization_layers(module):
+    return [
+        child
+        for child in module.modules()
+        if isinstance(child, (nn.GroupNorm, nn.BatchNorm2d))
+    ]
+
+
+def _assert_sample_independent(module, sample):
+    module.eval()
+    with torch.no_grad():
+        alone = module(sample)
+        distractor = torch.randn_like(sample) * 100.0 + 50.0
+        batched = module(torch.cat((sample, distractor), dim=0))[:1]
+    torch.testing.assert_close(alone, batched, atol=1e-6, rtol=1e-5)
+
+
+def test_maml_defaults_to_sample_independent_group_norm():
+    net = maml_tor.build_model(n_way=3, channels=4)
+    norms = _normalization_layers(net)
+    assert len(norms) == 3
+    assert all(isinstance(module, nn.GroupNorm) for module in norms)
+    assert not any("running_mean" in name for name, _ in net.named_buffers())
+    assert maml_tor.parser().parse_args([]).norm == "group"
+    _assert_sample_independent(net, torch.randn(1, 1, 3, 32))
+
+
+def test_protonet_defaults_to_sample_independent_group_norm():
     encoder = protonet_tor.build_encoder(channels=4)
-    batch_norms = [module for module in encoder.modules() if isinstance(module, nn.BatchNorm2d)]
-    assert len(batch_norms) == 3
-    assert all(module.track_running_stats for module in batch_norms)
+    norms = _normalization_layers(encoder)
+    assert len(norms) == 3
+    assert all(isinstance(module, nn.GroupNorm) for module in norms)
+    assert not any("running_mean" in name for name, _ in encoder.named_buffers())
     parsed = protonet_tor.parser().parse_args([])
-    assert parsed.norm == "running-batch"
+    assert parsed.norm == "group"
+    _assert_sample_independent(encoder, torch.randn(1, 1, 3, 32))
     assert parsed.task_num == 1
     assert parsed.epochs == 200
     assert parsed.episodes_per_epoch == 500
     assert parsed.scheduler_milestones == [120, 160]
     assert parsed.val_every is None
     assert parsed.val_episodes == 100
+
+
+def test_experiment_wrappers_use_group_norm_and_new_output_tags():
+    maml_script = (ROOT / "data/exps/MAML/run_maml_all.sh").read_text()
+    protonet_script = (ROOT / "data/exps/ProtoNet/run_protonet_all.sh").read_text()
+    assert "--norm group" in maml_script
+    assert "mamlref_v10_groupnorm" in maml_script
+    assert "--norm group" in protonet_script
+    assert "protonetref_v10_groupnorm" in protonet_script
 
 
 def test_protonet_meta_step_uses_easyfsl_sample_mean_cross_entropy():

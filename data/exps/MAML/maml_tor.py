@@ -49,7 +49,7 @@ def seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def build_model(n_way, channels=64, norm="batch"):
+def build_model(n_way, channels=64, norm="group"):
     layers = []
     for i in range(3):
         layers += [
@@ -713,7 +713,8 @@ def train(net, episodes, args, device, selector=None):
 
 
 def evaluate(net, episodes, args, device):
-    net.eval()  # Original BN(track_running_stats=False) still uses batch statistics
+    # GroupNorm has no running statistics; explicit --norm batch remains transductive.
+    net.eval()
     buffers = dict(net.named_buffers())
     sync(device)
     if device.type == "cuda":
@@ -840,7 +841,15 @@ def parser():
     p.add_argument("--k-shot", type=int, choices=[5, 10, 20], default=10)
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument("--channels", type=int, default=64)
-    p.add_argument("--norm", choices=["batch", "group"], default="batch")
+    p.add_argument(
+        "--norm",
+        choices=["group", "batch"],
+        default="group",
+        help=(
+            "GroupNorm is the default: it has no train-set running statistics "
+            "and is independent of query-batch composition."
+        ),
+    )
     p.add_argument("--inner-steps", type=int, default=5)
     p.add_argument("--test-inner-steps", type=int, default=None)
     p.add_argument("--inner-lr", type=float, default=0.1)

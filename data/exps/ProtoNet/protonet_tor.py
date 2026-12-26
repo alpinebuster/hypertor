@@ -48,7 +48,7 @@ def seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def build_encoder(channels=64, norm="running-batch"):
+def build_encoder(channels=64, norm="group"):
     # Match the previous MAML convolutional feature extractor, without its linear head
     layers = []
     for i in range(3):
@@ -67,7 +67,7 @@ def build_encoder(channels=64, norm="running-batch"):
     return nn.Sequential(*layers, nn.AdaptiveAvgPool2d(1), nn.Flatten())
 
 
-def build_model(channels=64, norm="running-batch"):
+def build_model(channels=64, norm="group"):
     from easyfsl.methods.prototypical_networks import PrototypicalNetworks
 
     return PrototypicalNetworks(
@@ -733,7 +733,8 @@ def train(net, episodes, args, device, selector=None):
 
 
 def evaluate(net, episodes, args, device):
-    net.eval()  # With `--norm` batch, batch statistics are still used in evaluation
+    # Default GroupNorm has no running statistics and is sample-independent.
+    net.eval()
     sync(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -866,7 +867,13 @@ def parser():
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument("--channels", type=int, default=64)
     p.add_argument(
-        "--norm", choices=["batch", "group", "running-batch"], default="running-batch"
+        "--norm",
+        choices=["group", "batch", "running-batch"],
+        default="group",
+        help=(
+            "GroupNorm is the default for train/test distribution shift; "
+            "batch modes are explicit ablations."
+        ),
     )
     p.add_argument("--meta-lr", type=float, default=0.01)
     p.add_argument("--momentum", type=float, default=0.9)

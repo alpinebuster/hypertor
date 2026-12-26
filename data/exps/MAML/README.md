@@ -33,3 +33,12 @@ HyperTor/ProtoNet; no statistics are fitted on the Test split. The convolution
 and pooling geometry preserves the three feature rows and pools only along
 packet time; this is an input-domain adaptation, not a change to MAML's
 inner/outer optimization rule.
+
+## Normalization under train/test distribution shift
+
+The traffic model defaults to `--norm group` (`GroupNorm(1, channels)`). It
+does not keep train-set running means/variances and normalizes each flow
+independently, so a query's representation does not depend on unrelated
+queries in the same batch. `--norm batch` remains available as an explicit
+transductive ablation: with `track_running_stats=False`, it uses the current
+support or query batch statistics even in evaluation.

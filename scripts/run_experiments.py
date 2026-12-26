@@ -669,7 +669,7 @@ def comparison_split_tag(args, model):
 
     if model == "MAML":
         suffix = (
-            "clean_support_query_val_mamlref_v9"
+            "clean_support_query_val_mamlref_v10_groupnorm"
             f"_task{_launcher_setting('TASK_NUM', 32)}"
             f"_steps{_launcher_setting('TRAIN_STEPS', 10000)}"
             f"_wd{_tag_decimal(_launcher_setting('WEIGHT_DECAY', 0))}"
@@ -677,7 +677,7 @@ def comparison_split_tag(args, model):
     elif model == "ProtoNet":
         milestones = _launcher_setting("SCHEDULER_MILESTONES", "120 160").replace(" ", "_")
         suffix = (
-            "clean_support_query_val_protonetref_v9"
+            "clean_support_query_val_protonetref_v10_groupnorm"
             f"_e{_launcher_setting('EPOCHS', 200)}"
             f"_ep{_launcher_setting('EPISODES_PER_EPOCH', 500)}"
             f"_task{_launcher_setting('TASK_NUM', 1)}"
