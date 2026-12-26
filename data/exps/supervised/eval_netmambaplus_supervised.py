@@ -12,6 +12,21 @@ import torch
 from supervised_common import atomic_json
 
 
+BYTE_PACKET_NUM = 10
+BYTES_PER_PACKET = 160
+BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+BYTE_ENCODING = {
+    "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
+    "flow_mode": "bi",
+    "packets_per_flow": BYTE_PACKET_NUM,
+    "header_bytes": 80,
+    "payload_bytes": 80,
+    "bytes_per_packet": BYTES_PER_PACKET,
+    "byte_length": BYTE_LEN,
+    "merge_packet_bytes": True,
+}
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--netmambaplus-root", required=True)
@@ -52,6 +67,21 @@ def serializable(result):
 
 def main():
     args_cli = parse_args()
+    data_dir = Path(args_cli.data_dir).expanduser().resolve()
+    metadata_path = data_dir / "metadata.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f"Supervised dataset metadata not found: {metadata_path}")
+    data_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if (
+        data_metadata.get("byte_encoding") != BYTE_ENCODING
+        or data_metadata.get("byte_length") != BYTE_LEN
+        or data_metadata.get("byte_debias") not in ("zero_ip_port", "none")
+    ):
+        raise RuntimeError(
+            "NetMamba+ supervised data does not use the native bidirectional "
+            "10x160 byte layout; regenerate it with prepare_netmambaplus_supervised.py"
+        )
+
     root = Path(args_cli.netmambaplus_root).expanduser().resolve()
     sys.path.insert(0, str(root))
     sys.path.insert(0, str(root / "src"))
@@ -68,8 +98,8 @@ def main():
     args = get_args_parser().parse_args([])
     args.model = "fuse3_mamba_classifier"
     args.dataset_type = "byte_size_interval"
-    args.num_packet = 5
-    args.num_packet_byte = 320
+    args.num_packet = BYTE_PACKET_NUM
+    args.num_packet_byte = BYTES_PER_PACKET
     args.stride_size = 4
     args.seq_len = 20
     args.size_key = args_cli.size_key

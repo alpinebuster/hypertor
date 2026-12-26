@@ -40,7 +40,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${FINGERPRINT:=stat}"
 : "${LABEL_MAP_ROOT:=}"
 : "${SIZE_KEY:=signed_sizes}"
-: "${DEBIAS:=local-zero-ip-port}"
+: "${DEBIAS:=zero_ip_port}"
 : "${REBUILD_CACHE:=0}"
 
 : "${LEXNET_DEVICE:=cuda:0}"
@@ -206,7 +206,7 @@ for dataset in $DATASETS; do
 
   class_tag="${class_labels//,/+}"
   class_tag="${class_tag//-/_}"
-  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v3"
+  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v4"
 
   echo
   echo "========== dataset=$dataset labels=$class_labels classes=$nb_classes =========="
@@ -313,8 +313,8 @@ for dataset in $DATASETS; do
   fi
 
   if want_method netmambaplus; then
-    plus_split_tag="$split_tag"
-    if [[ "$PCAP_BACKEND" == darkflow ]]; then plus_split_tag="${split_tag}_seqdarkflow_v4"; fi
+    plus_split_tag="${split_tag}_netmambaplus_bibyte10x160_v1"
+    if [[ "$PCAP_BACKEND" == darkflow ]]; then plus_split_tag="${plus_split_tag}_seqdarkflow_v4"; fi
     data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$plus_split_tag"
     prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$plus_split_tag"
     rebuild_args=()
@@ -353,8 +353,8 @@ for dataset in $DATASETS; do
         "$NETMAMBAPLUS_PYTHON" "$NETMAMBAPLUS_ROOT/src/fine-tune.py" \
         --model fuse3_mamba_classifier \
         --dataset_type byte_size_interval \
-        --num_packet 5 \
-        --num_packet_byte 320 \
+        --num_packet 10 \
+        --num_packet_byte 160 \
         --stride_size 4 \
         --seq_len 20 \
         --size_key "$SIZE_KEY" \

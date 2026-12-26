@@ -11,7 +11,6 @@ from pathlib import Path
 
 import numpy as np
 from scapy.plist import PacketList
-from scapy.all import IP, IPv6, TCP, UDP
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from hypertor.core.episode_capacity import required_test_flows
@@ -21,6 +20,22 @@ from hypertor.core.episode_capacity import rebalance_split_counts
 
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
 L = 20
+BYTE_PACKET_NUM = 10
+HEADER_BYTES = 80
+PAYLOAD_BYTES = 80
+BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
+BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+BYTE_ENCODING = {
+    "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
+    "flow_mode": "bi",
+    "packets_per_flow": BYTE_PACKET_NUM,
+    "header_bytes": HEADER_BYTES,
+    "payload_bytes": PAYLOAD_BYTES,
+    "bytes_per_packet": BYTES_PER_PACKET,
+    "byte_length": BYTE_LEN,
+    "merge_packet_bytes": True,
+}
+CACHE_SCHEMA = 12
 NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_dir_seq",
     "pkt_len_seq",
@@ -31,12 +46,21 @@ NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
 def upstream_paths(root):
     root = Path(root).resolve()
     path = root / "dataset_scripts"
-    if not (path / "dataset_mm_bi_common.py").is_file():
-        raise FileNotFoundError(path / "dataset_mm_bi_common.py")
+    for module in ("dataset_mm_bi_common.py", "dataset_json_common.py"):
+        if not (path / module).is_file():
+            raise FileNotFoundError(path / module)
     sys.path.insert(0, str(path))
-    for f in path.rglob("dataset_debias_common.py"):
-        sys.path.insert(0, str(f.parent))
     return path
+
+
+def canonical_debias(value):
+    # Keep the former local spelling as a CLI alias, but use the exact
+    # repository-level NetMamba+ zero_ip_port implementation.
+    if value in ("zero_ip_port", "local-zero-ip-port"):
+        return "zero_ip_port"
+    if value == "none":
+        return "none"
+    raise ValueError(f"Unsupported NetMamba+ byte debias strategy: {value}")
 
 
 def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0):
@@ -100,76 +124,38 @@ def make_encoder(args):
     from dataset_mm_bi_common import get_packet_feature
 
     debias = None
-    if args.debias == "zero_ip_port":
-        # Resolve the optional upstream helper after installing its search paths.
-        from dataset_debias_common import zero_ip_port
+    if canonical_debias(args.debias) == "zero_ip_port":
+        # This is the helper shipped in the official NetMamba+ dataset_scripts.
+        # It zeros IP addresses and TCP/UDP ports without recomputing checksums.
+        from dataset_json_common import zero_ip_port
 
-        def debias(packets):
-            # The released helper is TCP-oriented. Apply it to TCP packets and
-            # anonymize UDP addresses/ports with the equivalent local operation
-            tcp_packets = PacketList([pkt for pkt in packets if TCP in pkt])
-            processed_tcp = []
-            if tcp_packets:
-                processed = zero_ip_port(tcp_packets)
-                if processed is None or len(processed) != len(tcp_packets):
-                    raise RuntimeError(
-                        "zero_ip_port returned an invalid TCP packet list"
-                    )
-                processed_tcp = iter(processed)
-
-            output = []
-            for pkt in packets:
-                if TCP in pkt:
-                    output.append(next(processed_tcp))
-                    continue
-                if UDP in pkt:
-                    ip = pkt[IP] if IP in pkt else pkt[IPv6]
-                    ip.src = ip.dst = "0.0.0.0" if IP in pkt else "::"
-                    pkt[UDP].sport = pkt[UDP].dport = 0
-                    if IP in pkt:
-                        pkt[IP].chksum = None
-                    pkt[UDP].chksum = None
-                output.append(pkt)
-            return PacketList(output)
-    elif args.debias == "local-zero-ip-port":
-
-        def debias(packets):
-            for pkt in packets:
-                ip = pkt[IP] if IP in pkt else pkt[IPv6]
-                ip.src = ip.dst = "0.0.0.0" if IP in pkt else "::"
-                if TCP in pkt:
-                    pkt[TCP].sport = pkt[TCP].dport = 0
-                    pkt[TCP].chksum = None
-                elif UDP in pkt:
-                    pkt[UDP].sport = pkt[UDP].dport = 0
-                    pkt[UDP].chksum = None
-                if IP in pkt:
-                    pkt[IP].chksum = None
-            return packets
+        debias = zero_ip_port
 
     def encode(packets):
-        copies = PacketList([pkt.copy() for pkt in packets[:5]])
+        copies = PacketList([pkt.copy() for pkt in packets[:BYTE_PACKET_NUM]])
         if debias is not None:
-            copies = debias(copies)
-            if copies is None:
-                raise RuntimeError("zero_ip_port did not return packets")
-        if len(copies) != len(packets[:5]):
-            raise RuntimeError("Byte debias changed the packet count")
+            processed = debias(copies)
+            if processed is None or len(processed) != len(copies):
+                raise RuntimeError("zero_ip_port returned an invalid packet list")
+            copies = processed
 
-        b = np.zeros((5, 320), dtype=np.uint8)
-        for j, pkt in enumerate(copies):
-            h, v = get_packet_feature(pkt, 80, 240, True)
-            h, v = np.asarray(h), np.asarray(v)
-            if h.shape != (80,) or v.shape != (240,):
-                raise ValueError("Unexpected upstream packet byte layout")
-            values = np.concatenate((h, v))
+        byte_rows = np.zeros((BYTE_PACKET_NUM, BYTES_PER_PACKET), dtype=np.uint8)
+        for index, packet in enumerate(copies):
+            header, payload = get_packet_feature(
+                packet, HEADER_BYTES, PAYLOAD_BYTES, True
+            )
+            header = np.asarray(header)
+            payload = np.asarray(payload)
+            if header.shape != (HEADER_BYTES,) or payload.shape != (PAYLOAD_BYTES,):
+                raise ValueError("Unexpected upstream bidirectional packet byte layout")
+            values = np.concatenate((header, payload))
             if (
                 not np.isfinite(values).all()
                 or ((values < 0) | (values > 255) | (values != np.floor(values))).any()
             ):
                 raise ValueError("Invalid byte values from upstream encoder")
-            b[j] = values.astype(np.uint8)
-        return b.reshape(1600)
+            byte_rows[index] = values.astype(np.uint8)
+        return byte_rows.reshape(BYTE_LEN)
 
     return encode
 
@@ -210,7 +196,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(str(z["metadata"].item()))
             if (
-                meta.get("schema") != 11
+                meta.get("schema") != CACHE_SCHEMA
                 or meta.get("input_features") != [
                     "native_packet_bytes",
                     "signed_packet_size_sequence"
@@ -231,6 +217,8 @@ def read_valid_cache(path, key, manifest, args, signature=None):
                 or meta.get("augmentation_protocol")
                 != "disabled_clean_support_clean_query"
                 or meta.get("byte_backend") != "scapy"
+                or meta.get("byte_encoding") != BYTE_ENCODING
+                or meta.get("byte_debias") != canonical_debias(args.debias)
                 or (
                     signature is not None
                     and meta.get("effective_capture_modes")
@@ -264,7 +252,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
                 return False
             if meta.get("support_augmented_samples") != 0:
                 return False
-            if z["bytes"].shape != (m, 1600) or z["bytes"].dtype != np.uint8:
+            if z["bytes"].shape != (m, BYTE_LEN) or z["bytes"].dtype != np.uint8:
                 return False
 
             lim = 3000 if args.size_key == "signed_sizes" else 1500
@@ -302,6 +290,7 @@ def effective_capture_manifest(raw_sources):
 
 
 def prepare(args):
+    args.debias = canonical_debias(args.debias)
     if int(args.aug_variants) != 0:
         raise ValueError(
             "NetMamba+ few-shot preparation is clean-only: its outer Train cache "
@@ -383,7 +372,7 @@ def prepare(args):
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-clean-paired-v8-original-ft-time",
+        "schema": "netmambaplus-hypertor-clean-paired-v9-bi-byte-layout",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
@@ -413,13 +402,16 @@ def prepare(args):
             "signed_packet_size_sequence" if args.size_key == "signed_sizes" else "packet_size_sequence",
             "packet_inter_arrival_time_sequence",
         ],
+        "byte_encoding": BYTE_ENCODING,
+        "byte_debias": canonical_debias(args.debias),
         "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
         "native_representation": {
             "flow_mode": "bi",
             "size_key": args.size_key,
-            "debias": args.debias,
+            "debias": canonical_debias(args.debias),
             "seq_len": L,
-            "byte_length": 1600,
+            "byte_length": BYTE_LEN,
+            "byte_encoding": BYTE_ENCODING,
             "byte_backend": "scapy",
             "length_definition": length_definition,
             "sequence_source": sequence_source,
@@ -486,7 +478,7 @@ def prepare(args):
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
         meta = {
-            "schema": 11,
+            "schema": CACHE_SCHEMA,
             "dataset": args.dataset,
             "pool": pool,
             "split_protocol": "hypertor_flow_level_class_stratified",
@@ -510,7 +502,9 @@ def prepare(args):
             "size_key": args.size_key,
             "input_features": signature["input_features"],
             "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
-            "byte_length": 1600,
+            "byte_length": BYTE_LEN,
+            "byte_encoding": BYTE_ENCODING,
+            "byte_debias": canonical_debias(args.debias),
             "byte_backend": "scapy",
             "byte_source": "scapy_packet_decoder",
             "length_definition": length_definition,
@@ -534,7 +528,7 @@ def prepare(args):
             "support_augmented_samples": 0,
             "test_augmented_samples": 0,
             "augmentation_protocol": "disabled_clean_support_clean_query",
-            "byte_debias": args.debias,
+            "byte_debias": canonical_debias(args.debias),
             "include_udp": bool(args.include_udp),
             "pcap_flow_mode": options.flow_mode,
             "pcap_backend": options.parser_backend,
@@ -637,7 +631,7 @@ def main():
     p.add_argument(
         "--debias",
         choices=["zero_ip_port", "local-zero-ip-port", "none"],
-        default="local-zero-ip-port",
+        default="zero_ip_port",
     )
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
@@ -698,6 +692,7 @@ def main():
     p.add_argument("--max-rtt", type=float, default=0.011)
     p.add_argument("--mss", type=int, default=1460)
     a = p.parse_args()
+    a.debias = canonical_debias(a.debias)
     if a.aug_variants != 0:
         p.error(
             "--aug-variants must be 0: this adapter uses clean Validation/Test pools"

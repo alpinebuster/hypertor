@@ -17,6 +17,24 @@ from hypertor.core.episode_capacity import required_test_flows
 from hypertor.aug.tcp.netmambaplus import support_views
 
 
+BYTE_PACKET_NUM = 10
+HEADER_BYTES = 80
+PAYLOAD_BYTES = 80
+BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
+BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+CACHE_SCHEMA = 12
+BYTE_ENCODING = {
+    "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
+    "flow_mode": "bi",
+    "packets_per_flow": BYTE_PACKET_NUM,
+    "header_bytes": HEADER_BYTES,
+    "payload_bytes": PAYLOAD_BYTES,
+    "bytes_per_packet": BYTES_PER_PACKET,
+    "byte_length": BYTE_LEN,
+    "merge_packet_bytes": True,
+}
+
+
 def sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -45,6 +63,14 @@ def parse_labels(text):
 
 def validate_sequence_source(meta):
     from hypertor.core.pcap_cache import FLOW_MODE, sequence_source_from_manifest
+    if (
+        meta.get("schema") != CACHE_SCHEMA
+        or meta.get("byte_encoding") != BYTE_ENCODING
+        or meta.get("byte_debias") not in ("zero_ip_port", "none")
+    ):
+        raise ValueError(
+            "Outdated NetMamba+ byte layout; rerun prepare_netmambaplus_tor.py"
+        )
     if meta.get("byte_backend") != "scapy" or meta.get("byte_source") != "scapy_packet_decoder":
         raise ValueError("NetMamba+ byte inputs must be decoded by Scapy")
     captures = meta.get("effective_capture_modes")
@@ -73,14 +99,14 @@ def load_data(path, pool="test"):
             ]
         )
 
-        if meta.get("schema") != 11:
+        if meta.get("schema") != CACHE_SCHEMA:
             raise ValueError("Outdated NetMamba+ cache; rerun prepare_netmambaplus_tor.py")
         raw, headers = z["raw_sequence"], z["tcp_headers"]
 
     validate_sequence_source(meta)
 
     if (
-        meta.get("schema") != 11
+        meta.get("schema") != CACHE_SCHEMA
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -131,7 +157,7 @@ def load_data(path, pool="test"):
 
     m = len(y)
     if (
-        meta.get("schema") != 11
+        meta.get("schema") != CACHE_SCHEMA
         or meta.get("input_features") != [
             "native_packet_bytes",
             "signed_packet_size_sequence"
@@ -152,7 +178,7 @@ def load_data(path, pool="test"):
         or not np.any(raw[:, 0] != 0, axis=1).all()
         or headers.shape != (m, 20)
         or headers.dtype != np.uint8
-        or b.shape != (m, 1600)
+        or b.shape != (m, BYTE_LEN)
         or b.dtype != np.uint8
         or s.shape != (m, 20)
         or t.shape != (m, 20)
@@ -229,7 +255,7 @@ def tensors(data, idx, labels, device, include_aug=False):
     b = (
         torch.as_tensor(data["bytes"][idx], device=device)
         .float()
-        .reshape(-1, 1, 1, 1600)
+        .reshape(-1, 1, 1, BYTE_LEN)
         / 127.5
         - 1
     )
@@ -263,8 +289,8 @@ def official_model(args, n, size_key, device):
         model="fuse3_mamba_classifier",
         nb_classes=n,
         drop_path=args.drop_path,
-        num_packet=5,
-        num_packet_byte=320,
+        num_packet=BYTE_PACKET_NUM,
+        num_packet_byte=BYTES_PER_PACKET,
         stride_size=4,
         seq_len=20,
         size_key=size_key,
@@ -835,14 +861,14 @@ def main():
             "tcp_headers": np.full((m, 20), 40, dtype=np.uint8),
             "labels": np.repeat(labels, 5),
             "ids": np.asarray([f"synthetic:{i}" for i in range(m)]),
-            "bytes": rng.integers(0, 256, (m, 1600), dtype=np.uint8),
+            "bytes": rng.integers(0, 256, (m, BYTE_LEN), dtype=np.uint8),
             "sizes": np.stack([row[0] for row in encoded]),
             "intervals": np.stack([row[1] for row in encoded]),
             "aug_sizes": np.empty((m, 0, 20), dtype="f"),
             "aug_intervals": np.empty((m, 0, 20), dtype="f"),
             "protocols": np.asarray([6] * m, dtype=np.uint8),
             "meta": {
-                "schema": 11,
+                "schema": CACHE_SCHEMA,
                 "pool": "test",
                 "split_protocol": "synthetic_reference",
                 "aug_variants": 0,
@@ -851,6 +877,8 @@ def main():
                 "augmentation_protocol": "disabled_clean_support_clean_query",
                 "byte_backend": "scapy",
                 "byte_source": "scapy_packet_decoder",
+                "byte_encoding": BYTE_ENCODING,
+                "byte_debias": "none",
                 "pcap_flow_mode": "darkflow",
                 "sequence_source": "darkflow_native_flow",
                 "effective_capture_modes": [

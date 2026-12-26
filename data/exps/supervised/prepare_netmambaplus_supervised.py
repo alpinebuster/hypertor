@@ -16,6 +16,23 @@ import numpy as np
 from supervised_common import atomic_json, parse_label_spec, train_valid_indices
 
 
+BYTE_PACKET_NUM = 10
+HEADER_BYTES = 80
+PAYLOAD_BYTES = 80
+BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
+BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+BYTE_ENCODING = {
+    "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
+    "flow_mode": "bi",
+    "packets_per_flow": BYTE_PACKET_NUM,
+    "header_bytes": HEADER_BYTES,
+    "payload_bytes": PAYLOAD_BYTES,
+    "bytes_per_packet": BYTES_PER_PACKET,
+    "byte_length": BYTE_LEN,
+    "merge_packet_bytes": True,
+}
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -64,7 +81,7 @@ def parse_args():
     p.add_argument(
         "--debias",
         choices=("zero_ip_port", "local-zero-ip-port", "none"),
-        default="local-zero-ip-port",
+        default="zero_ip_port",
     )
     p.add_argument("--rebuild-cache", action="store_true")
     p.add_argument(
@@ -97,9 +114,9 @@ def make_json_row(
     bytes_row, sizes_row, intervals_row, local_label, class_name, size_key, mtu
 ):
     raw = np.asarray(bytes_row, dtype=np.uint8)
-    if raw.shape != (1600,):
-        raise ValueError(f"Expected 1600 native bytes, got {raw.shape}")
-    packets = raw.reshape(5, 320)
+    if raw.shape != (BYTE_LEN,):
+        raise ValueError(f"Expected {BYTE_LEN} native bytes, got {raw.shape}")
+    packets = raw.reshape(BYTE_PACKET_NUM, BYTES_PER_PACKET)
     byte_strings = [" ".join(str(int(x)) for x in packet) for packet in packets]
 
     # The NPZ cache stores already shifted/clipped model inputs. The native
@@ -125,6 +142,8 @@ def validate_sequence_source(metadata, args):
     captures = metadata.get("effective_capture_modes")
     expected = sequence_source_from_manifest(args.pcap_backend, captures)
     if (metadata.get("pcap_backend") != args.pcap_backend
+        or metadata.get("byte_encoding") != BYTE_ENCODING
+        or metadata.get("byte_debias") != args.debias
         or metadata.get("pcap_flow_mode") != FLOW_MODE
         or metadata.get("pcap_fallback_backend") != args.pcap_fallback_backend
         or metadata.get("sequence_source") != expected
@@ -166,6 +185,7 @@ def main():
     prep = importlib.util.module_from_spec(spec)
     sys.modules["prepare_netmambaplus_tor"] = prep
     spec.loader.exec_module(prep)
+    args.debias = prep.canonical_debias(args.debias)
 
     prep_args = SimpleNamespace(
         netmamba_root=str(root),
@@ -332,7 +352,9 @@ def main():
         ],
         "size_key": args.size_key,
         "sequence_length": 20,
-        "byte_length": 1600,
+        "byte_length": BYTE_LEN,
+        "byte_encoding": train_meta["byte_encoding"],
+        "byte_debias": train_meta["byte_debias"],
         "global_labels": labels,
         "local_label_map": {str(g): i for i, g in enumerate(labels)},
         "class_names": {str(g): prep.NAMES[g] for g in labels},

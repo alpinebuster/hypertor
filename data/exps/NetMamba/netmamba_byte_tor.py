@@ -28,7 +28,6 @@ import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
-from scapy.all import IP, IPv6, Raw
 
 from dataset.dataset_common import raw_packet_to_string, read_5hp_list
 from src.models_net_mamba import net_mamba_classifier
@@ -67,7 +66,23 @@ ALIASES = {
     "voip": 7,
 }
 OFFICIAL_SHA = "30537edbff2f7db69fe4c9bd157a5e50d932278beb7f70de7eb995a35fce35e3"
-BYTE_LEN = 1600
+BYTE_PACKET_NUM = 5
+HEADER_BYTES = 80
+PAYLOAD_BYTES = 240
+BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
+HEX_CHARS_PER_PACKET = BYTES_PER_PACKET * 2
+BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+BYTE_ENCODING = {
+    "encoder": "NetMamba.dataset_common.raw_packet_to_string",
+    "packets_per_flow": BYTE_PACKET_NUM,
+    "header_bytes": HEADER_BYTES,
+    "payload_bytes": PAYLOAD_BYTES,
+    "hex_chars_per_packet": HEX_CHARS_PER_PACKET,
+    "byte_length": BYTE_LEN,
+    "remove_ip": True,
+    "keep_payload": True,
+    "ipv6_policy": "zero_packet_like_upstream",
+}
 
 
 def sha256(path):
@@ -150,38 +165,31 @@ def setup_upstream(root):
 
 
 def packet_prefix_to_array(parts):
-    """Each upstream encoded packet is 640 hex characters; fill to 3200."""
-    if not parts or len(parts) > 5 or any(len(p) != 640 for p in parts):
+    """Pack the first five upstream 80-header + 240-payload byte records."""
+    if not parts or len(parts) > BYTE_PACKET_NUM or any(
+        len(part) != HEX_CHARS_PER_PACKET for part in parts
+    ):
         raise ValueError("Invalid packet prefix")
     return np.frombuffer(
-        bytes.fromhex("".join(parts).ljust(3200, "0")), dtype=np.uint8
+        bytes.fromhex("".join(parts).ljust(BYTE_LEN * 2, "0")), dtype=np.uint8
     ).copy()
 
 
 def _native_packet_part(packet):
-    """Official NetMamba encoding, with the existing IPv6 legacy fallback."""
-    packet = packet.copy()
+    """Use the upstream NetMamba IPv4 byte encoder without extra IPv6 semantics."""
     try:
-        if IP in packet:
-            header, payload = raw_packet_to_string(
-                packet, remove_ip=True, keep_payload=True
-            )
-        else:
-            ip = packet[IPv6]
-            ip.src = ip.dst = "::"
-            raw_layer = packet.getlayer(Raw)
-            payload_hex = bytes(raw_layer).hex() if raw_layer is not None else ""
-            header_hex = bytes(ip).hex()
-            if payload_hex:
-                header_hex = header_hex.replace(payload_hex, "", 1)
-            header = header_hex[:160].ljust(160, "0")
-            payload = payload_hex[:480].ljust(480, "0")
+        # Work on a copy because raw_packet_to_string anonymizes IP addresses in place.
+        header, payload = raw_packet_to_string(
+            packet.copy(), remove_ip=True, keep_payload=True
+        )
         part = header + payload
-        if len(part) != 640:
-            raise ValueError("Unexpected packet byte layout")
+        if len(part) != HEX_CHARS_PER_PACKET:
+            raise ValueError("Unexpected upstream packet byte layout")
         return part
     except Exception:
-        return "0" * 640  # upstream read_5hp_list fallback
+        # Match upstream read_5hp_list: a packet that cannot be decoded as IPv4
+        # contributes one all-zero 320-byte record.
+        return "0" * HEX_CHARS_PER_PACKET
 
 
 def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=True, active_timeout=120):
@@ -302,13 +310,15 @@ def _read_byte_split_cache(path, cache_key):
             metadata = json.loads(str(stored["metadata"].item()))
             if metadata.get("cache_key") != cache_key:
                 raise ValueError("NetMamba byte split cache key mismatch")
-            if metadata.get("cache_schema") != 4:
+            if metadata.get("cache_schema") != 5:
                 raise ValueError("Unsupported NetMamba byte split cache schema")
             if metadata.get("pcap_backend") != "scapy" or metadata.get("pcap_flow_mode") != pc.FLOW_MODE:
                 raise ValueError("Invalid NetMamba PCAP backend/contract")
             pc.sequence_source_from_manifest(metadata["pcap_backend"], metadata["effective_capture_modes"])
             if metadata.get("input_features") != ["native_packet_bytes"]:
                 raise ValueError("NetMamba cache does not contain the native byte input")
+            if metadata.get("byte_encoding") != BYTE_ENCODING:
+                raise ValueError("NetMamba cache uses a different byte encoding")
             labels = [int(value) for value in metadata["labels"]]
             train_data = {
                 label: stored[f"train_class_{label}"].copy() for label in labels
@@ -472,7 +482,7 @@ def prepare_data(args, netmamba_root):
     manifest_sha256 = pc._digest(manifest)
     encoder_path = netmamba_root / "dataset" / "dataset_common.py"
     signature = {
-        "schema": "netmamba-hypertor-byte-flow-split-v4-single-flow-contract",
+        "schema": "netmamba-hypertor-byte-flow-split-v5-upstream-byte-parity",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
@@ -495,14 +505,7 @@ def prepare_data(args, netmamba_root):
             "manifest_sha256": manifest_sha256,
         },
         "input_features": ["native_packet_bytes"],
-        "byte_encoding": {
-            "encoder": "NetMamba.dataset_common.raw_packet_to_string",
-            "packets_per_flow": 5,
-            "hex_chars_per_packet": 640,
-            "byte_length": BYTE_LEN,
-            "remove_ip": True,
-            "keep_payload": True,
-        },
+        "byte_encoding": BYTE_ENCODING,
         "netmamba_encoder_sha256": sha256(encoder_path),
         "adapter_sha256": sha256(Path(__file__)),
     }
@@ -595,7 +598,7 @@ def prepare_data(args, netmamba_root):
                     )
 
                 metadata = {
-                    "cache_schema": 4,
+                    "cache_schema": 5,
                     "input_features": ["native_packet_bytes"],
                     "cache_key": cache_key,
                     "dataset": args.dataset,
@@ -631,7 +634,8 @@ def prepare_data(args, netmamba_root):
                     "duplicate_pcap_files": len(duplicates),
                     "byte_length": BYTE_LEN,
                     "byte_encoder": "NetMamba.dataset_common.raw_packet_to_string",
-                    "packets_per_flow": 5,
+                    "packets_per_flow": BYTE_PACKET_NUM,
+                    "byte_encoding": BYTE_ENCODING,
                 }
                 _save_byte_split_cache(split_cache, train_data, test_data, metadata)
                 cached = (train_data, test_data, metadata)
@@ -640,6 +644,7 @@ def prepare_data(args, netmamba_root):
     train_data, test_data, metadata = cached
     split_info = {
         "split_protocol": metadata["split_protocol"],
+        "byte_encoding": metadata["byte_encoding"],
         "episode_protocol": metadata["episode_protocol"],
         "include_udp": bool(metadata.get("include_udp", False)),
         "pcap_flow_mode": metadata["pcap_flow_mode"],

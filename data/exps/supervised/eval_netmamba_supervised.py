@@ -14,6 +14,24 @@ from torchvision import datasets, transforms
 from supervised_common import atomic_json
 
 
+BYTE_PACKET_NUM = 5
+HEADER_BYTES = 80
+PAYLOAD_BYTES = 240
+BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
+BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+BYTE_ENCODING = {
+    "encoder": "NetMamba.dataset_common.raw_packet_to_string",
+    "packets_per_flow": BYTE_PACKET_NUM,
+    "header_bytes": HEADER_BYTES,
+    "payload_bytes": PAYLOAD_BYTES,
+    "hex_chars_per_packet": BYTES_PER_PACKET * 2,
+    "byte_length": BYTE_LEN,
+    "remove_ip": True,
+    "keep_payload": True,
+    "ipv6_policy": "zero_packet_like_upstream",
+}
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--netmamba-root", required=True)
@@ -53,6 +71,21 @@ def serializable(result):
 
 def main():
     args = parse_args()
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    metadata_path = data_dir / "metadata.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f"Supervised dataset metadata not found: {metadata_path}")
+    data_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if (
+        data_metadata.get("byte_encoding") != BYTE_ENCODING
+        or data_metadata.get("byte_length") != BYTE_LEN
+        or args.byte_length != BYTE_LEN
+    ):
+        raise RuntimeError(
+            "NetMamba supervised data does not use the upstream 5x(80+240) "
+            "byte encoding; regenerate it with prepare_netmamba_supervised.py"
+        )
+
     root = Path(args.netmamba_root).expanduser().resolve()
     sys.path.insert(0, str(root))
     sys.path.insert(0, str(root / "src"))

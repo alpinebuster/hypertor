@@ -24,7 +24,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=signed_sizes}"
-: "${DEBIAS:=local-zero-ip-port}"
+: "${DEBIAS:=zero_ip_port}"
 : "${AUG_VARIANTS:=0}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
@@ -76,7 +76,7 @@ fi
 
 [[ -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]] || { echo "Not a HyperTor checkout: $HYPERTOR_ROOT" >&2; exit 1; }
 [[ -f "$HERE/prepare_netmambaplus_tor.py" && -f "$HERE/netmambaplus_tor.py" ]] || { echo "NetMambaPlus launcher scripts are missing under: $HERE" >&2; exit 1; }
-[[ -f "$NETMAMBA_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBA_ROOT/src/util/loader_model.py" ]] || { echo "Not a NetMambaPlus checkout: $NETMAMBA_ROOT" >&2; exit 1; }
+[[ -f "$NETMAMBA_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBA_ROOT/dataset_scripts/dataset_json_common.py" && -f "$NETMAMBA_ROOT/src/util/loader_model.py" ]] || { echo "Not a NetMambaPlus checkout: $NETMAMBA_ROOT" >&2; exit 1; }
 [[ "$FLOW_MODE" == bi ]] || { echo "Shared HyperTor Flow IDs require FLOW_MODE=bi" >&2; exit 2; }
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
@@ -110,7 +110,7 @@ case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
 sequence_tag=""
 if [[ "$PCAP_BACKEND" == darkflow ]]; then sequence_tag="seqdarkflow_v4_"; fi
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_${sequence_tag}flow_disjoint_support_query_val_v8"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_size${SIZE_KEY}_debias${DEBIAS}_${sequence_tag}flow_disjoint_support_query_val_v9_bibyte10x160"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then

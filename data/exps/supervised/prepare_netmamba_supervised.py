@@ -211,6 +211,7 @@ def main():
         "pcap_backend": split_info["pcap_backend"],
         "pcap_flow_mode": split_info["pcap_flow_mode"],
         "input_features": ["native_packet_bytes"],
+        "byte_encoding": split_info["byte_encoding"],
         "input_shape": [1, 40, 40],
         "byte_length": 1600,
         "global_labels": labels,
