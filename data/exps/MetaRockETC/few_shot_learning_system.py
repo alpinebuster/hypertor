@@ -443,7 +443,7 @@ class MAMLFewShotClassifier(nn.Module):
             query_task_state = []
             for v in weights.values():
                 query_task_state.append(v.mean())
-            out_prob = F.log_softmax(query_preds)
+            out_prob = F.log_softmax(query_preds, dim=-1)
             instance_entropy = torch.sum(torch.exp(out_prob) * out_prob, dim=-1)
             query_task_state = torch.stack(query_task_state)
             query_task_state = torch.cat((

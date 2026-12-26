@@ -39,7 +39,6 @@ from hypertor.core.episode_capacity import rebalance_split_counts
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
 from feature_views import (
     METAROCKETC_INPUT_FEATURE_NAMES,
-    METAROCKETC_SOURCE_FEATURE_NAMES,
     metarocketc_feature_view,
 )
 
@@ -278,6 +277,236 @@ def _shuffle_class_ids(train, test, split_stats, seed, train_groups, test_groups
     return train, test, remapped_stats, train_groups, test_groups
 
 
+def _metarocketc_build_arrays(
+    selected, augmentation, simulator_class, *, view_index=0
+):
+    """Build native two-channel MeTaRockETC arrays from raw cached packet rows.
+
+    HyperTor's SQLite cache is used only to retrieve raw packet records and
+    source-Flow identity.  This path intentionally bypasses pcap_cache's
+    normalized 15-feature model view and its inverse transform.
+    """
+    enabled = any(
+        getattr(augmentation, name)
+        for name in (
+            "simulate_nagle",
+            "simulate_packet_shift",
+            "simulate_packet_loss",
+            "simulate_packet_duplication",
+        )
+    )
+    if (
+        isinstance(view_index, bool)
+        or not isinstance(view_index, (int, np.integer))
+        or view_index < 0
+    ):
+        raise ValueError("view_index must be a nonnegative integer")
+    view_index = int(view_index)
+    first, last = (int(value) for value in augmentation.simulation_seeds)
+    seed_count = last - first + 1
+    if seed_count < 1:
+        raise ValueError("simulation_seeds must be an inclusive increasing range")
+
+    simulator = (
+        simulator_class(dataclasses.replace(augmentation, seed=None))
+        if enabled
+        else None
+    )
+    arrays, provenance, counts = {}, {}, {}
+
+    for label, references in selected.items():
+        loaded = [
+            pc._load_sequence_and_protocol(database, identity)
+            for database, identity, _ in references
+        ]
+        sequences = [sequence for sequence, _ in loaded]
+        protocols = [protocol for _, protocol in loaded]
+        base_ids = [
+            f"{database.resolve()}:{identity}"
+            for database, identity, _ in references
+        ]
+        sources = [source for _, _, source in references]
+
+        if not sequences:
+            raise ValueError(f"class {label} has no selected raw Flows")
+
+        samples = [
+            metarocketc_feature_view(
+                sequence,
+                augmentation.target_seq_len,
+                direction_index=pc.FEATURE_INDEX["pkt_dir_seq"],
+                packet_length_index=pc.FEATURE_INDEX["pkt_len_seq"],
+                timestamp_index=pc.FEATURE_INDEX["pkt_usec_seq"],
+            )
+            for sequence in sequences
+        ]
+        seeds = [-1] * len(samples)
+        augmented_indices = []
+
+        if enabled:
+            tcp_indices = np.asarray(
+                [i for i, protocol in enumerate(protocols) if protocol == 6],
+                dtype=np.int64,
+            )
+            requested = augmentation.simulation_samples_perclass
+            take = (
+                len(tcp_indices)
+                if requested is None or requested <= 0
+                else min(int(requested), len(tcp_indices))
+            )
+            if take:
+                selection_seed = int(
+                    pc._digest(
+                        [
+                            augmentation.seed,
+                            int(label),
+                            base_ids,
+                            "tcp-source-selection-v3",
+                        ]
+                    )[:8],
+                    16,
+                )
+                selection_rng = np.random.default_rng(selection_seed)
+                selected_tcp = np.sort(
+                    selection_rng.choice(tcp_indices, size=take, replace=False)
+                )
+
+                for index in selected_tcp.tolist():
+                    seed_token = int(
+                        pc._digest(
+                            [base_ids[index], int(label), "tcp-view-seed-v3"]
+                        )[:8],
+                        16,
+                    )
+                    seed = first + (seed_token % seed_count)
+                    seed_material = [seed, augmentation.seed, base_ids[index]]
+                    if view_index:
+                        seed_material.append(view_index)
+                    derived = int(pc._digest(seed_material)[:8], 16)
+
+                    with pc._isolated_seed(derived):
+                        kwargs = {}
+                        if augmentation.simulate_nagle:
+                            database, identity, _ = references[index]
+                            kwargs["tcp_header_bytes"] = pc._load_tcp_headers(
+                                database, identity
+                            )
+                        sample = simulator.augment_tcp_sequence(
+                            sequences[index], **kwargs
+                        )
+
+                    if (
+                        sample.ndim != 2
+                        or sample.shape[0] != sequences[index].shape[0]
+                        or sample.shape[1] != augmentation.target_seq_len
+                        or not np.isfinite(sample).all()
+                    ):
+                        raise ValueError(
+                            "TCP simulator returned an invalid raw packet sequence"
+                        )
+
+                    samples[index] = metarocketc_feature_view(
+                        sample,
+                        augmentation.target_seq_len,
+                        direction_index=pc.FEATURE_INDEX["pkt_dir_seq"],
+                        packet_length_index=pc.FEATURE_INDEX["pkt_len_seq"],
+                        timestamp_index=pc.FEATURE_INDEX["pkt_usec_seq"],
+                    )
+                    seeds[index] = seed
+                    augmented_indices.append(index)
+
+        arrays[label] = np.stack(samples, axis=0)[:, None, :, :]
+        provenance[f"base_id_{label}"] = np.asarray(base_ids, dtype=str)
+        provenance[f"source_{label}"] = np.asarray(sources, dtype=str)
+        provenance[f"seed_{label}"] = np.asarray(seeds, dtype=np.int64)
+        provenance[f"protocol_{label}"] = np.asarray(protocols, dtype=np.uint8)
+        counts[str(label)] = {
+            "base": len(sequences),
+            "augmented": len(augmented_indices),
+            "unique_augmented_sources": len(augmented_indices),
+            "total_rows": len(samples),
+        }
+
+    return arrays, provenance, counts
+
+
+def _metarocketc_build_training_views(
+    selected, augmentation, clean_config, simulator_class, *, views_per_flow=1
+):
+    """Retain clean rows and append deterministic native-feature TCP views."""
+    if (
+        isinstance(views_per_flow, bool)
+        or not isinstance(views_per_flow, (int, np.integer))
+        or not 1 <= views_per_flow <= 4
+    ):
+        raise ValueError("views_per_flow must be an integer in [1, 4]")
+
+    clean, provenance, counts = _metarocketc_build_arrays(
+        selected, clean_config, simulator_class
+    )
+    enabled = any(
+        getattr(augmentation, name)
+        for name in (
+            "simulate_nagle",
+            "simulate_packet_shift",
+            "simulate_packet_loss",
+            "simulate_packet_duplication",
+        )
+    )
+    if not enabled:
+        return clean, provenance, counts
+
+    augmented_views = [
+        _metarocketc_build_arrays(
+            selected, augmentation, simulator_class, view_index=view_index
+        )
+        for view_index in range(int(views_per_flow))
+    ]
+
+    for label in clean:
+        key = f"base_id_{label}"
+        augmented_rows = []
+        augmented_provenance = {
+            prefix: [] for prefix in ("base_id", "source", "seed", "protocol")
+        }
+        selected_mask = None
+        latest_counts = None
+
+        for augmented, aug_provenance, aug_counts in augmented_views:
+            if not np.array_equal(provenance[key], aug_provenance[key]):
+                raise RuntimeError("Clean and simulated Flow IDs differ")
+            mask = aug_provenance[f"seed_{label}"] >= 0
+            if selected_mask is None:
+                selected_mask = mask
+            elif not np.array_equal(selected_mask, mask):
+                raise RuntimeError(
+                    "Augmentation variants selected different source Flows"
+                )
+            augmented_rows.append(augmented[label][mask])
+            for prefix in augmented_provenance:
+                augmented_provenance[prefix].append(
+                    aug_provenance[f"{prefix}_{label}"][mask]
+                )
+            latest_counts = aug_counts[str(label)]
+
+        clean[label] = np.concatenate((clean[label], *augmented_rows), axis=0)
+        for prefix, pieces in augmented_provenance.items():
+            name = f"{prefix}_{label}"
+            provenance[name] = np.concatenate((provenance[name], *pieces), axis=0)
+
+        unique_sources = int(np.count_nonzero(selected_mask))
+        counts[str(label)] = dict(
+            latest_counts,
+            augmented=unique_sources,
+            unique_augmented_sources=unique_sources,
+            augmented_views=unique_sources * int(views_per_flow),
+            views_per_source=int(views_per_flow),
+            total_rows=len(clean[label]),
+        )
+
+    return clean, provenance, counts
+
+
 def load_split_data(args):
     """Extract one PCAP pool through HyperTor raw cache, then split by flow ID.
 
@@ -305,7 +534,6 @@ def load_split_data(args):
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
     raw_cache_version = pc.RAW_CACHE_VERSION
-    view_cache_version = pc.VIEW_CACHE_VERSION
 
     # This is the same raw-cache namespace and lock used by HyperTor and LEXNet
     with pc._build_lock(raw_cache / ".build.lock"):
@@ -348,13 +576,15 @@ def load_split_data(args):
 
     signature = {
         "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
-        "schema": "metarocketc-flow-group-disjoint-episodes-paired-train-views-clean-test-v6",
+        "feature_views_sha256": pc._file_sha256(
+            Path(__file__).with_name("feature_views.py")
+        ),
+        "schema": "metarocketc-native-raw-packet-two-channel-flow-disjoint-v7",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
         "skipped_pcaps": skipped_pcaps,
         "raw_cache_version": raw_cache_version,
-        "view_cache_version": view_cache_version,
         "simulator_sha256": simulator_hash,
         "metarocketc_script_sha256": hashlib.sha256(
             Path(__file__).read_bytes()
@@ -375,8 +605,16 @@ def load_split_data(args):
         "test_augmentation": dataclasses.asdict(test_aug),
         "shape": [args.height, args.seq_len],
         "input_features": list(METAROCKETC_INPUT_FEATURE_NAMES),
-        "source_features": list(METAROCKETC_SOURCE_FEATURE_NAMES),
-        "feature_transform": "direction_times_packet_length_and_elapsed_time_difference_seconds",
+        "raw_packet_fields": [
+            "packet_direction",
+            "ip_packet_length_bytes",
+            "relative_timestamp_us",
+        ],
+        "raw_field_indices": {
+            name: int(pc.FEATURE_INDEX[name])
+            for name in ("pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq")
+        },
+        "feature_transform": "signed_packet_length_and_first_difference_of_relative_timestamp_seconds",
         "numpy_version": np.__version__,
     }
     cache_key = pc._digest(signature)
@@ -399,8 +637,7 @@ def load_split_data(args):
             if cached is None:
                 logging.info("[METAROCKETC SPLIT CACHE MISS] %s", split_cache)
                 train_arrays, train_provenance, train_aug_counts = (
-                    validation.build_training_views(
-                        pc,
+                    _metarocketc_build_training_views(
                         train_selected,
                         train_aug,
                         test_aug,
@@ -408,8 +645,10 @@ def load_split_data(args):
                         views_per_flow=args.simulation_views_per_flow,
                     )
                 )
-                test_arrays, test_provenance, test_aug_counts = pc._build_arrays(
-                    test_selected, test_aug, TCPSequenceSimulator
+                test_arrays, test_provenance, test_aug_counts = (
+                    _metarocketc_build_arrays(
+                        test_selected, test_aug, TCPSequenceSimulator
+                    )
                 )
                 if set(train_arrays) != set(test_arrays):
                     raise ValueError("Train/test extraction produced different classes")
@@ -420,16 +659,13 @@ def load_split_data(args):
                     raise RuntimeError(
                         "Clean Test invariant violated: HyperTor generated augmented Test samples"
                     )
+                # These are already native [N, 1, 2, T] MeTaRockETC inputs.
                 train_data = {
-                    int(label): np.asarray(
-                        metarocketc_feature_view(array), dtype=np.float32
-                    )
+                    int(label): np.asarray(array, dtype=np.float32)
                     for label, array in train_arrays.items()
                 }
                 test_data = {
-                    int(label): np.asarray(
-                        metarocketc_feature_view(array), dtype=np.float32
-                    )
+                    int(label): np.asarray(array, dtype=np.float32)
                     for label, array in test_arrays.items()
                 }
                 train_groups = {
@@ -648,7 +884,9 @@ def build_model(n, args, device):
         batch_size=args.task_num,
         use_cuda=device.type == "cuda",
         seed=args.seed,
-        backbone="MLP",
+        # The upstream traffic config names this backbone "4-CONV"; the
+        # upstream MAML wrapper routes every non-ResNet12 choice to its MLP.
+        backbone="4-CONV",
         num_classes_per_set=n,
         num_features=args.num_features,
         num_filters=args.channels,
@@ -658,17 +896,17 @@ def build_model(n, args, device):
         per_step_bn_statistics=False,
         learnable_bn_gamma=True,
         learnable_bn_beta=True,
-        enable_inner_loop_optimizable_bn_params=True,
+        enable_inner_loop_optimizable_bn_params=False,
         init_inner_loop_learning_rate=args.inner_lr,
         init_inner_loop_weight_decay=args.inner_weight_decay,
         number_of_training_steps_per_iter=args.inner_steps,
-        learnable_per_layer_per_step_inner_loop_learning_rate=True,
+        learnable_per_layer_per_step_inner_loop_learning_rate=False,
         alfa=args.alfa,
         random_init=False,
         meta_loss=True,
         meta_learning_rate=args.meta_lr,
         min_learning_rate=args.min_meta_lr,
-        total_epochs=args.train_steps,
+        total_epochs=max(1, math.ceil(args.train_steps / args.iterations_per_epoch)),
         multi_step_loss_num_epochs=max(1, args.multi_step_loss_steps),
     )
     # Upstream `build_network` needs at least two dummy samples for batch norm
@@ -803,7 +1041,10 @@ def train(model, episodes, args, device, rng, selector=None):
                 del task, loss, acc
 
             opt.step()
-            model.scheduler.step()
+            # Upstream advances its cosine scheduler once per epoch (100
+            # meta-updates in the traffic-specific MeTAL_ALFA configuration).
+            if i % args.iterations_per_epoch == 0 or i == args.train_steps:
+                model.scheduler.step()
             if i == 1 or i % args.log_every == 0 or i == args.train_steps:
                 if not torch.isfinite(loss_avg):
                     raise FloatingPointError("Non-finite training loss")
@@ -969,7 +1210,7 @@ def parser():
         default=2,
         help="Fixed MeTaRockETC input channels: signed packet size and packet IAT.",
     )
-    p.add_argument("--seq-len", type=int, default=32)
+    p.add_argument("--seq-len", type=int, default=40)
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument("--tcp-aug", action="store_true")
@@ -1001,18 +1242,18 @@ def parser():
         help="Number of deterministic augmented views per selected TCP Flow (1..4).",
     )
     p.add_argument("--tcp-config-json")
-    p.add_argument("--n-way", type=int, default=None)
-    p.add_argument("--k-shot", type=int, choices=[5, 10, 20], default=10)
+    p.add_argument("--n-way", type=int, default=5)
+    p.add_argument("--k-shot", type=int, choices=[5, 10, 20], default=5)
     p.add_argument("--q-query", type=int, default=15)
-    p.add_argument("--channels", type=int, default=64, help="MLP hidden width")
+    p.add_argument("--channels", type=int, default=128, help="MLP hidden width")
     p.add_argument(
         "--num-features",
         type=int,
         default=50000,
         help="Requested MultiRocket feature count (actual width rounded by upstream)",
     )
-    p.add_argument("--num-stages", type=int, default=2)
-    p.add_argument("--alfa", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--num-stages", type=int, default=4)
+    p.add_argument("--alfa", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--inner-weight-decay", type=float, default=5e-4)
     p.add_argument("--numba-threads", type=int, default=4)
     p.add_argument(
@@ -1027,7 +1268,7 @@ def parser():
         default=0,
         help="Optional linearly decaying multi-step outer-loss schedule",
     )
-    p.add_argument("--min-meta-lr", type=float, default=1e-5)
+    p.add_argument("--min-meta-lr", type=float, default=0.001)
     p.add_argument(
         "--outer-loss",
         choices=["joint", "query"],
@@ -1043,9 +1284,10 @@ def parser():
     p.add_argument("--test-inner-steps", type=int, default=None)
     p.add_argument("--inner-lr", type=float, default=0.01)
     p.add_argument("--meta-lr", type=float, default=0.001)
-    p.add_argument("--task-num", type=int, default=4)
+    p.add_argument("--task-num", type=int, default=2)
     p.add_argument("--train-steps", type=int, default=10000)
-    p.add_argument("--eval-episodes", type=int, default=1024)
+    p.add_argument("--iterations-per-epoch", type=int, default=100)
+    p.add_argument("--eval-episodes", type=int, default=50)
     p.add_argument("--warmup", type=int, default=50)
     p.add_argument("--log-every", type=int, default=100)
     p.add_argument("--seed", type=int, default=2026)
@@ -1054,6 +1296,9 @@ def parser():
     p.add_argument("--eval-only-checkpoint")
 
     add_validation_flags(p)
+    # The traffic-specific upstream config uses a 60/20/20 Train/Val/Test split
+    # and fixed K/Q episodes. With outer Train=80%, Val=25% of Train gives 60/20/20.
+    p.set_defaults(adaptive_query=False, val_fraction=0.25, val_every=100, val_episodes=50)
 
     return p
 
@@ -1081,7 +1326,7 @@ def smoke_test(args, reference=False):
     if not reference and device.type == "cpu" and torch.cuda.is_available():
         raise RuntimeError("Hide GPUs for CPU test")
 
-    for n in (7, 8):
+    for n in (5, 7, 8):
         rng = RocketRNG(7) if reference else seed_rocket(7, args.numba_threads)
         model = (
             ReferenceModel(n, args).to(device)
@@ -1134,7 +1379,7 @@ def smoke_test(args, reference=False):
     print(
         "PASS: "
         + ("reference driver only" if reference else "upstream model")
-        + " synthetic 7/8-way training/evaluation and deterministic flow split"
+        + " synthetic 5/7/8-way training/evaluation and deterministic flow split"
     )
 
 
@@ -1162,7 +1407,7 @@ class ReferenceModel(nn.Module):
         super().__init__()
 
         self.args = SimpleNamespace(alfa=False)
-        self.classifier = self.Base(90, n)
+        self.classifier = self.Base(args.height * args.seq_len, n)
         self.meta_loss = nn.Linear(n, 1)
         self.meta_query_loss = nn.Linear(n, 1)
         self.meta_loss_adapter = nn.Linear(1, 1)
@@ -1224,6 +1469,7 @@ def main():
             args.eval_episodes,
             args.task_num,
             args.channels,
+            args.iterations_per_epoch,
             args.log_every,
             args.q_query,
             args.height,
@@ -1292,9 +1538,12 @@ def main():
         if test_labels is None
         else test_labels
     )
-    n = args.n_way if args.n_way is not None else min(len(tr), len(te))
-    if not 2 <= n <= 8:
-        raise ValueError(f"Require 2–8 classes, got {n}")
+    n = args.n_way if args.n_way is not None else min(5, len(tr), len(te))
+    if not 2 <= n <= 8 or n > min(len(tr), len(te)):
+        raise ValueError(
+            f"Require 2 <= n_way <= min(train classes, test classes, 8); "
+            f"got n_way={n}, train={len(tr)}, test={len(te)}"
+        )
     if len(tr) != len(te) and args.n_way is None:
         print(
             "WARNING: using min(train classes,test classes); confirm this matches Ours."
@@ -1378,12 +1627,19 @@ def main():
         height=args.height,
         seq_len=args.seq_len,
         input_features=list(METAROCKETC_INPUT_FEATURE_NAMES),
-        source_features=list(METAROCKETC_SOURCE_FEATURE_NAMES),
+        feature_view_version="metarocketc-native-raw-v2",
         channels=args.channels,
         num_features=args.num_features,
         num_stages=args.num_stages,
         inner_steps=args.inner_steps,
         alfa=args.alfa,
+        outer_loss=args.outer_loss,
+        inner_lr=args.inner_lr,
+        meta_lr=args.meta_lr,
+        min_meta_lr=args.min_meta_lr,
+        first_order_steps=args.first_order_steps,
+        multi_step_loss_steps=args.multi_step_loss_steps,
+        iterations_per_epoch=args.iterations_per_epoch,
     )
     data_config = dict(
         split_cache_key=split_cache_key,
@@ -1455,7 +1711,8 @@ def main():
     result.update(
         method="MeTaRockETC",
         input_features=list(METAROCKETC_INPUT_FEATURE_NAMES),
-        source_features=list(METAROCKETC_SOURCE_FEATURE_NAMES),
+        feature_view_version="metarocketc-native-raw-v2",
+        feature_transform="signed_packet_length_and_first_difference_of_relative_timestamp_seconds",
         dataset=args.dataset,
         data_pcap_dir=str(Path(args.data_pcap_dir).expanduser().resolve()),
         n_way=n,
@@ -1492,7 +1749,7 @@ def main():
         peak_memory_gb=train_mem,
         adaptation_protocol="transductive_unlabeled_query",
         query_latency_scope="final_joint_support_query_forward",
-        rocket_fit_policy="refit_on_joint_batch_every_forward",
+        rocket_fit_policy="fit_once_per_episode_on_joint_support_query",
         rocket_feature_dim=int(
             net.classifier.layer_dict["mlp0"].linear.weights.shape[1]
         ),

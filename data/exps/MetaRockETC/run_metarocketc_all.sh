@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # Run in HyperTor + MeTaRockETC's Python environment.
-# One HyperTor PCAP root per dataset. HyperTor's raw SQLite flow cache is reused;
-# MeTaRockETC creates a deterministic class-stratified train/test split by original flow.
+# HyperTor supplies raw PCAP parsing / Flow identity only. MeTaRockETC builds
+# its own signed-packet-length + packet-IAT channels from raw packet records.
+# One PCAP root per dataset; train/test are split by original Flow identity.
 # DATA_ROOT must point to the directory containing _traces/.
 # Usage:
 #   `DATA_ROOT=/data CACHE_ROOT=/data/cache HYPERTOR_ROOT=/workspace/hypertor METAROCKETC_ROOT=/workspace/MeTaRockETC CUDA_VISIBLE_DEVICES=0 bash run_metarocketc_all.sh`
@@ -18,15 +19,20 @@ SCRIPT="$HERE/metarocketc_tor.py"
 : "${RESULT_ROOT:=./results/metarocketc}"
 : "${DATASETS:=cicdarknet tcub safesurf2025 sc}"
 : "${SHOTS:=5 10 20}"
-: "${AUGS:=no_aug aug}"
+: "${AUGS:=no_aug}"
 : "${SEEDS:=2026}"
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${PYTHON:=python}"
 : "${NUMBA_THREADS:=4}"
 : "${TRAIN_FRACTION:=0.8}"
+: "${VAL_FRACTION:=0.25}"
+: "${VAL_EVERY:=100}"
+: "${VAL_EPISODES:=50}"
 : "${Q_QUERY:=15}"
-: "${ADAPTIVE_QUERY:=1}"
-# Adaptive K/Q is enabled by default; set ADAPTIVE_QUERY=0 to keep fixed episodes.
+: "${EVAL_EPISODES:=50}"
+: "${ADAPTIVE_QUERY:=0}"
+# Fixed 5-shot/15-query is the upstream default; set ADAPTIVE_QUERY=1 only when
+# a dataset cannot supply the required disjoint per-class Flow pools.
 for arg in "$@"; do
   if [[ "$arg" == --adaptive-query ]]; then ADAPTIVE_QUERY=1; fi
 done
@@ -83,7 +89,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v7"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v8"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -146,21 +152,28 @@ for dataset in $DATASETS; do
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
           --train-fraction "$TRAIN_FRACTION" \
           --split-seed "$SPLIT_SEED" \
+          --val-fraction "$VAL_FRACTION" \
+          --val-every "$VAL_EVERY" \
+          --val-episodes "$VAL_EPISODES" \
           --clean-test \
           --height 2 \
-          --seq-len 32 \
+          --seq-len 40 \
+          --n-way 5 \
           --k-shot "$shot" \
           --q-query "$Q_QUERY" \
           --samples-per-label "$SAMPLES_PER_LABEL" \
-          --channels 64 \
-          --num-stages 2 \
+          --channels 128 \
+          --num-stages 4 \
           --num-features 50000 \
           --inner-steps 5 \
           --inner-lr 0.01 \
           --meta-lr 0.001 \
-          --task-num 4 \
+          --min-meta-lr 0.001 \
+          --alfa \
+          --task-num 2 \
           --train-steps 10000 \
-          --eval-episodes 1024 \
+          --iterations-per-epoch 100 \
+          --eval-episodes "$EVAL_EPISODES" \
           --warmup 50 \
           --seed "$seed" \
           --eval-seed 2027 \
