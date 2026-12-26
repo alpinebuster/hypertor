@@ -33,6 +33,7 @@ from hypertor.aug.tcp.tor import TCPSequenceSimulator
 from hypertor.core import pcap_cache as pc
 from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.common_ht import DatasetConfig
+from hypertor.core.normalization import HyperTransformerBatchNorm2d
 from hypertor.core.episode_capacity import rebalance_split_counts
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
 
@@ -48,26 +49,30 @@ def seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def build_encoder(channels=64, norm="group"):
+def build_encoder(channels=64, norm="batch"):
     # Match the previous MAML convolutional feature extractor, without its linear head
+    if norm not in {"running-batch", "group", "batch"}:
+        raise ValueError(f"Unsupported normalization: {norm}")
     layers = []
     for i in range(3):
         if norm == "group":
             normalization = nn.GroupNorm(1, channels)
         else:
-            normalization = nn.BatchNorm2d(
-                channels, affine=True, track_running_stats=(norm == "running-batch")
+            normalization = HyperTransformerBatchNorm2d(
+                channels,
+                affine=True,
+                use_running_stats_in_eval=(norm == "running-batch"),
             )
         layers += [
             nn.Conv2d(1 if i == 0 else channels, channels, 3, padding=1),
-            normalization,
             nn.ReLU(),
             nn.MaxPool2d((1, 2), ceil_mode=True),
+            normalization,
         ]
     return nn.Sequential(*layers, nn.AdaptiveAvgPool2d(1), nn.Flatten())
 
 
-def build_model(channels=64, norm="group"):
+def build_model(channels=64, norm="batch"):
     from easyfsl.methods.prototypical_networks import PrototypicalNetworks
 
     return PrototypicalNetworks(
@@ -733,7 +738,7 @@ def train(net, episodes, args, device, selector=None):
 
 
 def evaluate(net, episodes, args, device):
-    # Default GroupNorm has no running statistics and is sample-independent.
+    # Reference BatchNorm uses current-batch moments during both train and eval.
     net.eval()
     sync(device)
     if device.type == "cuda":
@@ -869,10 +874,10 @@ def parser():
     p.add_argument(
         "--norm",
         choices=["group", "batch", "running-batch"],
-        default="group",
+        default="batch",
         help=(
-            "GroupNorm is the default for train/test distribution shift; "
-            "batch modes are explicit ablations."
+            "Default HyperTransformer BatchNorm uses current-batch moments in "
+            "train and eval; GroupNorm and running-stat eval are ablations."
         ),
     )
     p.add_argument("--meta-lr", type=float, default=0.01)

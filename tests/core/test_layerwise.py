@@ -325,14 +325,14 @@ def test_generated_batch_norm_is_used_without_trainable_residual_weights():
     )
 
 
-def test_conv_batch_norm_runs_before_max_pooling():
+def test_conv_batch_norm_runs_after_max_pooling():
     config = common_ht.LayerwiseModelConfig(
         num_labels=2,
         generate_bn=False,
         use_variable_proto=False,
     )
     layer = layerwise.ConvLayer(
-        name="bn_before_pool",
+        name="bn_after_pool",
         model_config=config,
         output_dim=1,
         kernel_size=1,
@@ -341,7 +341,12 @@ def test_conv_batch_norm_runs_before_max_pooling():
         maxpool_size=2,
         act_fn=lambda value: value,
     )
-    inputs = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
+    inputs = torch.tensor(
+        [
+            [[[1.0, 2.0], [3.0, 4.0]]],
+            [[[5.0, 6.0], [7.0, 8.0]]],
+        ]
+    )
     layer._setup(inputs)
 
     output = layer.forward(
@@ -352,7 +357,10 @@ def test_conv_batch_norm_runs_before_max_pooling():
         },
     )
 
-    assert output.shape == (1, 1, 1, 1)
+    assert output.shape == (2, 1, 1, 1)
+    torch.testing.assert_close(
+        output.flatten(), torch.tensor([-0.999875, 0.999875]), atol=2e-4, rtol=2e-4
+    )
 
 
 

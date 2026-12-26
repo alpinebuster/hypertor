@@ -34,11 +34,18 @@ and pooling geometry preserves the three feature rows and pools only along
 packet time; this is an input-domain adaptation, not a change to MAML's
 inner/outer optimization rule.
 
-## Normalization under train/test distribution shift
+## Normalization parity with Google Research HyperTransformer
 
-The traffic model defaults to `--norm group` (`GroupNorm(1, channels)`). It
-does not keep train-set running means/variances and normalizes each flow
-independently, so a query's representation does not depend on unrelated
-queries in the same batch. `--norm batch` remains available as an explicit
-transductive ablation: with `track_running_stats=False`, it uses the current
-support or query batch statistics even in evaluation.
+The official target CNN calls `BatchNormalization(training=True)` even during
+evaluation. The default here is `HyperTransformerBatchNorm2d`: it uses current
+batch moments in both train and eval, with trainable scale/offset. Its
+`epsilon=1e-3` and PyTorch `momentum=0.01` correspond to the upstream TensorFlow
+defaults `epsilon=0.001` and `momentum=0.99`. The traffic CNN block order is
+Conv -> ReLU -> MaxPool -> BatchNorm, matching the reference `act_after_bn=False`
+path; its pool is adapted to the traffic tensor shape. MAML suppresses in-place running
+stat updates inside `torch.func.grad` and mirrors them in no-grad forwards.
+
+`--norm group` and `--norm running-batch` remain available as ablations, but
+are not the reference default. The MAML traffic backbone remains three
+convolutional blocks; this aligns BN semantics and block order, not the full
+four-block reference architecture.

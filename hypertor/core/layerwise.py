@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hypertor.core import common_ht
+from hypertor.core.normalization import HyperTransformerBatchNorm2d
 from hypertor.variable_proto import common_vp
 from hypertor.core.common_ht import LayerwiseModelConfig
 from hypertor.core import feature_extractors
@@ -671,7 +672,7 @@ class ConvLayer(BaseCNNLayer):
         generate_bn: Optional[bool] = None,
         stride=None,
         act_fn=None,
-        act_after_bn=True,
+        act_after_bn=False,
         maxpool_size=None,
         head_builder: Optional[HeadBuilder] = None,
     ):
@@ -789,14 +790,14 @@ class ConvLayer(BaseCNNLayer):
             )
             self.var_weights["bias"] = nn.Parameter(torch.zeros_like(self.default_bias))
 
-        self.bn = nn.BatchNorm2d(out_ch)
+        self.bn = HyperTransformerBatchNorm2d(out_ch)
         if self.model_config.separate_bn_vars:
-            self.bn_eval = nn.BatchNorm2d(out_ch)
+            self.bn_eval = HyperTransformerBatchNorm2d(out_ch)
 
         if self.generate_bn:
-            self.bn = nn.BatchNorm2d(out_ch, affine=False)
+            self.bn = HyperTransformerBatchNorm2d(out_ch, affine=False)
             if self.model_config.separate_bn_vars:
-                self.bn_eval = nn.BatchNorm2d(out_ch, affine=False)
+                self.bn_eval = HyperTransformerBatchNorm2d(out_ch, affine=False)
 
             if self.add_trainable_weights:
                 self.var_weights["gamma"] = nn.Parameter(
@@ -873,23 +874,17 @@ class ConvLayer(BaseCNNLayer):
         )
         if not self.act_after_bn:
             x = self.act_fn(x)
+        # The upstream HyperTransformer applies max-pooling before BatchNorm.
+        if self.maxpool_size is not None and self.maxpool is not None:
+            x = self.maxpool(x)
 
         """
-        # Batch normalization should always in the training mode.
-        #
-        # ------------------------------------------------------------------
-        # In a standard CNN:
-        #   - During training, training is True  -> use batch mean/variance
-        #   - During testing,  training is False -> use global mean/variance (moving averages) from training
-        #   Assumes train/test data come from the same distribution.
-        #
-        # In this transformer + few-shot setting:
-        #   - Each forward pass is a new task (e.g., "cat vs dog", then "plane vs ship")
-        #   - CNN weights are generated per task, not fixed
-        #   - There is no stable global feature distribution
-        #
-        # Therefore, BatchNorm must always use batch statistics (training => True)
-        # to normalize features based on the current task's data.
+        # Match the official HyperTransformer ConvLayer exactly:
+        # its TensorFlow implementation calls BatchNormalization(training=True)
+        # even when applying the generated CNN for evaluation. Thus ordinary
+        # BN uses current-batch moments in both train and eval. The optional
+        # support_conditioned_bn path instead uses the episode's Support
+        # moments; generated affine BN also uses current-batch moments.
         """
         # This is aiming to make pytest happy, we already initialized it in `_setup` func
         # So this DDP safe
@@ -900,12 +895,12 @@ class ConvLayer(BaseCNNLayer):
             if hasattr(self, "bn_eval"):
                 bn_layer = self.bn_eval
             else:
-                bn_layer = nn.BatchNorm2d(self.output_dim, affine=not self.generate_bn)
+                bn_layer = HyperTransformerBatchNorm2d(self.output_dim, affine=not self.generate_bn)
         else:
             if hasattr(self, "bn"):
                 bn_layer = self.bn
             else:
-                bn_layer = nn.BatchNorm2d(self.output_dim, affine=not self.generate_bn)
+                bn_layer = HyperTransformerBatchNorm2d(self.output_dim, affine=not self.generate_bn)
 
         if self.model_config.support_conditioned_bn:
             if not evaluation:
@@ -917,27 +912,16 @@ class ConvLayer(BaseCNNLayer):
             weight, bias = (gamma, beta) if self.generate_bn else (bn_layer.weight, bn_layer.bias)
             x = _support_batch_norm(x, self._support_moments, weight, bias, bn_layer.eps)
         elif not self.generate_bn:
+            # HyperTransformerBatchNorm2d reproduces the upstream
+            # `self.bn(output, training=True)` behavior in both modes.
             x = bn_layer(x)
         elif self.generate_bn:
-            # Use generated affine parameters even when no trainable residual
-            # is added to the generated weights.
-            x = F.batch_norm(
-                x,
-                running_mean=None,  # bn_layer.running_mean
-                running_var=None,  # bn_layer.running_var
-                weight=gamma,
-                bias=beta,
-                training=True,
-                eps=bn_layer.eps,
-                # `nn.BatchNorm2d(... momentum=None)` allows `None` in the module,
-                # indicating the use of default values, which is `0.1`
-                momentum=bn_layer.momentum or 0.1,
-            )
+            # Use generated affine parameters with the same current-batch
+            # normalization semantics as the reference target CNN.
+            x = bn_layer.forward_with_affine(x, gamma, beta)
 
         if self.act_after_bn:
             x = self.act_fn(x)
-        if self.maxpool_size is not None and self.maxpool is not None:
-            x = self.maxpool(x)
         return x
 
     def _var_getter(
@@ -1547,11 +1531,16 @@ class LayerwiseModel(nn.Module):
                 ↓
           Activation & Shared Image FE `dropout` (always on)
                 ↓
-          Transformers
+          Transformers (LayerNorm on hidden features)
                 ↓
-          CNN conv + `BN` (always on -> per task batch statistics, NO stable global feature distribution)
+          CNN conv + activation + max-pool + BatchNorm
+              (the reference default; current-batch moments in train and eval)
                 ↓
           Logits `dropout` (meta-train: off, evaluate new task: on)
+
+       This matches the official HyperTransformer `training=True` BN call.
+       `support_conditioned_bn` is an explicit alternative that uses the
+       current episode's Support moments in both train and eval.
     """
 
     def __init__(

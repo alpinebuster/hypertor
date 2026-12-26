@@ -280,7 +280,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
         "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowdarkflow_"
-        "idle30p0_active120_udp0_dedup1_clean_support_query_val_mamlref_v10_groupnorm_task32_steps10000_wd0_"
+        "idle30p0_active120_udp0_dedup1_clean_support_query_val_mamlref_v11_hypertransformer_batch_bn_task32_steps10000_wd0_"
         "adaptivekq15_samples0/seed2026"
     )
     plus = [row for row in matrix["records"] if row["model"] == "NetMambaPlus"]
@@ -923,8 +923,8 @@ def test_tcpaug_only_does_not_launch_baselines_or_sc_runs():
 def test_comparison_split_tags_match_method_launcher_layouts():
     args = launcher.parser().parse_args(["--tables", "main", "--datasets", "sc"])
     expected_suffixes = {
-        "MAML": "clean_support_query_val_mamlref_v10_groupnorm_task32_steps10000_wd0_adaptivekq15_samples0",
-        "ProtoNet": "clean_support_query_val_protonetref_v10_groupnorm_e200_ep500_task1_lr0p01_wd0p0005_mom0p9_ms120_160_g0p1_adaptivekq15_samples0",
+        "MAML": "clean_support_query_val_mamlref_v11_hypertransformer_batch_bn_task32_steps10000_wd0_adaptivekq15_samples0",
+        "ProtoNet": "clean_support_query_val_protonetref_v11_hypertransformer_batch_bn_e200_ep500_task1_lr0p01_wd0p0005_mom0p9_ms120_160_g0p1_adaptivekq15_samples0",
         "MetaRockETC": "clean_support_query_val_v7_adaptivekq15_samples0",
         "LEXNet": "clean_support_query_val_v8_epoch_source_adaptivekq15_samples0",
         "NetMamba": "heldout_val_v8_adaptivekq15_samples0",

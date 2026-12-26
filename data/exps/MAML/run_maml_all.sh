@@ -67,7 +67,7 @@ for arg in "$@"; do
       exit 2
       ;;
     --norm)
-      echo "This launcher fixes --norm group; use the Python entrypoint for normalization ablations." >&2
+      echo "This launcher fixes --norm batch; use the Python entrypoint for normalization ablations." >&2
       exit 2
       ;;
   esac
@@ -87,7 +87,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_mamlref_v10_groupnorm_task${TASK_NUM}_steps${TRAIN_STEPS}_wd${WEIGHT_DECAY//./p}"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_mamlref_v11_hypertransformer_batch_bn_task${TASK_NUM}_steps${TRAIN_STEPS}_wd${WEIGHT_DECAY//./p}"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -157,7 +157,7 @@ for dataset in $DATASETS; do
           --q-query "$Q_QUERY" \
           --samples-per-label "$SAMPLES_PER_LABEL" \
           --channels 64 \
-          --norm group \
+          --norm batch \
           --inner-steps 5 \
           --inner-lr 0.1 \
           --meta-lr 0.001 \

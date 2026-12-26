@@ -36,6 +36,7 @@ from hypertor.aug.tcp.tor import TCPSequenceSimulator, TCPAugmentationConfig
 from hypertor.core import pcap_cache as pc
 from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.common_ht import DatasetConfig
+from hypertor.core.normalization import HyperTransformerBatchNorm2d
 
 
 MAML_INPUT_FEATURE_NAMES = pc.HYPERTOR_FEATURE_NAMES
@@ -49,16 +50,24 @@ def seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def build_model(n_way, channels=64, norm="group"):
+def build_model(n_way, channels=64, norm="batch"):
+    if norm not in {"batch", "group", "running-batch"}:
+        raise ValueError(f"Unsupported normalization: {norm}")
     layers = []
     for i in range(3):
+        if norm == "group":
+            normalization = nn.GroupNorm(1, channels)
+        else:
+            normalization = HyperTransformerBatchNorm2d(
+                channels,
+                affine=True,
+                use_running_stats_in_eval=(norm == "running-batch"),
+            )
         layers += [
             nn.Conv2d(1 if i == 0 else channels, channels, 3, padding=1),
-            nn.BatchNorm2d(channels, affine=True, track_running_stats=False)
-            if norm == "batch"
-            else nn.GroupNorm(1, channels),
             nn.ReLU(),
             nn.MaxPool2d((1, 2), ceil_mode=True),
+            normalization,
         ]
 
     return nn.Sequential(
@@ -73,13 +82,40 @@ def support_loss(net, params, buffers, x, y):
 
 
 def task_loss(net, params, buffers, xs, ys, xq, yq, steps, lr):
-    # `torch.func.grad` is differentiable: do not detach inner updates in meta-training
-    gradient = grad(lambda p: support_loss(net, p, buffers, xs, ys))
-    for _ in range(steps):
-        g = gradient(params)
-        params = {k: p - lr * g[k] for k, p in params.items()}
+    # `torch.func.grad` is differentiable but rejects in-place BatchNorm buffer
+    # updates. Use current-batch moments in the gradient transform, then mirror
+    # each reference BN update in a no-grad forward outside that transform.
+    reference_bn = [
+        module
+        for module in net.modules()
+        if isinstance(module, HyperTransformerBatchNorm2d)
+    ]
+    for module in reference_bn:
+        module._functional_no_running_update = True
+    try:
+        gradient = grad(lambda p: support_loss(net, p, buffers, xs, ys))
+        for _ in range(steps):
+            g = gradient(params)
+            if reference_bn and net.training:
+                for module in reference_bn:
+                    module._functional_no_running_update = False
+                try:
+                    with torch.no_grad():
+                        functional_call(net, (params, buffers), (xs,))
+                finally:
+                    for module in reference_bn:
+                        module._functional_no_running_update = True
+            params = {k: p - lr * g[k] for k, p in params.items()}
 
-    logits = functional_call(net, (params, buffers), (xq,))
+        logits = functional_call(net, (params, buffers), (xq,))
+    finally:
+        for module in reference_bn:
+            module._functional_no_running_update = False
+
+    if reference_bn and net.training:
+        with torch.no_grad():
+            functional_call(net, (params, buffers), (xq,))
+
     # The PyTorch reference uses ordinary mean CE over all Query examples.
     # Class-balanced accuracy is retained as a secondary diagnostic only.
     return F.cross_entropy(logits, yq), (logits.argmax(dim=1) == yq).float().mean()
@@ -713,7 +749,8 @@ def train(net, episodes, args, device, selector=None):
 
 
 def evaluate(net, episodes, args, device):
-    # GroupNorm has no running statistics; explicit --norm batch remains transductive.
+    # Reference BatchNorm uses current-batch moments during both train and eval;
+    # `--norm group` is an explicit distribution-robustness ablation.
     net.eval()
     buffers = dict(net.named_buffers())
     sync(device)
@@ -843,11 +880,11 @@ def parser():
     p.add_argument("--channels", type=int, default=64)
     p.add_argument(
         "--norm",
-        choices=["group", "batch"],
-        default="group",
+        choices=["batch", "group", "running-batch"],
+        default="batch",
         help=(
-            "GroupNorm is the default: it has no train-set running statistics "
-            "and is independent of query-batch composition."
+            "Default HyperTransformer BatchNorm uses current-batch moments in "
+            "train and eval; GroupNorm and running-stat eval are ablations."
         ),
     )
     p.add_argument("--inner-steps", type=int, default=5)
