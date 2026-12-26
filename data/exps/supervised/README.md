@@ -44,23 +44,36 @@ Rebuild any data or checkpoints produced under the old `cicflowmeter` policy.
 Validation is used for checkpoint selection.
 Test metrics are computed only after loading the best Validation checkpoint.
 
-### LEXNet validation schedule
+### LEXNet supervised training schedule
 
-The model, objective, optimizer, batch sampling and prototype schedule are
-unchanged. By default `LEXNET_VAL_EVERY=0`, `LEXNET_VAL_PASSES=10` means
-validate every ten nominal passes over the training pool, plus immediately
-after each prototype push. A nominal pass counts primary random batch draws,
-not actual epochs or head-only updates. `LEXNET_VAL_PATIENCE=20` requires at
-least twenty regular intervals without a better validation checkpoint, at
-least two push intervals, and at least `LEXNET_VAL_MIN_PATIENCE_STEPS=3000`
-primary optimizer steps, after warm-up/prototype growth has completed or the
-last best checkpoint (whichever is later). The step floor protects small
-training pools; it can be overridden independently.
-Extra push evaluations do not shorten the patience horizon. Selection remains
-highest validation accuracy, then weighted F1. Set `LEXNET_VAL_EVERY=250`
-for a fixed-step cadence or `LEXNET_VAL_PATIENCE=0` to disable early stopping.
-`LEXNET_TRAIN_STEPS=10000` remains the maximum. Native NetMamba and NetMamba+
-epoch schedules and checkpoint selection are unchanged.
+The supervised entry point now follows the official LEXNet epoch-based
+training policy while retaining HyperTor's flow-disjoint Train/Validation/Test
+partitions. Defaults mirror `data/exps/LEXNet/configuration/config_1.yml`:
+`LEXNET_EPOCHS=1000`, `LEXNET_BATCH_SIZE=1024`,
+`LEXNET_WARM_EPOCHS=5`, `LEXNET_PUSH_FREQ=20`,
+`LEXNET_PUSH_START=10`, and `LEXNET_PUSH_LAST_EPOCHS=20`. The upstream
+condition is `epoch < warm_epochs`, so the default value 5 makes epochs 1-4
+the Warm phase and starts Joint at epoch 5.
+Warm, Joint, and Push/last-layer phases use three independent Adam optimizers.
+The Joint optimizer uses `StepLR(step_size=100, gamma=0.5)`. Every main epoch
+passes once through the shuffled Train loader. Prototype growth follows the
+upstream policy: each class's minimum prototype distance is averaged over all
+Train samples (not only that class's samples); growth is disabled from epoch
+100, uses the 75th percentile before epoch 60, and the 90th percentile from
+epoch 60 through 99. By default there is no per-class prototype cap
+(`LEXNET_MAX_PROTOTYPES=0`). The signed packet-size input is not clipped at
+1500 bytes; magnitude and direction are scaled separately as in the official
+loader.
+
+Validation runs every epoch by default (`LEXNET_VAL_EVERY=1`) and selects the
+best checkpoint by Validation accuracy, then weighted F1. Early stopping is
+disabled by default (`LEXNET_VAL_PATIENCE=0`) so the full upstream epoch
+schedule runs; a positive patience enables an optional supervised-protocol
+extension. Test metrics are computed only after restoring the best
+Validation checkpoint. The outer flow-disjoint split and Train-only scaler
+fitting are intentional HyperTor adaptations, not changes to the LEXNet model.
+Native NetMamba and NetMamba+ epoch schedules and checkpoint selection are
+unchanged.
 
 The preparation scripts retain the model-specific native inputs:
 
@@ -148,7 +161,7 @@ To use a small run for checking the pipeline (not for reporting final
 performance):
 
 ```bash
-LEXNET_TRAIN_STEPS=500 \
+LEXNET_EPOCHS=500 \
 NETMAMBA_EPOCHS=3 \
 NETMAMBAPLUS_EPOCHS=3 \
 DATASETS=sc \
@@ -180,7 +193,15 @@ using the native backend.
 | `PCAP_BACKEND` | `darkflow` | DarkFlow native flows or Scapy flows for all models |
 | `INCLUDE_UDP` | `1` | Include UDP flows |
 | `PCAP_DEDUPLICATE` | `0` | Opt-in source PCAP deduplication |
-| `LEXNET_TRAIN_STEPS` | `10000` | LEXNet source-training steps |
+| `LEXNET_EPOCHS` | `1000` | LEXNet main training epochs |
+| `LEXNET_BATCH_SIZE` | `1024` | LEXNet batch size |
+| `LEXNET_WARM_EPOCHS` | `5` | LEXNet warm-up epochs |
+| `LEXNET_PUSH_FREQ` | `20` | LEXNet prototype push interval |
+| `LEXNET_PUSH_START` | `10` | Earliest LEXNet prototype push epoch |
+| `LEXNET_PUSH_LAST_EPOCHS` | `20` | Last-layer-only epochs after a push |
+| `LEXNET_VAL_EVERY` | `1` | Validation interval in main epochs |
+| `LEXNET_VAL_PATIENCE` | `0` | Optional validation early-stopping patience |
+| `LEXNET_MAX_PROTOTYPES` | `0` | Per-class prototype cap; 0 means unlimited |
 | `NETMAMBA_EPOCHS` | `120` | NetMamba fine-tuning epochs |
 | `NETMAMBAPLUS_EPOCHS` | `120` | NetMamba+ fine-tuning epochs |
 | `REBUILD_CACHE` | `0` | Rebuild the NetMamba/NetMamba+ prepared caches |

@@ -72,12 +72,10 @@ def signed_sizes(raw):
 
     z = np.zeros(T, dtype=np.float32)
     n = min(T, selected.shape[1])
-    # ISCX Tor is an MTU-1500 IPv4 capture. A small number of GRO/LRO
-    # super-packets (>1500 B) must not set the global MinMaxScaler range.
-    packet_lengths = np.clip(
-        selected[1, :n], 0.0, pc.NORMALIZATION["packet_length_bytes"]
-    )
-    z[:n] = selected[0, :n] * packet_lengths
+    # The upstream LEXNet loader consumes the original signed packet sizes:
+    # abs(size) and sign(size) are scaled independently later. Do not clip
+    # lengths here; the original implementation has no MTU/GRO truncation.
+    z[:n] = selected[0, :n] * selected[1, :n]
 
     return z
 
@@ -423,14 +421,16 @@ def optimizer(model, feature_lr, proto_lr, head_lr):
 
 
 def stage(model, mode):
-    model.train(mode != "head")
+    if mode not in {"warm", "joint", "head"}:
+        raise ValueError(f"Unknown LEXNet training stage: {mode}")
+    # Upstream train_or_test() calls model.train() in every train phase.
+    # Frozen backbone parameters do not imply frozen BatchNorm statistics.
+    model.train()
     for p in model.features.parameters():
         p.requires_grad_(mode == "joint")
 
     model.prototype_vectors.requires_grad_(mode != "head")
     model.last_layer.weight.requires_grad_(mode == "head")
-    if mode == "warm":
-        model.features.eval()
 
 
 def update(model, opt, x, y):
@@ -441,12 +441,49 @@ def update(model, opt, x, y):
     return float(loss.detach())
 
 
+def classwise_min_distances_all_samples(distances, owners, n_classes):
+    """Per-sample minimum distance to each class's prototypes.
+
+    This is the vectorized equivalent of the upstream push.py
+    `global_samples_dist` -> per-class minimum loop. Every sample contributes
+    to every class column, irrespective of its ground-truth label.
+    """
+    columns = []
+    for cls in range(n_classes):
+        prototype_indices = [i for i, owner in enumerate(owners) if owner == cls]
+        if not prototype_indices:
+            raise ValueError(f"No LEXNet prototypes are assigned to class {cls}")
+        columns.append(
+            distances[:, prototype_indices].flatten(1).min(dim=1).values
+        )
+    return torch.stack(columns, dim=1)
+
+
+def growth_candidates(class_mean_distances, owners, epoch_number=None, cap=None):
+    """Return classes selected by the upstream LEXNet prototype-growth rule."""
+    means = np.asarray(class_mean_distances, dtype=np.float64)
+    if epoch_number is not None and int(epoch_number) >= 100:
+        return []
+    if means.ndim != 1 or not np.isfinite(means).all() or len(means) < 2:
+        return []
+    if np.ptp(means) <= 1e-12 or not kurtosis(means) > 0:
+        return []
+    percentile = 75 if epoch_number is None or int(epoch_number) < 60 else 90
+    threshold = np.percentile(means, percentile)
+    return [
+        cls for cls in range(len(means))
+        if means[cls] > threshold and (cap is None or owners.count(cls) < cap)
+    ]
+
+
 @torch.no_grad()
-def push(model, x, y, device, batch_size, grow=False, cap=5):
-    """1x1 class-restricted nearest latent patch projection (no visualization I/O).
-    Optional growth: positive excess kurtosis of class-conditional distances,
-    upper quartile, capped per class. Preserves learned weights on expansion.
-    This is an adaptation of the original growth/rebuild loop, not a verbatim call.
+def push(model, x, y, device, batch_size, grow=False, cap=5, epoch_number=None):
+    """Project 1x1 prototypes and apply the original LEXNet growth policy.
+
+    `epoch_number` enables the upstream epoch gates: growth is disabled from
+    epoch 100 onward; epochs <60 use the 75th percentile and epochs 60-99 use
+    the 90th percentile. `cap=None` means no additional cap, matching upstream.
+    The caller decides whether to rebuild/reinitialize after a growth event.
     """
     model.eval()
 
@@ -454,19 +491,32 @@ def push(model, x, y, device, batch_size, grow=False, cap=5):
     n = model.nbclass
     best = torch.full((len(owners),), float("inf"), device=device)
     patch = model.prototype_vectors.detach().clone()
-    sums = torch.zeros(n, device=device)
-    counts = torch.zeros(n, device=device)
+    # The upstream growth statistic averages each class's prototype distance
+    # over *all* Train samples, not only samples belonging to that class.
+    # This mirrors global_samples_dist -> output_class in utils/push.py.
+    track_growth = bool(
+        grow and (epoch_number is None or int(epoch_number) < 100)
+    )
+    growth_sums = torch.zeros(n, device=device) if track_growth else None
+    growth_count = 0
+    class_prototypes = {
+        cl: [j for j, owner in enumerate(owners) if owner == cl]
+        for cl in range(n)
+    }
     for i in range(0, len(x), batch_size):
         z = x[i : i + batch_size].to(device)
         yy = y[i : i + batch_size].to(device)
         f, d = model.push_forward(z)  # [B,C,20,2], [B,P,20,2]
+        if track_growth:
+            growth_sums += classwise_min_distances_all_samples(
+                d, owners, n
+            ).sum(dim=0)
+            growth_count += len(yy)
         for cl in range(n):
             rows = torch.nonzero(yy == cl, as_tuple=True)[0]
-            ps = [j for j, o in enumerate(owners) if o == cl]
+            ps = class_prototypes[cl]
             if not len(rows):
                 continue
-            sums[cl] += d[rows][:, ps].flatten(1).min(1).values.sum()
-            counts[cl] += len(rows)
             for j in ps:
                 dist = d[rows, j].reshape(-1)
                 v, idx = dist.min(0)
@@ -481,18 +531,11 @@ def push(model, x, y, device, batch_size, grow=False, cap=5):
         raise ValueError("Push: class missing in training samples")
 
     model.prototype_vectors.copy_(patch)
-    if not grow:
+    if not track_growth:
         return model, False
 
-    means = (sums / counts).cpu().numpy()
-    if np.ptp(means) <= 1e-12 or not kurtosis(means) > 0:
-        return model, False
-
-    extra = [
-        k
-        for k in range(n)
-        if means[k] > np.percentile(means, 75) and owners.count(k) < cap
-    ]
+    means = (growth_sums / max(1, growth_count)).cpu().numpy()
+    extra = growth_candidates(means, owners, epoch_number=epoch_number, cap=cap)
     if not extra:
         return model, False
 
@@ -501,7 +544,13 @@ def push(model, x, y, device, batch_size, grow=False, cap=5):
     new.prototype_vectors[: len(owners)].copy_(model.prototype_vectors)
     new.last_layer.weight[:, : len(owners)].copy_(model.last_layer.weight)
 
-    # Project new prototypes too, using their own same-class nearest patch
+    # The supervised caller mirrors upstream's rebuild-after-growth behavior
+    # and only needs the enlarged owner map. Avoid a second push that would be
+    # discarded when it reinitializes the model.
+    if epoch_number is not None:
+        return new, True
+
+    # The legacy episodic adapter retains its historical in-place growth path.
     return push(new, x, y, device, batch_size, False, cap)[0], True
 
 

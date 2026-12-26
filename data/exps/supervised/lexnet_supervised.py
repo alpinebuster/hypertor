@@ -19,6 +19,8 @@ import sys
 import time
 from pathlib import Path
 
+from torch.utils.data import DataLoader, TensorDataset
+
 import numpy as np
 import torch
 from sklearn.metrics import (
@@ -27,7 +29,7 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
 )
 
-from supervised_common import ValidationSchedule, atomic_json, train_valid_indices
+from supervised_common import atomic_json, train_valid_indices
 
 
 def parse_args():
@@ -72,34 +74,39 @@ def parse_args():
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--seed", type=int, default=2026)
 
-    # LEXNet's native source-training hyperparameters.
-    p.add_argument("--train-steps", type=int, default=10000)
-    p.add_argument("--source-warm-steps", type=int, default=100)
-    p.add_argument("--push-every", type=int, default=200)
-    p.add_argument("--growth-until", type=int, default=1000)
-    p.add_argument("--source-head-steps", type=int, default=20)
-    p.add_argument("--batch-size", type=int, default=64)
+    # Official LEXNet configuration defaults (configuration/config_1.yml).
+    p.add_argument("--epochs", type=int, default=1000)
+    p.add_argument("--warm-epochs", type=int, default=5)
+    p.add_argument("--push-freq", type=int, default=20)
+    p.add_argument("--push-start", type=int, default=10)
+    p.add_argument("--push-last-epochs", type=int, default=20)
+    p.add_argument("--batch-size", type=int, default=1024)
     p.add_argument("--prototypes", type=int, default=1)
-    p.add_argument("--max-prototypes", type=int, default=5)
+    p.add_argument(
+        "--max-prototypes",
+        type=int,
+        default=0,
+        help="Optional per-class growth cap; 0 matches upstream (unlimited).",
+    )
     p.add_argument("--grow-source", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--source-lr", type=float, default=1e-3)
     p.add_argument("--source-proto-lr", type=float, default=1e-1)
     p.add_argument("--source-head-lr", type=float, default=1e-2)
+    p.add_argument("--joint-lr-step-size", type=int, default=100)
+    p.add_argument("--gamma-lr", type=float, default=0.5)
     p.add_argument(
-        "--aug-probability",
-        type=float,
-        default=0.0,
-        help="No augmented views are prepared by this baseline; kept for compatibility.",
+        "--val-every",
+        type=int,
+        default=1,
+        help="Validation interval in main training epochs; 1 matches upstream cadence.",
     )
-    p.add_argument("--val-every", type=int, default=0,
-                   help="Validation interval in steps; 0 uses nominal training passes.")
-    p.add_argument("--val-passes", type=float, default=10.0,
-                   help="Nominal training passes between automatic validations.")
-    p.add_argument("--val-patience", type=int, default=20,
-                   help="Regular validation intervals to wait; 0 disables early stopping.")
-    p.add_argument("--val-min-patience-steps", type=int, default=3000,
-                   help="Minimum primary optimizer steps without improvement after warm/growth; ignored when patience is 0.")
-    p.add_argument("--log-every", type=int, default=100)
+    p.add_argument(
+        "--val-patience",
+        type=int,
+        default=0,
+        help="Optional early-stopping patience in validation events; 0 runs all epochs.",
+    )
+    p.add_argument("--log-every", type=int, default=1)
     return p.parse_args()
 
 
@@ -173,6 +180,78 @@ def restore_model(lx, n, state, device):
     return model
 
 
+def set_training_stage(model, mode):
+    """Apply the upstream LEXNet warm/joint/last-layer parameter policy.
+
+    Keep the complete model in training mode in all three phases. In
+    particular, the frozen backbone BatchNorm running statistics continue to
+    update, as they do in the upstream train_or_test() path.
+    """
+    if mode not in {"warm", "joint", "head"}:
+        raise ValueError(f"Unknown LEXNet training stage: {mode}")
+    model.train()
+    for parameter in model.features.parameters():
+        parameter.requires_grad_(mode == "joint")
+    model.prototype_vectors.requires_grad_(mode in {"warm", "joint"})
+    for parameter in model.last_layer.parameters():
+        parameter.requires_grad_(mode == "head")
+
+
+def make_optimizers(model, args):
+    """Create the three independent Adam optimizers used by upstream LEXNet."""
+    warm_optimizer = torch.optim.Adam(
+        [{"params": [model.prototype_vectors],
+          "lr": float(args.source_proto_lr)}]
+    )
+    joint_optimizer = torch.optim.Adam(
+        [
+            {
+                "params": model.features.parameters(),
+                "lr": float(args.source_lr),
+                "weight_decay": 1e-3,
+            },
+            {
+                "params": [model.prototype_vectors],
+                "lr": float(args.source_proto_lr),
+            },
+        ]
+    )
+    head_optimizer = torch.optim.Adam(
+        [
+            {
+                "params": model.last_layer.parameters(),
+                "lr": float(args.source_head_lr),
+            }
+        ]
+    )
+    joint_scheduler = torch.optim.lr_scheduler.StepLR(
+        joint_optimizer,
+        step_size=int(args.joint_lr_step_size),
+        gamma=float(args.gamma_lr),
+    )
+    return warm_optimizer, joint_optimizer, head_optimizer, joint_scheduler
+
+
+def train_epoch(model, loader, optimizer, device, loss_fn):
+    """Run one complete shuffled pass over the supervised Train partition."""
+    model.train()
+    total_loss = 0.0
+    total_examples = 0
+    for features, labels in loader:
+        features = features.to(device=device, dtype=torch.float32)
+        labels = labels.to(device=device, dtype=torch.long)
+        optimizer.zero_grad(set_to_none=True)
+        loss = loss_fn(model, features, labels)
+        loss.backward()
+        optimizer.step()
+        batch_size = int(labels.shape[0])
+        total_loss += float(loss.detach()) * batch_size
+        total_examples += batch_size
+    if total_examples == 0:
+        raise RuntimeError("LEXNet received an empty training loader")
+    return total_loss / total_examples
+
+
 def main():
     args = parse_args()
     logging.basicConfig(
@@ -181,12 +260,24 @@ def main():
         datefmt="%Y-%m-%d %H:%M:%S",
         force=True,
     )
-    if args.train_steps < 1 or args.batch_size < 1 or args.val_every < 0:
-        raise ValueError("train-steps and batch-size must be positive; val-every >= 0")
+    if min(args.epochs, args.batch_size, args.warm_epochs, args.val_every,
+           args.joint_lr_step_size, args.log_every) < 1:
+        raise ValueError(
+            "epochs, batch-size, warm-epochs, val-every, "
+            "joint-lr-step-size and log-every must be positive"
+        )
+    if args.push_freq < 0 or args.push_start < 0 or args.push_last_epochs < 0:
+        raise ValueError("push-freq, push-start and push-last-epochs must be >= 0")
+    if args.max_prototypes < 0 or args.prototypes < 1:
+        raise ValueError("prototypes must be positive and max-prototypes >= 0")
+    if args.source_lr <= 0 or args.source_proto_lr <= 0 or args.source_head_lr <= 0:
+        raise ValueError("All LEXNet learning rates must be positive")
+    if args.joint_lr_step_size < 1 or not 0.0 < args.gamma_lr <= 1.0:
+        raise ValueError("Invalid StepLR configuration")
+    if args.val_patience < 0:
+        raise ValueError("val-patience must be >= 0")
     if not 0.0 < args.val_fraction < args.train_fraction < 1.0:
         raise ValueError("Require 0 < val-fraction < train-fraction < 1")
-    if args.push_every < 0:
-        raise ValueError("push-every must be >= 0")
 
     os.environ["PYTHONHASHSEED"] = str(args.seed)
     random.seed(args.seed)
@@ -248,18 +339,36 @@ def main():
         train_data[label] = (base[tr_idx], views[tr_idx])
         val_data[label] = (base[va_idx], empty_views)
 
-    # Fit LEXNet's original MinMax scalers on Train only; never fit on Val/Test.
+    # Fit the official two MinMax scalers on Train only. The official loader
+    # fits on its supplied Train partition; this flow-disjoint adaptation
+    # further excludes Validation and Test from scaler fitting.
     scalers = lx.fit_scalers(train_data, labels)
     train_data = lx.normalized_pool(train_data, scalers)
     val_data = lx.normalized_pool(val_data, scalers)
     test_data = lx.normalized_pool(test_data, scalers)
 
-    train_b, train_a, train_y = lx.source_arrays(train_data, labels)
+    train_b, _, train_y = lx.source_arrays(train_data, labels)
     n = len(labels)
     initial_owners = [i for i in range(n) for _ in range(args.prototypes)]
     model = lx.build_model(n, initial_owners, device)
-    opt = lx.optimizer(model, args.source_lr, args.source_proto_lr, args.source_head_lr)
-    rng = np.random.default_rng(args.seed + 17)
+    warm_optimizer, joint_optimizer, head_optimizer, joint_scheduler = (
+        make_optimizers(model, args)
+    )
+
+    train_dataset = TensorDataset(
+        torch.as_tensor(train_b, dtype=torch.float32),
+        torch.as_tensor(train_y, dtype=torch.long),
+    )
+    loader_generator = torch.Generator()
+    loader_generator.manual_seed(args.seed)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=0,
+        generator=loader_generator,
+        drop_last=False,
+    )
 
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -267,21 +376,12 @@ def main():
     best_state = None
     best_val_acc = -1.0
     best_val_f1 = -1.0
-    best_step = 0
-    schedule = ValidationSchedule.build(
-        train_count=len(train_y), batch_size=args.batch_size,
-        val_every=args.val_every, val_passes=args.val_passes,
-        patience=args.val_patience, warm_steps=args.source_warm_steps,
-        growth_until=args.growth_until, grow_source=args.grow_source,
-        push_every=args.push_every, max_steps=args.train_steps,
-        min_patience_steps=args.val_min_patience_steps,
-    )
-    stop_reason = "max_steps"
-    print(f"[LEXNet VALIDATION POLICY] interval_steps={schedule.interval} "
-          f"interval_passes={schedule.nominal_passes(schedule.interval):.3f} "
-          f"patience_steps={schedule.patience_steps} "
-          f"patience_passes={schedule.nominal_passes(schedule.patience_steps):.3f} "
-          f"phase_end={schedule.phase_end} automatic={schedule.automatic}", flush=True)
+    best_epoch = 0
+    best_phase = ""
+    bad_validation_events = 0
+    segment_epoch = 0
+    stop_reason = "max_epochs"
+    cap = args.max_prototypes or None
     start_time = time.perf_counter()
 
     print(
@@ -290,22 +390,99 @@ def main():
         f"test={sum(len(test_data[c][0]) for c in labels)}",
         flush=True,
     )
+    print(
+        "[LEXNet UPSTREAM SCHEDULE] "
+        f"epochs={args.epochs} warm_epochs={args.warm_epochs} "
+        f"batch_size={args.batch_size} push_start={args.push_start} "
+        f"push_freq={args.push_freq} push_last_epochs={args.push_last_epochs} "
+        f"joint_step_size={args.joint_lr_step_size} gamma={args.gamma_lr}",
+        flush=True,
+    )
 
-    for step in range(1, args.train_steps + 1):
-        lx.stage(model, "warm" if step <= args.source_warm_steps else "joint")
-        ids = rng.choice(
-            len(train_b), min(args.batch_size, len(train_b)), replace=False
+    def validate_and_checkpoint(epoch, phase, train_loss=None):
+        nonlocal best_state, best_val_acc, best_val_f1, best_epoch, best_phase
+        train_metrics = evaluate_split(
+            lx, model, train_data, labels, device, args.batch_size
         )
-        xb = lx.draw_views(train_b[ids], train_a[ids], args.aug_probability, rng)
-        loss = lx.update(
-            model,
-            opt,
-            torch.as_tensor(xb, dtype=torch.float32, device=device),
-            torch.as_tensor(train_y[ids], dtype=torch.long, device=device),
+        val_metrics = evaluate_split(
+            lx, model, val_data, labels, device, args.batch_size
         )
+        if not all(
+            math.isfinite(val_metrics[key])
+            for key in ("accuracy", "weighted_f1", "loss")
+        ):
+            raise RuntimeError(
+                f"Non-finite validation metrics at epoch={epoch} phase={phase}"
+            )
+        row = {
+            "epoch": int(epoch),
+            "phase": phase,
+            "train_accuracy": train_metrics["accuracy"],
+            "train_loss": (
+                float(train_loss) if train_loss is not None
+                else train_metrics["loss"]
+            ),
+            "val_accuracy": val_metrics["accuracy"],
+            "val_loss": val_metrics["loss"],
+            "val_weighted_f1": val_metrics["weighted_f1"],
+        }
+        history.append(row)
+        print(
+            f"[LEXNet] validation epoch={epoch} phase={phase} "
+            f"train_acc={train_metrics['accuracy']:.4f} "
+            f"val_acc={val_metrics['accuracy']:.4f} "
+            f"val_f1={val_metrics['weighted_f1']:.4f}",
+            flush=True,
+        )
+        improved = val_metrics["accuracy"] > best_val_acc or (
+            val_metrics["accuracy"] == best_val_acc
+            and val_metrics["weighted_f1"] > best_val_f1
+        )
+        if improved:
+            best_state = lx.source_snapshot(model, labels)
+            best_val_acc = val_metrics["accuracy"]
+            best_val_f1 = val_metrics["weighted_f1"]
+            best_epoch = int(epoch)
+            best_phase = phase
+            print(
+                f"[LEXNet BEST] epoch={best_epoch} phase={best_phase} "
+                f"val_acc={best_val_acc:.4f} val_f1={best_val_f1:.4f}",
+                flush=True,
+            )
+        return improved
 
-        if args.push_every and (
-            step % args.push_every == 0 or step == args.train_steps
+    for epoch in range(1, args.epochs + 1):
+        segment_epoch += 1
+        stage = "warm" if segment_epoch < args.warm_epochs else "joint"
+        set_training_stage(model, stage)
+        optimizer = warm_optimizer if stage == "warm" else joint_optimizer
+        train_loss = train_epoch(model, train_loader, optimizer, device, lx.loss_fn)
+        if stage == "joint":
+            # The upstream StepLR is stepped once per full Joint epoch.
+            joint_scheduler.step()
+
+        if epoch == 1 or epoch % args.log_every == 0 or epoch == args.epochs:
+            print(
+                f"[LEXNet] epoch={epoch}/{args.epochs} "
+                f"segment_epoch={segment_epoch} stage={stage} "
+                f"loss={train_loss:.6f} prototypes={len(lx.proto_owners(model))}",
+                flush=True,
+            )
+
+        main_validation_improved = False
+        if epoch % args.val_every == 0 or epoch == args.epochs:
+            main_validation_improved = validate_and_checkpoint(
+                epoch, stage, train_loss
+            )
+            if main_validation_improved:
+                bad_validation_events = 0
+            else:
+                bad_validation_events += 1
+
+        if (
+            args.push_freq
+            and epoch >= args.push_start
+            and epoch % args.push_freq == 0
         ):
             model, changed = lx.push(
                 model,
@@ -313,77 +490,70 @@ def main():
                 torch.as_tensor(train_y),
                 device,
                 args.batch_size,
-                grow=args.grow_source and step <= args.growth_until,
-                cap=args.max_prototypes,
+                grow=args.grow_source,
+                cap=cap,
+                epoch_number=epoch,
             )
             if changed:
-                opt = lx.optimizer(
-                    model, args.source_lr, args.source_proto_lr, args.source_head_lr
+                # Upstream LEXNet rebuilds/reinitializes the model after a
+                # prototype-growth event and resumes with the enlarged owner
+                # map. Preserve that behavior rather than silently carrying
+                # the old backbone/head into the new architecture.
+                owners = lx.proto_owners(model)
+                print(
+                    f"[LEXNet] prototype growth at epoch={epoch}; "
+                    f"reinitializing model with {len(owners)} prototypes",
+                    flush=True,
                 )
-            lx.stage(model, "head")
-            for _ in range(args.source_head_steps):
-                ids = rng.choice(
-                    len(train_b), min(args.batch_size, len(train_b)), replace=False
+                model = lx.build_model(n, owners, device)
+                warm_optimizer, joint_optimizer, head_optimizer, joint_scheduler = (
+                    make_optimizers(model, args)
                 )
-                lx.update(
-                    model,
-                    opt,
-                    torch.as_tensor(train_b[ids], dtype=torch.float32, device=device),
-                    torch.as_tensor(train_y[ids], dtype=torch.long, device=device),
-                )
+                segment_epoch = 0
+            elif args.push_last_epochs and (
+                model.prototype_activation_function != "linear"
+            ):
+                # Official Push phase: freeze backbone/prototypes and train
+                # only the last layer for complete passes over Train.
+                for head_epoch in range(1, args.push_last_epochs + 1):
+                    set_training_stage(model, "head")
+                    head_loss = train_epoch(
+                        model, train_loader, head_optimizer, device, lx.loss_fn
+                    )
+                    if validate_and_checkpoint(
+                        epoch, f"push-head-{head_epoch}", head_loss
+                    ):
+                        bad_validation_events = 0
 
-        if step == 1 or step % args.log_every == 0 or step == args.train_steps:
+        # Early stopping is an optional supervised-protocol extension. By
+        # default it is disabled, so the official full epoch schedule runs.
+        # Do not stop before the official prototype-growth window has ended.
+        if args.grow_source and args.push_freq:
+            first_growth_push = (
+                (max(1, args.push_start) + args.push_freq - 1)
+                // args.push_freq
+            ) * args.push_freq
+            last_growth_push = (99 // args.push_freq) * args.push_freq
+            growth_phase_end = (
+                min(args.epochs, last_growth_push)
+                if first_growth_push <= last_growth_push
+                else 0
+            )
+        else:
+            growth_phase_end = 0
+        if (
+            args.val_patience
+            and epoch >= max(growth_phase_end, best_epoch)
+            and bad_validation_events >= args.val_patience
+            and epoch < args.epochs
+        ):
+            stop_reason = "validation_patience"
             print(
-                f"[LEXNet] step={step}/{args.train_steps} "
-                f"loss={loss:.5f} prototypes={len(lx.proto_owners(model))}",
+                f"[LEXNet] early stopping at epoch={epoch} "
+                f"no improvement in {bad_validation_events} validation events",
                 flush=True,
             )
-
-        if schedule.due(step):
-            train_metrics = evaluate_split(
-                lx, model, train_data, labels, device, args.batch_size
-            )
-            val_metrics = evaluate_split(
-                lx, model, val_data, labels, device, args.batch_size
-            )
-            row = {
-                "step": step,
-                "nominal_passes": schedule.nominal_passes(step),
-                "train_accuracy": train_metrics["accuracy"],
-                "train_loss": train_metrics["loss"],
-                "val_accuracy": val_metrics["accuracy"],
-                "val_loss": val_metrics["loss"],
-                "val_weighted_f1": val_metrics["weighted_f1"],
-            }
-            history.append(row)
-            print(
-                f"[LEXNet] validation step={step} "
-                f"train_acc={train_metrics['accuracy']:.4f} "
-                f"val_acc={val_metrics['accuracy']:.4f} "
-                f"val_f1={val_metrics['weighted_f1']:.4f}",
-                flush=True,
-            )
-
-            if not all(math.isfinite(val_metrics[k]) for k in ("accuracy", "weighted_f1", "loss")):
-                raise RuntimeError(f"Non-finite validation metrics at step={step}")
-            improved = val_metrics["accuracy"] > best_val_acc or (
-                val_metrics["accuracy"] == best_val_acc
-                and val_metrics["weighted_f1"] > best_val_f1
-            )
-            if improved:
-                best_state = lx.source_snapshot(model, labels)
-                best_val_acc = val_metrics["accuracy"]
-                best_val_f1 = val_metrics["weighted_f1"]
-                best_step = step
-                print(f"[LEXNet BEST] step={best_step} val_acc={best_val_acc:.4f} "
-                      f"val_f1={best_val_f1:.4f}", flush=True)
-
-            if schedule.should_stop(step, best_step) and step < args.train_steps:
-                stop_reason = "validation_patience"
-                print(f"[LEXNet] early stopping at step={step} best_step={best_step} "
-                      f"steps_since_best={step - best_step} "
-                      f"patience_steps={schedule.patience_steps}", flush=True)
-                break
+            break
 
     if best_state is None:
         raise RuntimeError("No valid validation checkpoint; refusing to evaluate Test")
@@ -402,13 +572,18 @@ def main():
             "prototype_owners": best_state["prototype_owners"],
             "global_labels": labels,
             "scalers": scalers,
-            "best_step": best_step,
+            "best_epoch": best_epoch,
+            "best_phase": best_phase,
             "seed": args.seed,
         },
         output_dir / "checkpoint-best.pth",
     )
+    history_fields = [
+        "epoch", "phase", "train_accuracy", "train_loss",
+        "val_accuracy", "val_loss", "val_weighted_f1",
+    ]
     with (output_dir / "history.csv").open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(history[0]) if history else ["step"])
+        writer = csv.DictWriter(f, fieldnames=history_fields)
         writer.writeheader()
         writer.writerows(history)
 
@@ -424,7 +599,8 @@ def main():
         ),
         "global_labels": labels,
         "local_label_map": {str(g): i for i, g in enumerate(labels)},
-        "best_step": int(best_step),
+        "best_epoch": int(best_epoch),
+        "best_phase": best_phase,
         "train": train_metrics,
         "validation": val_metrics,
         "test": test_metrics,
@@ -439,13 +615,16 @@ def main():
             "test_counts": {str(c): len(test_data[c][0]) for c in labels},
         },
         "training": {
-            "steps_completed": int(history[-1]["step"]) if history else 0,
+            "epochs_completed": int(epoch),
             "stop_reason": stop_reason,
-            "validation_interval_steps": schedule.interval,
-            "validation_patience_steps": schedule.patience_steps,
-            "validation_phase_end": schedule.phase_end,
-            "validation_automatic": schedule.automatic,
-            "nominal_passes_completed": schedule.nominal_passes(history[-1]["step"]),
+            "epochs": int(args.epochs),
+            "warm_epochs": int(args.warm_epochs),
+            "push_start": int(args.push_start),
+            "push_freq": int(args.push_freq),
+            "push_last_epochs": int(args.push_last_epochs),
+            "batch_size": int(args.batch_size),
+            "validation_every_epochs": int(args.val_every),
+            "validation_patience": int(args.val_patience),
             "elapsed_seconds": elapsed,
             "seed": args.seed,
             "prototypes": int(len(best_state["prototype_owners"])),
