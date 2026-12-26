@@ -23,8 +23,13 @@ sample-mean cross entropy. `--train-steps` is an explicit flow-dataset update
 budget; it is not claimed to be numerically equivalent to the Omniglot
 loader's image-class epoch count.
 
-The traffic input remains `[B, 1, 3, T]`, with the three HyperTor features in
-this order: `pkt_dir_seq`, `pkt_len_seq`, `pkt_usec_seq`. The convolution and
-pooling geometry is adapted to preserve the three feature rows and pool only
-along packet time; this is an input-domain adaptation, not a change to MAML's
+The traffic input remains `[B, 1, 3, T]`, with these channels in order:
+signed log packet length, signed log relative elapsed time, and signed log
+IAT. Packet direction is multiplied into all three channels. Relative time is
+rebased so the first packet is zero; IAT is differenced from the unsigned,
+chronologically ordered timestamps before applying the current packet's
+direction. Fixed physical reference scales and `log1p` are shared with
+HyperTor/ProtoNet; no statistics are fitted on the Test split. The convolution
+and pooling geometry preserves the three feature rows and pools only along
+packet time; this is an input-domain adaptation, not a change to MAML's
 inner/outer optimization rule.

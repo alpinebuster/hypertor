@@ -37,7 +37,7 @@ from hypertor.core.episode_capacity import rebalance_split_counts
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
 
 
-PROTONET_INPUT_FEATURE_NAMES = ("pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq")
+PROTONET_INPUT_FEATURE_NAMES = pc.HYPERTOR_FEATURE_NAMES
 
 
 def seed_all(seed):
@@ -374,13 +374,14 @@ def load_split_data(args):
 
     signature = {
         "baseline_validation_sha256": pc._file_sha256(Path(validation.__file__)),
-        "schema": "protonet-flow-group-disjoint-episodes-paired-train-views-clean-test-v5",
+        "schema": "protonet-flow-group-disjoint-episodes-paired-train-views-clean-test-v6",
         "dataset": args.dataset,
         "root": str(root),
         "records": records,
         "skipped_pcaps": skipped_pcaps,
         "raw_cache_version": raw_cache_version,
         "view_cache_version": view_cache_version,
+        "normalization": dict(pc.NORMALIZATION),
         "simulator_sha256": simulator_hash,
         "protonet_script_sha256": hashlib.sha256(
             Path(__file__).read_bytes()
@@ -446,18 +447,14 @@ def load_split_data(args):
                     )
                 train_data = {
                     int(label): np.asarray(
-                        pc.select_feature_axis(
-                            array, PROTONET_INPUT_FEATURE_NAMES, axis=2
-                        ),
+                        pc.select_hypertor_feature_axis(array, axis=2),
                         dtype=np.float32,
                     )
                     for label, array in train_arrays.items()
                 }
                 test_data = {
                     int(label): np.asarray(
-                        pc.select_feature_axis(
-                            array, PROTONET_INPUT_FEATURE_NAMES, axis=2
-                        ),
+                        pc.select_hypertor_feature_axis(array, axis=2),
                         dtype=np.float32,
                     )
                     for label, array in test_arrays.items()
@@ -1246,6 +1243,7 @@ def main():
     result.update(
         method="ProtoNet",
         input_features=list(PROTONET_INPUT_FEATURE_NAMES),
+        input_normalization=dict(pc.NORMALIZATION),
         dataset=args.dataset,
         data_pcap_dir=str(Path(args.data_pcap_dir).expanduser().resolve()),
         n_way=n,

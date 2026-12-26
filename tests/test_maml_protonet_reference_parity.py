@@ -162,7 +162,11 @@ def test_protonet_reference_optimizer_and_scheduler():
 
 
 def test_both_baselines_keep_hypertor_three_feature_order():
-    expected = ("pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq")
+    expected = (
+        "signed_log_packet_length",
+        "signed_log_relative_time",
+        "signed_log_iat",
+    )
     assert maml_tor.MAML_INPUT_FEATURE_NAMES == expected
     assert protonet_tor.PROTONET_INPUT_FEATURE_NAMES == expected
 

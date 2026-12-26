@@ -39,7 +39,7 @@ STRIDE = flags.DEFINE_integer("stride", 2, "Stride of the conv layers.")
 flags.DEFINE_list(
     "flows_shape",
     ["3", "32"],
-    "HyperTor input size (h, w); h is fixed to pkt_dir_seq/pkt_len_seq/pkt_usec_seq.",
+    "HyperTor input size (h, w); h is signed log-length, signed log-relative-time, signed log-IAT.",
 )
 flags.DEFINE_integer(
     "steps_between_saves", 1000, "Number of steps between model saves."

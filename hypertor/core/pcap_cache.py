@@ -40,7 +40,7 @@ SCHEMA = "hypertor-pcap"
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
 RAW_CACHE_VERSION = 18
-VIEW_CACHE_VERSION = 21  # Chronological raw-time views; IAT after augmentation.
+VIEW_CACHE_VERSION = 22  # Signed length/elapsed-time/IAT model view.
 # Single flow contract: native DarkFlow bidirectional transport lifecycle.
 DARKFLOW_IDLE_TIMEOUT = 30.0
 FLOW_MODE = "darkflow"
@@ -87,17 +87,14 @@ FEATURE_NAMES = (
 LEN_FEATURES = len(FEATURE_NAMES)
 FEATURE_INDEX = {name: index for index, name in enumerate(FEATURE_NAMES)}
 
-# HyperTor's model input is intentionally restricted to the three packet
-# sequence features used in its original flow representation. The remaining
-# raw fields stay in the shared cache for baseline-specific preprocessing only.
+# HyperTor, MAML and ProtoNet consume three transformed packet-sequence
+# channels. These are model-view names, not names in the 15-field raw schema.
 HYPERTOR_FEATURE_NAMES = (
-    "pkt_dir_seq",
-    "pkt_len_seq",
-    "pkt_usec_seq",
+    "signed_log_packet_length",
+    "signed_log_relative_time",
+    "signed_log_iat",
 )
-HYPERTOR_FEATURE_INDICES = tuple(
-    FEATURE_INDEX[name] for name in HYPERTOR_FEATURE_NAMES
-)
+HYPERTOR_FEATURE_INDICES = (0, 1, 2)
 
 
 def select_feature_axis(array, feature_names, *, axis):
@@ -123,16 +120,38 @@ def select_feature_axis(array, feature_names, *, axis):
     return np.take(values, indices, axis=axis)
 
 
+def select_hypertor_feature_axis(array, *, axis):
+    """Select the three transformed HyperTor channels from a normalized view.
+
+    Unlike :func:`select_feature_axis`, this selects model channels, not raw
+    extraction fields. The first three rows are overwritten by
+    ``_normalize_features`` with signed log-length, signed log-elapsed-time,
+    and signed log-IAT respectively.
+    """
+    values = np.asarray(array)
+    axis = int(axis)
+    if axis < 0:
+        axis += values.ndim
+    if axis < 0 or axis >= values.ndim:
+        raise ValueError(f"Invalid feature axis {axis} for shape {values.shape}")
+    if values.shape[axis] != LEN_FEATURES:
+        raise ValueError(
+            f"Expected {LEN_FEATURES} normalized feature rows on axis {axis}, "
+            f"got shape {values.shape}"
+        )
+    return np.take(values, HYPERTOR_FEATURE_INDICES, axis=axis)
+
+
 NORMALIZATION = {
-    "version": "ip-mtu1500-log-per-packet-iat-v4",
-    # The model consumes IP packet length, not Ethernet frame length.
-    # ISCX Tor should be MTU-bounded; larger captures are offload/jumbo
-    # artifacts and are clipped before they can dominate MinMax/conv scales.
-    "packet_length_bytes": 1500.0,
-    # Scale log(1 + per-packet IAT in microseconds); raw cache keeps
-    # capture-order relative timestamps for replay/simulation.
-    "elapsed_time_us": 1_000_000.0,
-    "time_representation": "per_packet_iat_us",
+    "version": "signed-log-length-elapsed-iat-v5",
+    # Reference scales, not clipping limits or dataset-fitted statistics.
+    # log1p keeps values beyond these references finite and compresses OOD
+    # tails instead of collapsing all large values to the same clipped value.
+    "packet_length_reference_bytes": 1500.0,
+    "relative_time_reference_us": 120_000_000.0,
+    "iat_reference_us": 1_000_000.0,
+    "time_representation": "signed_log_relative_elapsed_and_per_packet_iat_us",
+    "fit_scope": "fixed_physical_scales_no_train_or_test_statistics",
     "tcp_window_bytes": 65535.0,
     "ttl": 255.0,
 }
@@ -2295,13 +2314,19 @@ def _sequence_for_view(sequence: np.ndarray) -> np.ndarray:
 
 
 def _normalize_features(sequence: np.ndarray) -> np.ndarray:
-    """Build the 3-channel model view from raw packet direction/size/time.
+    """Normalize raw packets and encode direction into all three model rows.
 
-    Raw ``pkt_usec_seq`` stores capture-order relative timestamps for simulation.
-    The model receives per-packet IAT (difference of those timestamps), which
-    is the packet-sequence convention used by CICFlowMeter's
-    ``PacketTime.relative_time_list`` and by NetMambaPlus in this repository.
-    Direction, flags and all-zero padding are preserved.
+    The first three rows become the HyperTor/MAML/ProtoNet model input:
+
+    0. direction * log-normalized packet length;
+    1. direction * log-normalized elapsed time from the first packet;
+    2. direction * log-normalized inter-arrival time.
+
+    Packets are put in stable chronological order and elapsed time is rebased
+    to zero before deriving IAT. IAT is differenced before applying direction,
+    so a direction change never changes the measured time gap. Padding stays
+    zero. All scales are fixed physical references (not train/test-fitted),
+    and log1p deliberately does not clip values above the reference scales.
     """
     # Difference cumulative timestamps in float64 before casting to model
     # precision; float32 cannot resolve microsecond gaps after long elapsed time.
@@ -2310,13 +2335,28 @@ def _normalize_features(sequence: np.ndarray) -> np.ndarray:
         raise ValueError("Expected transport sequence with shape (15, T)")
     x = _sequence_for_view(x)
     present = x[0] != 0
-    length_cap = NORMALIZATION["packet_length_bytes"]
-    x[1] = np.clip(x[1], 0.0, length_cap) / length_cap
+    direction = x[0, present]
+    packet_length = x[1, present]
+    elapsed_us = x[2, present]
+    if not np.isin(direction, (-1.0, 1.0)).all():
+        raise ValueError("Present packets must have direction +1 or -1")
+    if np.any(packet_length < 0) or np.any(elapsed_us < 0):
+        raise ValueError("Packet lengths and rebased timestamps must be nonnegative")
 
-    # Derive IAT exactly once, after any packet operations; ignore padding.
-    iat_us = np.zeros_like(x[2])
-    iat_us[present] = packet_iat_us(x[2, present])
-    x[2] = np.log1p(iat_us) / np.log1p(NORMALIZATION["elapsed_time_us"])
+    # Compute chronological IAT in float64 before modifying the timestamp row
+    # or multiplying any channel by direction.
+    iat_us = packet_iat_us(elapsed_us)
+
+    length_denominator = np.log1p(NORMALIZATION["packet_length_reference_bytes"])
+    elapsed_denominator = np.log1p(NORMALIZATION["relative_time_reference_us"])
+    iat_denominator = np.log1p(NORMALIZATION["iat_reference_us"])
+    x[0] = 0.0
+    x[1] = 0.0
+    x[2] = 0.0
+    if present.any():
+        x[0, present] = direction * (np.log1p(packet_length) / length_denominator)
+        x[1, present] = direction * (np.log1p(elapsed_us) / elapsed_denominator)
+        x[2, present] = direction * (np.log1p(iat_us) / iat_denominator)
 
     x[3] /= NORMALIZATION["tcp_window_bytes"]
     x[12] /= NORMALIZATION["ttl"]
@@ -2869,11 +2909,9 @@ def load_pcap_dataset(
                     view_index=augmentation_view_index,
                 )
                 # The shared raw-flow cache and simulator retain all 15 fields;
-                # the HyperTor-specific NPZ view stores only its three model inputs.
+                # the model view stores signed log-length, elapsed time and IAT.
                 output = {
-                    label: select_feature_axis(
-                        array, HYPERTOR_FEATURE_NAMES, axis=2
-                    )
+                    label: select_hypertor_feature_axis(array, axis=2)
                     for label, array in output.items()
                 }
                 if _inventory(root, options) != records:

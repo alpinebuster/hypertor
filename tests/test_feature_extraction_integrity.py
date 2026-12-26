@@ -18,7 +18,9 @@ def test_metarocketc_iat_is_inverted_not_differenced_twice():
     raw[0, :5] = [1, -1, 1, -1, 1]
     raw[1, :5] = [40, 120, 60, 100, 80]
     raw[2, :5] = [0, 10_000, 30_000, 35_000, 65_000]
-    actual = module.metarocketc_feature_view(pc._normalize_features(raw)[None, None])[0, 0]
+    # MeTaRockETC builds its own two-channel view directly from the raw cache;
+    # it must not consume HyperTor's signed/log-normalized model channels.
+    actual = module.metarocketc_feature_view(raw, seq_len=6)
     np.testing.assert_allclose(actual[0], [40, -120, 60, -100, 80, 0])
     np.testing.assert_allclose(actual[1], [0, .01, .02, .005, .03, 0], rtol=2e-6)
 
@@ -98,7 +100,13 @@ def test_regressing_timestamps_keep_original_time_and_packet_alignment():
     np.testing.assert_array_equal(view[2], [0, 80, 80, 100, 130, 0])
     np.testing.assert_array_equal(aligned, [40, 48, 56, 44, 52, 0])
     np.testing.assert_array_equal(packet_iat_us(view[2, :5]), [0, 80, 0, 20, 30])
-    np.testing.assert_allclose(pc._normalize_features(raw)[2], np.log1p([0, 80, 0, 20, 30, 0])/np.log1p(1e6))
+    normalized = pc._normalize_features(raw)
+    expected_signed_iat = np.log1p([0, 80, 0, 20, 30, 0]) / np.log1p(1e6)
+    expected_signed_iat[3:5] *= -1
+    np.testing.assert_allclose(normalized[2], expected_signed_iat)
+    expected_signed_elapsed = np.log1p([0, 80, 80, 100, 130, 0]) / np.log1p(120e6)
+    expected_signed_elapsed[3:5] *= -1
+    np.testing.assert_allclose(normalized[1], expected_signed_elapsed)
     np.testing.assert_array_equal(raw, original)
 
 
@@ -113,7 +121,10 @@ def test_iat_is_recomputed_after_packet_loss_not_before(monkeypatch):
     monkeypatch.setattr(sim, 'simulate_packet_loss', lambda seq: seq[:, [0, 2, 4]])
     augmented = sim.augment_tcp_sequence(raw)
     np.testing.assert_array_equal(augmented[2], [0, 200_000, 700_000, 0, 0])
-    np.testing.assert_allclose(pc._normalize_features(augmented)[2], np.log1p([0, 200_000, 500_000, 0, 0])/np.log1p(1e6))
+    np.testing.assert_allclose(
+        pc._normalize_features(augmented)[2],
+        np.log1p([0, 200_000, 500_000, 0, 0]) / np.log1p(1e6),
+    )
     _, times = native_sequence_from_raw(augmented, 'sizes')
     np.testing.assert_allclose(times[:3], 1-1/(2+np.array([0, .2, .5])))
     np.testing.assert_array_equal(times[3:], 1.)

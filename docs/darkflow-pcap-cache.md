@@ -89,7 +89,7 @@ in HyperTor. A native tail-only truncation can preserve complete records.
 Raw cache publishing is atomic. Per-capture effective backend and failure
 reason are recorded in statistics and paired-view metadata.
 
-Raw schema version 18, view version 21 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
+Raw schema version 18, view version 22 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
 choices and their effective per-capture provenance enter cache identity.
 Byte and paired feature cache identities include the raw version and flow mode.
 Experiment directory names also include the new `flowdarkflow` tag. Re-extract and
@@ -116,6 +116,28 @@ or invalid time that were never decoded/admitted). Legacy whole-flow quarantine
 counters are zero for Scapy. Healthy records of a flow remain eligible.
 Do not infer parser packet loss from a smaller flow count alone. A matching lifecycle does not imply identical decoder
 coverage for malformed captures or uncommon linktypes.
+
+## HyperTor/MAML/ProtoNet feature normalization
+
+These three models share the same three-channel model view:
+
+1. `direction * log1p(packet_length_bytes) / log1p(1500)`;
+2. `direction * log1p(relative_elapsed_us) / log1p(120_000_000)`;
+3. `direction * log1p(IAT_us) / log1p(1_000_000)`.
+
+Timestamps are stably sorted and rebased to zero. IAT is computed from the
+unsigned elapsed timestamps in float64, then multiplied by the current
+packet's direction. The first packet has zero elapsed time and zero IAT;
+padding remains zero. The denominators are fixed physical reference scales,
+not clipping limits or statistics fitted on either split. `log1p` compresses
+values above a reference without clipping them, so larger test values remain
+distinguishable while avoiding an unbounded linear scale. This avoids
+test-statistic leakage and keeps the train/test transform identical; it does
+not artificially force a shifted Test distribution to match Train.
+
+The shared raw SQLite schema is unchanged and continues to store the original
+direction, packet length and relative timestamp for simulation and other
+baseline-specific feature builders.
 
 ## Tests
 

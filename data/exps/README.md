@@ -139,9 +139,9 @@ restriction must not be applied globally to the baselines.
 
 | Method | Model input used by this repository | Raw-field source / construction |
 |---|---|---|
-| HyperTor | Exactly `pkt_dir_seq`, `pkt_len_seq`, `pkt_usec_seq` | Three normalized packet-sequence planes; other raw fields are excluded from the model tensor. |
-| MAML | `pkt_dir_seq`, `pkt_len_seq`, `pkt_usec_seq` | Existing three-plane flow-image input retained. |
-| ProtoNet | `pkt_dir_seq`, `pkt_len_seq`, `pkt_usec_seq` | Existing three-plane flow-image input retained. |
+| HyperTor | Signed log packet length, signed log relative elapsed time, signed log IAT | Direction is multiplied into all three channels after chronological ordering; elapsed time is rebased to zero and IAT is derived before direction is applied. |
+| MAML | Same three signed log channels as HyperTor | Shares HyperTor's exact preprocessing and fixed physical reference scales. |
+| ProtoNet | Same three signed log channels as HyperTor | Shares HyperTor's exact preprocessing and fixed physical reference scales. |
 | MeTaRockETC | Signed packet-size sequence + packet inter-arrival-time sequence (seconds) | `pkt_dir_seq * pkt_len_seq`; first differences of `pkt_usec_seq`. This matches the upstream two-series packet/time input rather than feeding the three raw planes. |
 | LEXNet | Absolute packet-size + direction channels | Original LEXNet representation derived from `pkt_dir_seq` and `pkt_len_seq`, with its original train-fitted scalers. |
 | NetMamba | Native packet-byte representation | Upstream NetMamba packet-prefix byte encoder; no normalized 15-field tensor is fed to the model. |
@@ -150,7 +150,7 @@ restriction must not be applied globally to the baselines.
 The 15-field `FEATURE_NAMES` tuple therefore remains available to the raw cache
 and method-specific preprocessing. HyperTor's model-facing feature list is
 separately declared as `HYPERTOR_FEATURE_NAMES`; its `--flows_shape` height is
-fixed at 3. MAML/ProtoNet keep their existing three-plane adapter input, while
-MeTaRockETC uses its original two-series representation. These choices are
-written into each adapter's cache signature/result metadata so stale arrays
-cannot be silently reused after a feature-view change.
+fixed at 3. HyperTor, MAML and ProtoNet share the signed length/elapsed-time/IAT
+view, while MeTaRockETC uses its original two-series representation. These
+choices are written into each adapter's cache signature/result metadata so
+stale arrays cannot be silently reused after a feature-view change.

@@ -61,16 +61,20 @@ def test_ambiguous_labels_require_override(filename):
 def test_hypertor_feature_view_is_named_and_keeps_raw_schema():
     assert len(pc.FEATURE_NAMES) == 15
     assert pc.HYPERTOR_FEATURE_NAMES == (
-        "pkt_dir_seq",
-        "pkt_len_seq",
-        "pkt_usec_seq",
+        "signed_log_packet_length",
+        "signed_log_relative_time",
+        "signed_log_iat",
     )
     source = np.arange(pc.LEN_FEATURES * 4, dtype=np.float32).reshape(
         pc.LEN_FEATURES, 4
     )
-    selected = pc.select_feature_axis(source, pc.HYPERTOR_FEATURE_NAMES, axis=0)
+    selected = pc.select_hypertor_feature_axis(source, axis=0)
     assert selected.shape == (3, 4)
     np.testing.assert_array_equal(selected, source[:3])
+    batched = source[None, None]
+    selected_batched = pc.select_hypertor_feature_axis(batched, axis=2)
+    assert selected_batched.shape == (1, 1, 3, 4)
+    np.testing.assert_array_equal(selected_batched, batched[:, :, :3])
 
 
 def test_pkt_usec_seq_is_signed_relative_microseconds():
@@ -135,7 +139,7 @@ def test_real_decoder_tcp_header_sizes(tmp_path):
     assert rows[1].length == 57
 
 
-def test_fixed_scale_normalization_uses_packet_iat_and_clips_mtu_outliers():
+def test_signed_log_normalization_uses_length_elapsed_and_iat_without_clipping():
     x = np.zeros((pc.LEN_FEATURES, 4), dtype=np.float32)
     x[0] = [1.0, -1.0, 1.0, 0.0]
     x[1] = [1500.0, 750.0, 8080.0, 0.0]
@@ -143,17 +147,38 @@ def test_fixed_scale_normalization_uses_packet_iat_and_clips_mtu_outliers():
     x[2] = [0.0, 1_000_000.0, 1_500_000.0, 0.0]
 
     normalized = pc._normalize_features(x)
-    np.testing.assert_array_equal(normalized[0], x[0])
-    np.testing.assert_allclose(normalized[1], [1.0, 0.5, 1.0, 0.0])
+    length_denominator = np.log1p(1500.0)
+    elapsed_denominator = np.log1p(120_000_000.0)
+    iat_denominator = np.log1p(1_000_000.0)
+    np.testing.assert_allclose(
+        normalized[0],
+        [
+            np.log1p(1500.0) / length_denominator,
+            -np.log1p(750.0) / length_denominator,
+            np.log1p(8080.0) / length_denominator,
+            0.0,
+        ],
+    )
+    np.testing.assert_allclose(
+        normalized[1],
+        [
+            0.0,
+            -np.log1p(1_000_000.0) / elapsed_denominator,
+            np.log1p(1_500_000.0) / elapsed_denominator,
+            0.0,
+        ],
+    )
     np.testing.assert_allclose(
         normalized[2],
         [
             0.0,
-            1.0,
-            np.log1p(500_000.0) / np.log1p(1_000_000.0),
+            -np.log1p(1_000_000.0) / iat_denominator,
+            np.log1p(500_000.0) / iat_denominator,
             0.0,
         ],
     )
+    assert normalized[0, 2] > 1.0  # 8080-byte packets are compressed, not clipped.
+    assert np.isfinite(normalized[:3]).all()
 
 
 def test_iat_is_differenced_in_float64_before_model_cast():
@@ -166,8 +191,16 @@ def test_iat_is_differenced_in_float64_before_model_cast():
         normalized[2],
         [
             0.0,
-            np.log1p(100_000_000.0) / np.log1p(1_000_000.0),
+            -np.log1p(100_000_000.0) / np.log1p(1_000_000.0),
             np.log1p(1.0) / np.log1p(1_000_000.0),
+        ],
+    )
+    np.testing.assert_allclose(
+        normalized[1],
+        [
+            0.0,
+            -np.log1p(100_000_000.0) / np.log1p(120_000_000.0),
+            np.log1p(100_000_001.0) / np.log1p(120_000_000.0),
         ],
     )
 
@@ -293,10 +326,21 @@ def test_first_parse_second_cache_hit(setup_data, monkeypatch):
     assert len(calls) == 2
     assert set(first) == {1, 6}  # Missing classes do not renumber other labels.
     assert first[1].shape == (4, 1, 3, 30)
-    np.testing.assert_array_equal(first[1][0, 0, 0, :8], [1, -1, 1, -1, 1, -1, 1, -1])
+    directions = np.asarray([1, -1, 1, -1, 1, -1, 1, -1], dtype=np.float64)
+    lengths = np.arange(80.0, 88.0)
+    np.testing.assert_allclose(
+        first[1][0, 0, 0, :8],
+        directions * (np.log1p(lengths) / np.log1p(1500.0)),
+    )
+    elapsed = np.arange(8.0) * 10.0
+    np.testing.assert_allclose(
+        first[1][0, 0, 1, :8],
+        directions * (np.log1p(elapsed) / np.log1p(120_000_000.0)),
+    )
     expected_iat = np.log1p(10.0) / np.log1p(1e6)
     np.testing.assert_allclose(
-        first[1][0, 0, 2, :8], [0.0] + [expected_iat] * 7
+        first[1][0, 0, 2, :8],
+        directions * np.asarray([0.0] + [expected_iat] * 7),
     )
     assert (first[1][..., 8:] == 0).all()
 
@@ -626,9 +670,13 @@ def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
     )
     result = load(config)[1]
     assert result.shape == (2, 1, 3, 30)
-    np.testing.assert_array_equal(result[0, 0, 0, :4], [1, -1, 1, -1])
-    # The model view stores per-packet IAT, not cumulative elapsed time.
-    expected_iat = np.log1p([0, 1000, 1000, 1000]) / np.log1p(1e6)
+    signs = np.asarray([1.0, -1.0, 1.0, -1.0])
+    expected_length = np.log1p(45.0) / np.log1p(1500.0)
+    np.testing.assert_allclose(result[0, 0, 0, :4], signs * expected_length)
+    # Both signed elapsed time and signed per-packet IAT are model channels.
+    expected_elapsed = signs * np.log1p([0, 1000, 2000, 3000]) / np.log1p(120e6)
+    np.testing.assert_allclose(result[0, 0, 1, :4], expected_elapsed)
+    expected_iat = signs * np.log1p([0, 1000, 1000, 1000]) / np.log1p(1e6)
     for flow in result:
         np.testing.assert_allclose(flow[0, 2, :4], expected_iat)
 
