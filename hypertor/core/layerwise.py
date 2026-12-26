@@ -127,6 +127,18 @@ class _Generator(nn.Module):
     def _setup(self):
         raise NotImplementedError
 
+    def _scaled_transformer_dim(self, embedding_size: int, fraction: float) -> int:
+        """Resolve a relative/absolute Transformer width and align it to heads."""
+        raw_dim = (
+            int(embedding_size * fraction)
+            if fraction <= 3.0
+            else int(fraction)
+        )
+        if raw_dim <= 0:
+            return raw_dim
+        heads = self.model_config.heads
+        return math.ceil(raw_dim / heads) * heads
+
     def set_weight_params(self, num_weight_blocks: int, weight_block_size: int):
         self.num_weight_blocks = num_weight_blocks
         self.weight_block_size = weight_block_size
@@ -240,17 +252,9 @@ class JointGenerator(_Generator):
     def get_transformer_params(self, embedding_size: int):
         """Returns Transformer parameters."""
         num_heads = self.model_config.heads
-
-        def get_size(frac):
-            if frac <= 3.0:
-                dim = int(embedding_size * frac)
-                if dim % num_heads > 0:
-                    # Making sure that the Transformer input dimension is divisible by
-                    # the number of heads.
-                    dim = math.ceil(float(dim) / num_heads) * num_heads
-                return dim
-            else:
-                return int(frac)
+        get_size = lambda fraction: self._scaled_transformer_dim(
+            embedding_size, fraction
+        )
 
         attn_act_fn = common_ht.get_transformer_activation(self.model_config)
 
@@ -331,11 +335,9 @@ class SeparateGenerator(_Generator):
     def get_encoder_params(self, embedding_size: int):
         """Returns Transformer parameters."""
 
-        def get_size(frac):
-            if frac <= 3.0:
-                return int(embedding_size * frac)
-            else:
-                return int(frac)
+        get_size = lambda fraction: self._scaled_transformer_dim(
+            embedding_size, fraction
+        )
 
         attn_act_fn = common_ht.get_transformer_activation(self.model_config)
 
@@ -354,11 +356,9 @@ class SeparateGenerator(_Generator):
     def get_decoder_params(self, embedding_size: int):
         """Returns Transformer parameters."""
 
-        def get_size(frac):
-            if frac <= 3.0:
-                return int(embedding_size * frac)
-            else:
-                return int(frac)
+        get_size = lambda fraction: self._scaled_transformer_dim(
+            embedding_size, fraction
+        )
 
         attn_act_fn = common_ht.get_transformer_activation(self.model_config)
 
@@ -671,7 +671,7 @@ class ConvLayer(BaseCNNLayer):
         generate_bn: Optional[bool] = None,
         stride=None,
         act_fn=None,
-        act_after_bn=False,
+        act_after_bn=True,
         maxpool_size=None,
         head_builder: Optional[HeadBuilder] = None,
     ):
@@ -740,7 +740,6 @@ class ConvLayer(BaseCNNLayer):
             self.block_size = self.input_dim * self.output_dim
             self.conv_weight_size = self.block_size
 
-            self.stack_axis = 0  # BCHW
         elif weight_alloc == common_ht.WeightAllocation.OUTPUT_CHANNEL:
             self.num_blocks = self.output_dim
             self.block_size = self.input_dim * int(self.kernel_size**2)
@@ -751,7 +750,6 @@ class ConvLayer(BaseCNNLayer):
             if self.generate_bn:
                 self.block_size += 2  # + gamma + beta
 
-            self.stack_axis = 1  # BCHW
         else:
             raise ValueError("Unknown WeightAllocation value.")
 
@@ -875,8 +873,6 @@ class ConvLayer(BaseCNNLayer):
         )
         if not self.act_after_bn:
             x = self.act_fn(x)
-        if self.maxpool_size is not None and self.maxpool is not None:
-            x = self.maxpool(x)
 
         """
         # Batch normalization should always in the training mode.
@@ -897,27 +893,21 @@ class ConvLayer(BaseCNNLayer):
         """
         # This is aiming to make pytest happy, we already initialized it in `_setup` func
         # So this DDP safe
-        gamma = None
-        beta = None
+        gamma = selected_weights.get("gamma") if self.generate_bn else None
+        beta = selected_weights.get("beta") if self.generate_bn else None
         bn_layer = None
         if evaluation and separate_bn_variables:
             if hasattr(self, "bn_eval"):
                 bn_layer = self.bn_eval
             else:
                 bn_layer = nn.BatchNorm2d(self.output_dim, affine=not self.generate_bn)
-            if self.add_trainable_weights:
-                gamma = selected_weights.get("gamma_eval", None)
-                beta = selected_weights.get("beta_eval", None)
         else:
             if hasattr(self, "bn"):
                 bn_layer = self.bn
             else:
                 bn_layer = nn.BatchNorm2d(self.output_dim, affine=not self.generate_bn)
-            if self.add_trainable_weights:
-                gamma = selected_weights.get("gamma", None)
-                beta = selected_weights.get("beta", None)
 
-        if self.model_config.support_conditioned_bn and (not self.generate_bn or self.add_trainable_weights):
+        if self.model_config.support_conditioned_bn:
             if not evaluation:
                 work = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
                 var, mean = torch.var_mean(work, dim=(0, 2, 3), correction=0, keepdim=True)
@@ -928,9 +918,9 @@ class ConvLayer(BaseCNNLayer):
             x = _support_batch_norm(x, self._support_moments, weight, bias, bn_layer.eps)
         elif not self.generate_bn:
             x = bn_layer(x)
-        elif self.add_trainable_weights:
-            # NOTE: always True
-            # Episode-wise BatchNorm
+        elif self.generate_bn:
+            # Use generated affine parameters even when no trainable residual
+            # is added to the generated weights.
             x = F.batch_norm(
                 x,
                 running_mean=None,  # bn_layer.running_mean
@@ -946,6 +936,8 @@ class ConvLayer(BaseCNNLayer):
 
         if self.act_after_bn:
             x = self.act_fn(x)
+        if self.maxpool_size is not None and self.maxpool is not None:
+            x = self.maxpool(x)
         return x
 
     def _var_getter(
@@ -972,22 +964,36 @@ class ConvLayer(BaseCNNLayer):
                 ]
                 """
                 ws = [w[: self.conv_weight_size] for w in weights]
-                kernel = torch.stack(ws, dim=self.stack_axis)
+                kernel_size = self.kernel_size
 
-                # PyTorch Conv2d expects:
-                #    conv.weight.shape == (out_channels, in_channels, kernel_size, kernel_size)
-                #
-                # e.g.
-                #    >>> conv = nn.Conv2d(3, 16, 5)
-                #    >>> print(conv.weight.shape)
-                #    torch.Size([16, 3, 5, 5])
-                kernel = kernel.view(
-                    self.output_dim,
-                    self.input_dim,
-                    self.kernel_size,
-                    self.kernel_size,
+                # The original HyperTransformer allocates slices in TensorFlow
+                # HWIO order:
+                #   spatial:       [K*K, Cin*Cout] -> [K, K, Cin, Cout]
+                #   output channel:[Cout, K*K*Cin] -> [Cout, K, K, Cin]
+                # PyTorch Conv2d consumes OIHW, so explicitly transpose each
+                # allocation into [Cout, Cin, K, K].
+                if self.model_config.weight_allocation == common_ht.WeightAllocation.SPATIAL:
+                    kernel = torch.stack(ws, dim=0).reshape(
+                        kernel_size,
+                        kernel_size,
+                        self.input_dim,
+                        self.output_dim,
+                    )
+                    return kernel.permute(3, 2, 0, 1).contiguous()
+
+                if self.model_config.weight_allocation == common_ht.WeightAllocation.OUTPUT_CHANNEL:
+                    kernel = torch.stack(ws, dim=0).reshape(
+                        self.output_dim,
+                        kernel_size,
+                        kernel_size,
+                        self.input_dim,
+                    )
+                    return kernel.permute(0, 3, 1, 2).contiguous()
+
+                raise ValueError(
+                    f"Unsupported convolution weight allocation: "
+                    f"{self.model_config.weight_allocation!r}"
                 )
-                return kernel
 
         if name.endswith("bias"):
             if self.enable_weight_generation and self.generate_bias:
@@ -1078,7 +1084,6 @@ class VariableProtoLayer(BaseCNNLayer):
         self.num_blocks = self.output_dim
         self.block_size = self.input_dim * int(self.kernel_size**2)
         self.conv_weight_size = self.block_size
-        self.stack_axis = 1  # BCHW
 
     def _setup(self, inputs: torch.Tensor) -> None:
         """Input-specific setup."""
@@ -1217,14 +1222,15 @@ class VariableProtoLayer(BaseCNNLayer):
                 ]
                 """
                 ws = [w[: self.conv_weight_size] for w in weights]
-                kernel = torch.stack(ws, dim=self.stack_axis)
-                kernel = kernel.view(
+                # Each prototype token encodes one output filter in the
+                # original TensorFlow [K, K, Cin] slice order.
+                kernel = torch.stack(ws, dim=0).reshape(
                     self.output_dim,
+                    self.kernel_size,
+                    self.kernel_size,
                     self.input_dim,
-                    self.kernel_size,
-                    self.kernel_size,
                 )
-                return kernel
+                return kernel.permute(0, 3, 1, 2).contiguous()
 
         return None
 
@@ -1571,14 +1577,24 @@ class LayerwiseModel(nn.Module):
         self.model_config = model_config
         self.dataset = dataset
 
+        shared_feature_dim = (
+            getattr(
+                self.shared_feature_extractor,
+                "output_dim",
+                model_config.shared_features_dim,
+            )
+            if self.shared_feature_extractor is not None
+            else model_config.shared_features_dim
+        )
         if (
             model_config.use_shared_head
-            and model_config.shared_features_dim is not None
+            and shared_feature_dim is not None
+            and self.shared_feature_extractor is not None
             and dataset.real_class_min is not None
             and dataset.real_class_max is not None
         ):
             self.shared_head = feature_extractors.SharedHead(
-                shared_features_dim=model_config.shared_features_dim,
+                shared_features_dim=shared_feature_dim,
                 real_class_min=dataset.real_class_min,
                 real_class_max=dataset.real_class_max,
                 label_smoothing=model_config.label_smoothing,

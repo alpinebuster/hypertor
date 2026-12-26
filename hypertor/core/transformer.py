@@ -101,7 +101,8 @@ def attention(
       q: [B, H, S_q, d_qk]
       k: [B, H, S_k, d_qk]
       v: [B, H, S_k, d_v]
-      mask: which examples in seq to ignore, broadcastable to [B, H, S_q, S_k], 0 means masked
+      mask: key-padding mask broadcastable to [B, H, S_q, S_k]; nonzero/True
+        entries are masked (excluded from attention).
       act_fn: Activation function to use for attention (defaults to softmax).
 
     Returns:
@@ -115,9 +116,12 @@ def attention(
     attention_logits = attention_product * (q.size(-1) ** -0.5)
 
     if mask is not None:
-        # mask == 1 → masked
-        # attention_logits[masked_positions] = -∞ → softmax(-∞) = 0
-        attention_logits -= mask * LARGE_NUMBER
+        # This project uses 1/True for masked keys and 0/False for valid keys.
+        # Keep the mask broadcastable over the query and head dimensions.
+        attention_logits = attention_logits.masked_fill(
+            mask.to(device=attention_logits.device, dtype=torch.bool),
+            -LARGE_NUMBER,
+        )
 
     attention_weights = act_fn(attention_logits)
     # [B, H, S_q, S_k] × [B, H, S_k, d_v] → [B, H, S_q, d_v], [B, H, S_q, S_k]
@@ -174,7 +178,13 @@ class PWFeedForward(nn.Module):
 class MultiHeadAttention(nn.Module):
     """Multi-head attention layer."""
 
-    def __init__(self, params: TransformerParams, name: Optional[str] = None):
+    def __init__(
+        self,
+        params: TransformerParams,
+        name: Optional[str] = None,
+        query_input_dim: Optional[int] = None,
+        key_value_input_dim: Optional[int] = None,
+    ):
         super().__init__()
 
         self.name = name
@@ -185,11 +195,13 @@ class MultiHeadAttention(nn.Module):
         self.v_dim = params.value_dim
 
         assert params.mha_output_dim is not None
-        # D_model is the transformer hidden size（embedding dim）
-        # D_model = D_mha_out
-        self.w_q = nn.Linear(params.mha_output_dim, params.query_key_dim)
-        self.w_k = nn.Linear(params.mha_output_dim, params.query_key_dim)
-        self.w_v = nn.Linear(params.mha_output_dim, params.value_dim)
+        # Self-attention uses one hidden size for Q/K/V. Cross-attention may
+        # receive decoder queries and encoder keys/values with different sizes.
+        query_input_dim = query_input_dim or params.mha_output_dim
+        key_value_input_dim = key_value_input_dim or params.mha_output_dim
+        self.w_q = nn.Linear(query_input_dim, params.query_key_dim)
+        self.w_k = nn.Linear(key_value_input_dim, params.query_key_dim)
+        self.w_v = nn.Linear(key_value_input_dim, params.value_dim)
 
         self.dense = nn.Linear(params.value_dim, params.mha_output_dim)
         self.attn_act_fn = params.attention_activation_fn
@@ -309,7 +321,8 @@ class EncoderLayer(nn.Module):
         # [B, S, D] -> [B, S_q, D_mha_out], [B, H, S_q, S_k]
         attn_output, attention_weights = self.mha(x, x, x, mask)
 
-        self.attention_weights = attention_weights
+        # Keep diagnostics without retaining the previous forward's autograd graph.
+        self.attention_weights = attention_weights.detach()
         attn_output = self.dropout_1(attn_output)
         # D_model is the transformer hidden size（embedding dim）
         # D_model = D_mha_out
@@ -358,12 +371,17 @@ class DecoderLayer(nn.Module):
         self,
         params: TransformerParams,
         name: Optional[str] = None,
+        encoder_output_dim: Optional[int] = None,
     ):
         super().__init__()
 
         self.name = name
         self.mha_1 = MultiHeadAttention(params, name="attention_1")
-        self.mha_2 = MultiHeadAttention(params, name="attention_2")
+        self.mha_2 = MultiHeadAttention(
+            params,
+            name="attention_2",
+            key_value_input_dim=encoder_output_dim,
+        )
 
         assert params.mha_output_dim is not None
         # Feed Forward Network (optional)
@@ -372,6 +390,7 @@ class DecoderLayer(nn.Module):
             self.ffn = PWFeedForward(
                 output_dim=params.mha_output_dim,
                 internal_dim=params.internal_dim,
+                activation=params.activation_fn,
                 name="fc",
             )
 
@@ -523,19 +542,33 @@ class Decoder(nn.Module):
         params: TransformerParams,
         skip_last_nonlinearity=False,
         name: Optional[str] = None,
+        encoder_output_dim: Optional[int] = None,
     ):
         super().__init__()
 
         self.name = name
         self.num_layers = params.num_layers
 
-        self.dec_layers = [
-            DecoderLayer(params, name=f"layer_{i + 1}")
+        layers = [
+            DecoderLayer(
+                params,
+                name=f"layer_{i + 1}",
+                encoder_output_dim=encoder_output_dim,
+            )
             for i in range(params.num_layers - 1)
         ]
         if skip_last_nonlinearity:
             params = dataclasses.replace(params, activation_fn=None)
-        self.dec_layers.append(DecoderLayer(params, name=f"layer_{params.num_layers}"))
+        layers.append(
+            DecoderLayer(
+                params,
+                name=f"layer_{params.num_layers}",
+                encoder_output_dim=encoder_output_dim,
+            )
+        )
+        # A plain Python list does not register child modules, so their
+        # parameters would be absent from optimizers and state_dicts.
+        self.dec_layers = nn.ModuleList(layers)
 
     def forward(
         self,
@@ -549,8 +582,8 @@ class Decoder(nn.Module):
         enc_output: [B, S_q, D_mha_out]
         *_mask: Broadcastable to [B, H, S, S] (For MHA)
         """
-        for i in range(self.num_layers):
-            x, _, _ = self.dec_layers[i](x, enc_output, look_ahead_mask, padding_mask)
+        for layer in self.dec_layers:
+            x, _, _ = layer(x, enc_output, look_ahead_mask, padding_mask)
         return x
 
 
@@ -654,6 +687,7 @@ class SeparateEncoderDecoderModel(nn.Module):
             decoder_params,
             name="decoder",
             skip_last_nonlinearity=skip_last_nonlinearity,
+            encoder_output_dim=encoder_params.mha_output_dim,
         )
 
     def forward(

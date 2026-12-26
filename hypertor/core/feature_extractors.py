@@ -88,29 +88,28 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
         assert input_size is not None
         assert feature_dim > 0
 
-        # Stride logic (same as TF implementation)
-        def_kernel_size = self.kernel_size
-        def_stride = 2
-        if input_size < kernel_size:
-            self.kernel_size = input_size
-            def_kernel_size = input_size
-            def_stride = 1
-
-        # PyTorch 1.10+ supports "same" / "valid"
+        # Stride logic (same as TF implementation). For VALID padding,
+        # shrink the first kernels when the input is too small; SAME padding
+        # can safely pad inputs smaller than the requested kernel.
         assert padding in ("same", "valid")
         self.padding = padding
+        def_kernel_size = kernel_size
+        def_stride = 2
+        if padding == "valid" and input_size < kernel_size:
+            def_kernel_size = input_size
+            def_stride = 1
         self.convs = nn.ModuleList()
 
         for idx in range(feature_layers):
             # The first `feature_layers - 1` convolutional layers use a stride of 2 to progressively reduce the spatial dimensions,
             # while the final layer uses a stride of `1` to extract features without additional downsampling.
             stride = def_stride if idx < feature_layers - 1 else 1
-            self.kernel_size = def_kernel_size if idx < feature_layers - 1 else 1
+            layer_kernel_size = def_kernel_size if idx < feature_layers - 1 else 1
             self.convs.append(
                 nn.Conv2d(
                     in_channels=in_channels if idx == 0 else feature_dim,
                     out_channels=feature_dim,
-                    kernel_size=(self.kernel_size, self.kernel_size),
+                    kernel_size=(layer_kernel_size, layer_kernel_size),
                     stride=(stride, stride),
                     padding=0,  # Default to `valid` mode
                     bias=True,
@@ -127,35 +126,31 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
         outputs = []
 
         for conv in self.convs:
-            # TensorFlow -> BHWC, `if int(tensor.shape[1]) < kernel_size: break`
-            # PyTorch    -> BCHW, spatial dims are [-2], [-1]
-            if (
-                tensor.shape[-2] < self.kernel_size
-                or tensor.shape[-1] < self.kernel_size
+            conv = cast(nn.Conv2d, conv)
+            # Each convolution can have a different kernel size (the final
+            # feature layer is 1x1). Use that layer's own geometry rather than
+            # the constructor's last assigned kernel size.
+            kernel_h, kernel_w = conv.kernel_size
+            if self.padding == "valid" and (
+                tensor.shape[-2] < kernel_h or tensor.shape[-1] < kernel_w
             ):
                 logging.info(
                     f"{util.get_ddp_msg()}"
                     f"{self.__class__.__name__} cannot apply Conv2d at layer {len(outputs) + 1}: "
                     f"spatial size {(tensor.shape[-2], tensor.shape[-1])} "
-                    f"is smaller than kernel_size={self.kernel_size}. "
+                    f"is smaller than kernel_size={conv.kernel_size}. "
                     f"Check input_size, kernel_size, stride, or padding."
                 )
                 break
 
-            conv = cast(nn.Conv2d, conv)
             if self.padding == "same":
                 tensor, _ = same_pad_2d(
                     tensor,
-                    kernel_size=self.kernel_size,
-                    stride=cast(tuple[int, int], conv.stride),
-                    dilation=cast(tuple[int, int], conv.dilation),
+                    kernel_size=conv.kernel_size,
+                    stride=conv.stride,
+                    dilation=conv.dilation,
                 )
-            tensor = F.conv2d(
-                tensor,
-                weight=conv.weight,
-                bias=conv.bias,
-                stride=conv.stride,
-            )
+            tensor = conv(tensor)
             feature = tensor
 
             # While the output is not employing nonlinearity, layer-to-layer
@@ -164,6 +159,12 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
             if self.nonlinear_feature:
                 feature = tensor
             outputs.append(feature)
+
+        if not outputs:
+            raise ValueError(
+                "SimpleConvFeatureExtractor could not apply any convolution; "
+                "check input_size, kernel_size, and padding."
+            )
 
         # TF: reduce_mean(axis=(1,2)) → GAP
         #    [B, H, W, C] → [B, H_i, W_i, feature_dim] → [B, feature_dim] → [B, feature_layers*feature_dim]
@@ -209,6 +210,7 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
         assert feature_dim > 0
 
         self.feature_dim = feature_dim
+        self.output_dim = feature_dim
         self.kernel_size = kernel_size
         self.use_bn = use_bn
         self.support_conditioned_bn = support_conditioned_bn
@@ -272,6 +274,9 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
             tensor = _apply_support_conditioned_batch_norm(
                 bn, tensor, self.support_conditioned_bn
             )
+            # The original shared CNN feature extractor applies a nonlinearity
+            # after each Conv/BatchNorm block.
+            tensor = F.relu(tensor)
         return self.gap(tensor).flatten(1)
 
 
@@ -324,7 +329,6 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
        → (B*F, K), temporal pooling
        → (B, F, K), reshape
        → (B, K), flow pooling
-       → (B, K*feature_layers)
 
     3) Core principles:
        a) The only dimension that can be slid is T (time).
@@ -334,7 +338,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
 
     def __init__(
         self,
-        in_channels: int,  # Flows
+        in_channels: int,  # Packet characteristics (C)
         feature_layers: int,
         feature_dim: int,  # K, Number of Conv1D filters
         name: str,
@@ -356,6 +360,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
 
         self.in_channels = in_channels
         self.feature_dim = feature_dim
+        self.output_dim = feature_dim
         self.nonlinear_feature = nonlinear_feature
         self.kernel_size = kernel_size
         self.use_bn = use_bn
@@ -411,9 +416,17 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         if not self.convs:
             return None
 
+        if x.ndim != 4:
+            raise ValueError(
+                f"Darkflow shared extractor expects (B, F, C, T), got {tuple(x.shape)}"
+            )
         B_x, F_x, C_x, T_x = x.shape
-        # (B, F, C, T) → (B*F, C, T)
-        tensor = x.view(B_x * F_x, C_x, T_x)
+        if C_x != self.in_channels:
+            raise ValueError(
+                f"Expected {self.in_channels} packet characteristics, got {C_x}"
+            )
+        # (B, F, C, T) → (B*F, C, T); reshape also handles non-contiguous views.
+        tensor = x.reshape(B_x * F_x, C_x, T_x)
         outputs = []
         for conv, bn in zip(self.convs, self.bns):
             conv = cast(nn.Conv1d, conv)
@@ -446,28 +459,19 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
                 feat = torch.mean(feat, dim=-1)
             pooled.append(feat)
 
-        # Concat over layers: (B*F, feature_layers*K)
-        # feat = torch.cat(pooled, dim=-1)
-        ### NEW
-        # (B*F, L, K)
-        # feat = torch.stack(pooled, dim=1)
-        # layer pooling → (B*F, K)
-        # feat = torch.mean(feat, dim=1)
-
-        # Only use last layer
+        # The shared extractor emits only the final layer, matching the 2-D
+        # shared extractor's [B, K] output contract.
         feat = pooled[-1]  # (B*F, K)
-        ###
 
         # (B*F, ·) → (B, F, ·)
-        feat = feat.view(B_x, F_x, -1)
+        feat = feat.reshape(B_x, F_x, -1)
         # Flow pooling
         if self.flow_pool == "max":
             feat = torch.max(feat, dim=1).values
         else:
             feat = torch.mean(feat, dim=1)
 
-        # OLD: (B, feature_layers*K)
-        # NEW: (B*F, K)
+        # Final shared representation: (B, K).
         return feat
 
 
@@ -524,6 +528,7 @@ def fe_multi_layer(config: LayerwiseModelConfig, num_layers=2, use_bn=False):
             feature_layers=num_layers,
             feature_dim=config.shared_features_dim,
             name="shared_darkflow_features",
+            nonlinear_feature=config.nonlinear_feature,
             padding=config.shared_feature_extractor_padding,
             use_bn=use_bn,
             support_conditioned_bn=config.support_conditioned_bn,

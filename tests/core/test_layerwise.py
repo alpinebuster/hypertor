@@ -216,3 +216,250 @@ def test_layer_with_activation_after_bn_different_activation_before_bn(
         torch.zeros_like(out_before),
         atol=1e-6,
     ), "Activation before BatchNorm not computed correctly."
+
+
+
+@pytest.mark.parametrize(
+    "allocation",
+    [
+        common_ht.WeightAllocation.SPATIAL,
+        common_ht.WeightAllocation.OUTPUT_CHANNEL,
+    ],
+)
+def test_conv_kernel_slices_are_reassembled_in_original_hwio_order(allocation):
+    config = common_ht.LayerwiseModelConfig(
+        num_labels=3,
+        weight_allocation=allocation,
+        generate_bias=False,
+        generate_bn=False,
+        use_variable_proto=False,
+    )
+    layer = layerwise.ConvLayer(
+        name="test_conv",
+        model_config=config,
+        output_dim=3,
+        kernel_size=2,
+        stride=1,
+    )
+    layer.input_dim = 2
+    layer._compute_weight_sizes(allocation)
+    layer.enable_weight_generation = True
+
+    weights = [
+        torch.arange(layer.conv_weight_size, dtype=torch.float32) + index * 100
+        for index in range(layer.num_blocks)
+    ]
+    kernel = layer._var_getter(weights, "conv/kernel")
+
+    if allocation == common_ht.WeightAllocation.SPATIAL:
+        expected = torch.stack(weights).reshape(2, 2, 2, 3).permute(3, 2, 0, 1)
+    else:
+        expected = torch.stack(weights).reshape(3, 2, 2, 2).permute(0, 3, 1, 2)
+
+    assert kernel.shape == (3, 2, 2, 2)
+    torch.testing.assert_close(kernel, expected.contiguous())
+
+
+def test_variable_proto_kernel_slices_are_reassembled_in_output_filter_order():
+    config = common_ht.LayerwiseModelConfig(
+        num_labels=3,
+        prototype_shape=(3, 2, 2, 2),
+        use_variable_proto=True,
+    )
+    layer = layerwise.VariableProtoLayer(
+        name="test_variable_proto",
+        model_config=config,
+    )
+    layer.input_dim = 2
+    layer._compute_weight_sizes()
+    layer.generator.set_weight_params(
+        num_weight_blocks=layer.num_blocks,
+        weight_block_size=layer.block_size,
+    )
+    layer.enable_weight_generation = True
+
+    weights = [
+        torch.arange(layer.conv_weight_size, dtype=torch.float32) + index * 100
+        for index in range(layer.num_blocks)
+    ]
+    kernel = layer._var_getter(weights, "conv/kernel")
+    expected = torch.stack(weights).reshape(3, 2, 2, 2).permute(0, 3, 1, 2)
+
+    assert kernel.shape == (3, 2, 2, 2)
+    torch.testing.assert_close(kernel, expected.contiguous())
+
+
+def test_generated_batch_norm_is_used_without_trainable_residual_weights():
+    config = common_ht.LayerwiseModelConfig(
+        num_labels=2,
+        weight_allocation=common_ht.WeightAllocation.OUTPUT_CHANNEL,
+        generate_bn=True,
+        add_trainable_weights=False,
+        use_variable_proto=False,
+    )
+    layer = layerwise.ConvLayer(
+        name="generated_bn",
+        model_config=config,
+        output_dim=2,
+        kernel_size=1,
+        stride=1,
+        act_fn=lambda value: value,
+    )
+    inputs = torch.randn(4, 1, 4, 4)
+    layer._setup(inputs)
+
+    selected_weights = {
+        "kernel": torch.ones(2, 1, 1, 1),
+        "bias": torch.zeros(2),
+        "gamma": torch.tensor([2.0, 3.0]),
+        "beta": torch.tensor([1.0, -1.0]),
+    }
+    output = layer.forward(inputs, selected_weights=selected_weights)
+
+    assert output.shape == (4, 2, 4, 4)
+    torch.testing.assert_close(
+        output.mean(dim=(0, 2, 3)),
+        selected_weights["beta"],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_conv_batch_norm_runs_before_max_pooling():
+    config = common_ht.LayerwiseModelConfig(
+        num_labels=2,
+        generate_bn=False,
+        use_variable_proto=False,
+    )
+    layer = layerwise.ConvLayer(
+        name="bn_before_pool",
+        model_config=config,
+        output_dim=1,
+        kernel_size=1,
+        stride=1,
+        padding="valid",
+        maxpool_size=2,
+        act_fn=lambda value: value,
+    )
+    inputs = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
+    layer._setup(inputs)
+
+    output = layer.forward(
+        inputs,
+        selected_weights={
+            "kernel": torch.ones(1, 1, 1, 1),
+            "bias": torch.zeros(1),
+        },
+    )
+
+    assert output.shape == (1, 1, 1, 1)
+
+
+
+def test_generated_bn_uses_eval_residuals_from_selected_weight_names():
+    config = common_ht.LayerwiseModelConfig(
+        num_labels=2,
+        weight_allocation=common_ht.WeightAllocation.OUTPUT_CHANNEL,
+        generate_bn=True,
+        add_trainable_weights=True,
+        separate_bn_vars=True,
+        use_variable_proto=False,
+    )
+    layer = layerwise.ConvLayer(
+        name="generated_bn_separate",
+        model_config=config,
+        output_dim=2,
+        kernel_size=1,
+        stride=1,
+        act_fn=lambda value: value,
+    )
+    inputs = torch.randn(4, 1, 4, 4)
+    layer._setup(inputs)
+    layer.enable_weight_generation = True
+    generated_weights = [
+        torch.zeros(layer.block_size, dtype=torch.float32)
+        for _ in range(layer.num_blocks)
+    ]
+
+    selected_weights = {
+        "kernel": torch.ones(2, 1, 1, 1),
+        "bias": torch.zeros(2),
+        "gamma": layer._select_weight(
+            generated_weights,
+            name="gamma",
+            evaluation=True,
+            separate_bn_variables=True,
+        ),
+        "beta": layer._select_weight(
+            generated_weights,
+            name="beta",
+            evaluation=True,
+            separate_bn_variables=True,
+        ),
+    }
+    output = layer.forward(
+        inputs,
+        selected_weights=selected_weights,
+        evaluation=True,
+        separate_bn_variables=True,
+    )
+
+    assert output.shape == (4, 2, 4, 4)
+    assert torch.isfinite(output).all()
+
+
+
+def test_transformer_dimensions_are_head_aligned_for_absolute_and_relative_sizes():
+    config = common_ht.LayerwiseModelConfig(
+        heads=4,
+        query_key_dim_frac=7.0,
+        value_dim_frac=9.0,
+        internal_dim_frac=13.0,
+        use_variable_proto=False,
+    )
+    joint = layerwise.JointGenerator(name="joint", model_config=config)
+    separate = layerwise.SeparateGenerator(name="separate", model_config=config)
+
+    joint_params = joint.get_transformer_params(embedding_size=16)
+    encoder_params = separate.get_encoder_params(embedding_size=12)
+    decoder_params = separate.get_decoder_params(embedding_size=20)
+
+    for params in (joint_params, encoder_params, decoder_params):
+        assert params.query_key_dim % config.heads == 0
+        assert params.value_dim % config.heads == 0
+
+
+
+def test_darkflow_multilayer_shared_features_match_shared_head_input_dim():
+    samples = torch.zeros(2, 1, 3, 32)
+    labels = torch.zeros(2, dtype=torch.long)
+    dataset = common_ht.DatasetSamples(
+        transformer_samples=samples,
+        transformer_labels=labels,
+        cnn_samples=samples,
+        cnn_labels=labels,
+        real_class_min=0,
+        real_class_max=6,
+    )
+    config = common_ht.LayerwiseModelConfig(
+        shared_feature_extractor="3-layer-bn",
+        shared_input_dim=3,
+        shared_features_dim=8,
+        use_darkflow=True,
+        use_variable_proto=False,
+    )
+
+    model = layerwise.LayerwiseModel(
+        layers=[],
+        model_config=config,
+        dataset=dataset,
+    )
+
+    assert model.shared_feature_extractor.output_dim == 8
+    assert model.shared_head is not None
+    assert model.shared_head.fc.in_features == 8
+
+
+
+def test_default_model_config_matches_encoder_only_hypertransformer():
+    assert common_ht.LayerwiseModelConfig().use_decoder is False

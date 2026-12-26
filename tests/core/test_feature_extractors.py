@@ -250,3 +250,67 @@ def test_shared_feature_extractor_factory_propagates_support_conditioned_bn(
     assert model is not None
     assert model.support_conditioned_bn is True
 
+
+
+
+def test_simple_conv_same_padding_uses_each_layer_kernel_and_stride():
+    model = SimpleConvFeatureExtractor(
+        in_channels=3,
+        input_size=64,
+        feature_layers=3,
+        feature_dim=8,
+        kernel_size=3,
+        padding="same",
+        name="test_same_padding_geometry",
+    )
+    spatial_shapes = []
+    hooks = [
+        conv.register_forward_hook(
+            lambda _module, _inputs, output: spatial_shapes.append(
+                tuple(output.shape[-2:])
+            )
+        )
+        for conv in model.convs
+    ]
+
+    output = model(torch.randn(2, 3, 64, 64))
+    for hook in hooks:
+        hook.remove()
+
+    assert output.shape == (2, 3 * 8)
+    assert spatial_shapes == [(32, 32), (16, 16), (16, 16)]
+
+
+
+def test_shared_feature_extractor_applies_relu_after_conv_and_batch_norm():
+    model = SharedMultilayerFeatureExtractor(
+        in_channels=1,
+        feature_layers=1,
+        feature_dim=1,
+        kernel_size=1,
+        padding="valid",
+        use_bn=False,
+        name="test_shared_relu",
+    )
+    with torch.no_grad():
+        model.convs[0].weight.zero_()
+        model.convs[0].bias.fill_(-1.0)
+
+    output = model(torch.ones(2, 1, 4, 4))
+    torch.testing.assert_close(output, torch.zeros_like(output))
+
+
+
+def test_darkflow_shared_factory_propagates_nonlinear_feature_setting():
+    config = LayerwiseModelConfig(
+        shared_feature_extractor="3-layer",
+        shared_input_dim=3,
+        shared_features_dim=8,
+        use_darkflow=True,
+        nonlinear_feature=True,
+    )
+    model = get_shared_feature_extractor(config)
+
+    assert isinstance(model, DarkflowSharedMultilayerFeatureExtractor)
+    assert model.nonlinear_feature is True
+    assert model.output_dim == 8

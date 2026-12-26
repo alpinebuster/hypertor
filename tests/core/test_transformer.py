@@ -106,8 +106,8 @@ def test_multi_head_attention_shapes(
     if use_mask:
         # shape: [B, 1, 1, S_k] -> [B, H, S_q, S_k]
         # The two 1s in the middle are for broadcasting
-        mask = torch.ones(batch_size, 1, 1, s_k)
-        mask[:, :, :, -1] = 0  # Mask out the last token
+        mask = torch.zeros(batch_size, 1, 1, s_k)
+        mask[:, :, :, -1] = 1  # Nonzero entries mask the last token
     else:
         mask = None
 
@@ -176,7 +176,7 @@ def test_encoder_layer(
     )
     x = torch.randn(batch_size, seq_len, d_model)
     # mask: [B, 1, 1, S]（broadcastable）
-    mask = torch.ones(batch_size, 1, 1, seq_len)
+    mask = torch.zeros(batch_size, 1, 1, seq_len)
 
     assert params.mha_output_dim is not None
     layer = EncoderLayer(params=params)
@@ -242,12 +242,15 @@ def test_decoder_layer(
     enc_output = torch.randn(batch_size, seq_len, d_model)
 
     # look-ahead mask: [B, 1, S, S]
+    # Nonzero entries mask future positions (strict upper triangle).
     look_ahead_mask = (
-        torch.tril(torch.ones(seq_len, seq_len)).unsqueeze(dim=0).unsqueeze(dim=1)
+        torch.triu(torch.ones(seq_len, seq_len), diagonal=1)
+        .unsqueeze(dim=0)
+        .unsqueeze(dim=1)
     )
     look_ahead_mask = look_ahead_mask.expand(batch_size, 1, seq_len, seq_len)
     # padding mask: [B, 1, 1, S]
-    padding_mask = torch.ones(batch_size, 1, 1, seq_len)
+    padding_mask = torch.zeros(batch_size, 1, 1, seq_len)
 
     layer = DecoderLayer(params)
     out: torch.Tensor
@@ -400,3 +403,84 @@ def test_separateencoderdecoder_model(
 
     assert isinstance(output, torch.Tensor)
     assert output.shape == expected_shape
+
+
+
+def test_attention_mask_nonzero_entries_are_excluded():
+    q = torch.zeros(1, 1, 1, 1)
+    k = torch.zeros(1, 1, 2, 1)
+    v = torch.tensor([[[[10.0], [20.0]]]])
+    mask = torch.tensor([[[[0, 1]]]])
+
+    context, weights = attention(q, k, v, mask=mask)
+
+    torch.testing.assert_close(context, torch.tensor([[[[10.0]]]]))
+    torch.testing.assert_close(weights, torch.tensor([[[[1.0, 0.0]]]]))
+
+
+def test_decoder_parameters_are_registered_and_trainable():
+    params = TransformerParams(
+        query_key_dim=8,
+        value_dim=8,
+        internal_dim=16,
+        num_layers=2,
+        mha_output_dim=16,
+        heads=2,
+        dropout_rate=0.0,
+    )
+    model = EncoderDecoderModel(params)
+    state_keys = model.state_dict().keys()
+
+    assert any(key.startswith("decoder.dec_layers.0.") for key in state_keys)
+    assert any(key.startswith("decoder.dec_layers.1.") for key in state_keys)
+
+    model(torch.randn(2, 5, 16)).sum().backward()
+    assert model.decoder.dec_layers[0].mha_1.w_q.weight.grad is not None
+    assert model.decoder.dec_layers[0].mha_2.w_k.weight.grad is not None
+
+
+def test_decoder_ffn_uses_configured_activation():
+    activation = torch.sigmoid
+    params = TransformerParams(
+        query_key_dim=8,
+        value_dim=8,
+        internal_dim=16,
+        num_layers=1,
+        mha_output_dim=16,
+        heads=2,
+        activation_fn=activation,
+    )
+    layer = DecoderLayer(params)
+
+    assert layer.ffn is not None
+    assert layer.ffn.activation is activation
+
+
+def test_separate_encoder_decoder_supports_different_hidden_sizes():
+    encoder_params = TransformerParams(
+        query_key_dim=8,
+        value_dim=8,
+        internal_dim=16,
+        num_layers=1,
+        mha_output_dim=12,
+        heads=2,
+        dropout_rate=0.0,
+    )
+    decoder_params = TransformerParams(
+        query_key_dim=8,
+        value_dim=8,
+        internal_dim=16,
+        num_layers=1,
+        mha_output_dim=20,
+        heads=2,
+        dropout_rate=0.0,
+    )
+    model = SeparateEncoderDecoderModel(encoder_params, decoder_params)
+
+    samples = torch.randn(2, 4, 12)
+    weight_tokens = torch.randn(2, 3, 20)
+    output = model(samples, weight_tokens)
+
+    assert output.shape == (2, 3, 20)
+    output.sum().backward()
+    assert model.decoder.dec_layers[0].mha_2.w_k.weight.grad is not None

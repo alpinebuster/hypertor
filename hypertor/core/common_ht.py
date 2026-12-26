@@ -94,7 +94,7 @@ class ModelConfig:
     # CNN parameters
     cnn_dropout_rate: float = 0.0
     cnn_model_name: str = "3-layer"
-    use_decoder: bool = True
+    use_decoder: bool = False
     add_trainable_weights: bool = False
     var_reg_weight: float = 0.0
     cnn_activation: str = "relu"
@@ -140,13 +140,16 @@ class WeightAllocation(enum.Enum):
       b) The length of each embedding is:
         length = k_H * k_W * C_in = 3 * 3 * 2 = 18
       c) Each embedding corresponds to:
-        E_out → kernel[C_out, :, :, :]
+        E_out → kernel[:, :, :, out]
             |
             V
-        kernel[0, :, :, :] ← E_0
-        kernel[1, :, :, :] ← E_1
-        kernel[2, :, :, :] ← E_2
-        kernel[3, :, :, :] ← E_3
+        kernel[:, :, :, 0] ← E_0
+        kernel[:, :, :, 1] ← E_1
+        kernel[:, :, :, 2] ← E_2
+        kernel[:, :, :, 3] ← E_3
+
+      Each output-channel slice is [k_H, k_W, C_in] in TensorFlow HWIO
+      order and is transposed to [C_in, k_H, k_W] for PyTorch OIHW.
             |
             V
         Filter 0 ← E_0
