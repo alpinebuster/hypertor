@@ -171,11 +171,11 @@ class PcapOptions:
     active_timeout: int = DARKFLOW_ACTIVE_TIMEOUT
     label_map: str = ""
     strict_labels: bool = True
-    deduplicate: bool = False
+    deduplicate: bool = True
     fingerprint: str = "stat"  # "sha256" re-reads source bytes on every invocation
     sampling_seed: int = 2026
     unlabeled: bool = False
-    include_udp: bool = True
+    include_udp: bool = False
     flow_mode: str = dataclasses.field(default=FLOW_MODE, init=False)
     parser_backend: str = "darkflow"
     # DarkFlow remains primary. Scapy is used only for recognized DarkFlow
@@ -624,7 +624,7 @@ def _load_darkflow_native():
     return darkflow_native
 
 
-def _iter_packet_records(path, capture=None, *, include_udp=True,
+def _iter_packet_records(path, capture=None, *, include_udp=False,
                          parser_backend="scapy", with_native=False, progress_callback=None):
     if parser_backend != "scapy":
         raise ValueError("DarkFlow extraction must use FlowReader, not packet replay")
@@ -800,7 +800,7 @@ def _iter_scapy_packet_records(
     path: Path,
     capture: dict[str, Any] | None = None,
     *,
-    include_udp: bool = True,
+    include_udp: bool = False,
     with_native: bool = False,
     progress_callback=None,
 ) -> Iterator[PacketRecord | tuple[PacketRecord, Any]]:
@@ -2053,7 +2053,7 @@ def _dataset_statistics(
     duplicates,
     cache_key,
     *,
-    include_udp: bool = True,
+    include_udp: bool = False,
     flow_mode: str = FLOW_MODE,
     parser_backend: str = "darkflow",
     fallback_backend: str = "scapy",

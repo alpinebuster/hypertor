@@ -38,8 +38,8 @@ flags.DEFINE_float(
 flags.DEFINE_integer("pcap_active_timeout", 120, "Maximum flow age in seconds (strict expiry).")
 flags.DEFINE_bool(
     "include_udp",
-    True,
-    "Include UDP flows alongside TCP flows when parsing raw PCAP files.",
+    False,
+    "Include UDP flows alongside TCP flows when parsing raw PCAP files (default: false).",
 )
 flags.DEFINE_string(
     "pcap_label_map",
@@ -53,8 +53,8 @@ flags.DEFINE_bool(
 )
 flags.DEFINE_bool(
     "pcap_deduplicate",
-    False,
-    "Drop byte-identical PCAP copies after SHA-256 verification.",
+    True,
+    "Drop byte-identical PCAP copies after SHA-256 verification (default: true).",
 )
 flags.DEFINE_enum(
     "pcap_fingerprint",

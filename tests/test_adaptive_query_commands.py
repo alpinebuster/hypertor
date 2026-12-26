@@ -414,6 +414,7 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     assert args.samples_per_label == 0
     assert args.adaptive_query is True
     assert args.pcap_backend == "darkflow"
+    assert args.include_udp is False and args.pcap_deduplicate is True
     assert (args.idle_timeout, args.active_timeout, args.val_patience) == (30.0, 120, 20)
     assert args.train_fraction == 0.8
     assert args.val_fraction == 0.1
@@ -1011,3 +1012,15 @@ def test_main_comparison_filters_augmentations_and_unavailable_netmamba_aug():
     cells = launcher.plan(args)
     assert all(key[1].endswith("-SimAll") for key in cells)
     assert len(cells) == 2
+
+
+def test_comparison_and_supervised_launchers_default_to_tcp_and_deduplicate():
+    paths = [
+        launcher.ROOT / "data" / "exps" / model / script
+        for model, script in launcher.COMPARISON_LAUNCHERS.items()
+    ]
+    paths.append(launcher.ROOT / "data" / "exps" / "supervised" / "run_supervised_all.sh")
+    for path in paths:
+        source = path.read_text()
+        assert ': "${INCLUDE_UDP:=0}"' in source
+        assert ': "${PCAP_DEDUPLICATE:=1}"' in source

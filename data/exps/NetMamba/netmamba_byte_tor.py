@@ -192,7 +192,7 @@ def _native_packet_part(packet):
         return "0" * HEX_CHARS_PER_PACKET
 
 
-def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=True, active_timeout=120):
+def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=False, active_timeout=120):
     """Standalone capture encoding uses the same per-PCAP cache and replay."""
     path = Path(path).resolve()
     options = pc.PcapOptions(idle_timeout=idle_timeout, active_timeout=active_timeout, include_udp=include_udp,
@@ -1370,14 +1370,14 @@ def parser():
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--label-map", default="")
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--idle-timeout", type=float, default=30.0)

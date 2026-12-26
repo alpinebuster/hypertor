@@ -2282,10 +2282,10 @@ def parser():
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--include-udp", action=argparse.BooleanOptionalAction, default=True
+        "--include-udp", action=argparse.BooleanOptionalAction, default=False
     )
     p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
-    p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
     mode = p.add_mutually_exclusive_group()

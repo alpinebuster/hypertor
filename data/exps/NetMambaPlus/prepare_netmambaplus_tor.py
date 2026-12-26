@@ -601,8 +601,8 @@ def main():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument(
         "--pcap-backend",
@@ -617,7 +617,7 @@ def main():
         help="Fallback for supported DarkFlow compatibility/binding failures",
     )
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument(
         "--flow-mode",

@@ -1189,7 +1189,7 @@ def parser():
     p.add_argument("--output-dir", default="./metarocketc_results")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--skip-unknown-labels", action="store_true")
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--idle-timeout", type=float, default=30.0)
@@ -1198,8 +1198,8 @@ def parser():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)

@@ -1313,12 +1313,12 @@ def parser():
     p.add_argument("--hypertor-root", default="")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared HyperTor flow pool (default: true)",
+        default=False,
+        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
     )
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--nagle", action=argparse.BooleanOptionalAction, default=True)

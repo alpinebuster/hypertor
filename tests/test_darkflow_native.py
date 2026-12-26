@@ -105,7 +105,7 @@ def test_native_replay_same_partition(tmp_path):
     _native_module()
     pytest.importorskip("scapy.all")
     source = _pcap(tmp_path / "chat.pcap")
-    options = pc.PcapOptions(packet_limit=2)
+    options = pc.PcapOptions(packet_limit=2, include_udp=True)
     output = tmp_path / "raw.sqlite3"
     pc._extract_to_sqlite(source, output, options, _identity(source, options))
     def encode(flow, raw, prefix, lengths, times):
@@ -226,7 +226,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "_iter_packet_records", lambda *a, **kw: pytest.fail("packet ABI used"))
     source = tmp_path / "chat.pcap"
     source.write_bytes(b"fake capture")
-    options = pc.PcapOptions(packet_limit=2)
+    options = pc.PcapOptions(packet_limit=2, include_udp=True)
     inventory = {"path": source.name, **pc._stat(source)}
     db = pc._raw_cache(tmp_path, inventory, tmp_path / "cache", options)
     assert calls == [dict(active_timeout=120, idle_timeout=30, expiration_check_interval=5,
@@ -300,7 +300,7 @@ def test_real_native_flow_reader_and_cache(tmp_path, writer):
     np.testing.assert_array_equal(_flow_matrix(full[0])[0], [1, -1, 1, 1])
     np.testing.assert_array_equal(_flow_matrix(full[0])[2], [0, 0, 0, 1])
     assert np.frombuffer(full[0][8], dtype="<u8").tolist() == [0, 1, 2, 3]
-    options = pc.PcapOptions(packet_limit=2)
+    options = pc.PcapOptions(packet_limit=2, include_udp=True)
     db = tmp_path / "native.sqlite3"
     pc._extract_to_sqlite(source, db, options, _identity(source, options))
     np.testing.assert_array_equal(pc._load_sequence(db, 0), _flow_matrix(full[0])[:, :2])
@@ -924,7 +924,7 @@ def test_native_tcp_and_udp_idle_expiry_matches_scapy(tmp_path):
               (64, _tcp(flags=16)), (119, _tcp(flags=16)),
               (121, _tcp(flags=16)), (122, _tcp(flags=16))]
     source = _pcap(tmp_path / "chat-gap.pcap", [(t * 10**9, frame) for t, frame in frames])
-    reader = pc._native_flow_reader(source, pc.PcapOptions(idle_timeout=5))
+    reader = pc._native_flow_reader(source, pc.PcapOptions(idle_timeout=5, include_udp=True))
     flows, stats = _collect_native_flows(reader)
     assert sorted(f[:3] for f in flows) == [(0, 6, 2), (2, 17, 1), (3, 17, 1), (4, 6, 3), (7, 6, 3)]
     assert {f[0]: f[5] for f in flows} == {0: "Idle Timeout", 2: "Idle Timeout", 3: "Idle Timeout", 4: "Idle Timeout", 7: "Exporter Shutdown"}
@@ -933,7 +933,7 @@ def test_native_tcp_and_udp_idle_expiry_matches_scapy(tmp_path):
     assert np.frombuffer(tcp[8], dtype="<u8").tolist() == [0, 1]
     pytest.importorskip("scapy.all")
     for backend in ("scapy", "darkflow"):
-        options = pc.PcapOptions(parser_backend=backend, idle_timeout=5)
+        options = pc.PcapOptions(parser_backend=backend, idle_timeout=5, include_udp=True)
         output = tmp_path / f"{backend}.sqlite3"
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
         with pc._read_db(output) as db:
@@ -1004,7 +1004,7 @@ def test_default_30_second_idle_boundary_native_scapy(tmp_path, protocol):
         (t, frame) for t in (0, 30_000_000_000, 60_999_999_000, 91_999_999_000)
     ])
     for backend in ("darkflow", "scapy"):
-        options = pc.PcapOptions(parser_backend=backend)
+        options = pc.PcapOptions(parser_backend=backend, include_udp=(protocol == 17))
         output = tmp_path / f"{backend}.sqlite3"
         pc._extract_to_sqlite(source, output, options, _identity(source, options))
         with pc._read_db(output) as db:

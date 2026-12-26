@@ -49,9 +49,9 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
   echo "Q_QUERY must be a positive integer" >&2; exit 2
 fi
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=1}"
+: "${INCLUDE_UDP:=0}"
 PCAP_BACKEND=scapy
-: "${PCAP_DEDUPLICATE:=0}"
+: "${PCAP_DEDUPLICATE:=1}"
 : "${IDLE_TIMEOUT:=30}"
 : "${ACTIVE_TIMEOUT:=120}"
 : "${SAMPLES_PER_LABEL:=0}"

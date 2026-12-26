@@ -77,12 +77,12 @@ def test_generations_retransmit_and_protocol_isolation(tmp_path, monkeypatch):
                pkt(2, reverse=True, flags=18, ack=11),
                pkt(3, protocol=17), pkt(4, flags=2, seq=20),
                pkt(5, reverse=True, flags=4), pkt(6, flags=2, seq=20), pkt(7, flags=2, seq=30)]
-    db, rows, _ = extract(tmp_path, monkeypatch, packets, packet_limit=2)
+    db, rows, _ = extract(tmp_path, monkeypatch, packets, packet_limit=2, include_udp=True)
     assert rows == [(5, 5*NS, 6, 2), (1, 0, 17, 1), (2, NS, 6, 2)]
     assert pc._load_sequence(db, 0)[0].tolist() == [1, 1]
     with pc._read_db(db) as conn:
         assert conn.execute("SELECT id FROM flows ORDER BY id").fetchall() == [(0,), (3,), (6,)]
-    _, full, _ = extract(tmp_path, monkeypatch, packets, packet_limit=256)
+    _, full, _ = extract(tmp_path, monkeypatch, packets, packet_limit=256, include_udp=True)
     assert [r[:3] for r in rows] == [r[:3] for r in full]
 
 
@@ -120,7 +120,7 @@ def test_capture_scope_with_identical_bytes(tmp_path, monkeypatch):
             yield record
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
     options = pc.PcapOptions(parser_backend="scapy")
-    assert not options.deduplicate
+    assert options.deduplicate and not options.include_udp
     ready, skipped = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
     selected, counts = pc._select_flows(ready, 0, 1, 2026)
     assert not skipped and counts == {1: 2}
@@ -170,7 +170,7 @@ def test_real_capture_ipv4_tcp_udp_only(tmp_path, extension):
             for packet in packets:
                 writer.write(packet)
     output = tmp_path / "raw.sqlite3"
-    pc._extract_to_sqlite(source, output, pc.PcapOptions(parser_backend="scapy"), {"stat": pc._stat(source)})
+    pc._extract_to_sqlite(source, output, pc.PcapOptions(parser_backend="scapy", include_udp=True), {"stat": pc._stat(source)})
     with pc._read_db(output) as db:
         assert db.execute(
             "SELECT packet_count,protocol FROM flow_stats ORDER BY id"
@@ -251,7 +251,7 @@ def test_same_tcp_tuple_idle_gap_not_new_handshake(tmp_path, monkeypatch):
 def test_udp_timeout_tail_reopens_immediately(tmp_path, monkeypatch):
     packets = [pkt(i, protocol=17) for i in range(126)]
     packets += [pkt(130, protocol=17), pkt(136, protocol=17), pkt(137, protocol=17)]
-    _, rows, capture = extract(tmp_path, monkeypatch, packets, idle_timeout=5)
+    _, rows, capture = extract(tmp_path, monkeypatch, packets, idle_timeout=5, include_udp=True)
     assert rows == [(121, 120*NS, 17, 121), (6, 9*NS, 17, 6), (2, NS, 17, 2)]
     assert capture["discarded_continuation_packet_count"] == 0
 
@@ -272,7 +272,8 @@ def test_syn_with_payload_and_delayed_syn_ack_not_new(tmp_path, monkeypatch):
 def test_default_idle_timeout_keeps_30_second_gap_and_expires_at_31(tmp_path, monkeypatch, protocol):
     options = pc.PcapOptions()
     assert (options.idle_timeout, options.active_timeout) == (30.0, 120)
+    assert not options.include_udp and options.deduplicate
     packets = [pkt(t, protocol=protocol) for t in (0, 30, 60.999999, 91.999999)]
-    _, rows, capture = extract(tmp_path, monkeypatch, packets)
+    _, rows, capture = extract(tmp_path, monkeypatch, packets, include_udp=(protocol == 17))
     assert rows == [(3, 60_999_999_000, protocol, 3), (1, 0, protocol, 1)]
     assert capture["decoded_transport_packet_count"] == 4

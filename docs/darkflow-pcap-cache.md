@@ -30,7 +30,9 @@ replay uses Scapy directly; its model environment needs no binding.
 
 - One capture owns one independent flow table. A bidirectional key includes
   IP version, transport protocol and both IP/port endpoints. IPv4/IPv6 and
-  TCP/UDP are supported; UDP can be disabled. TCP and UDP cannot merge.
+  TCP/UDP are supported; UDP is disabled by default and can be enabled with
+  `--include_udp=true` (HyperTor) or `--include-udp` (experiment adapters).
+  TCP and UDP cannot merge.
 - Identity is the first capture record ordinal, local to its source-specific
   raw SQLite file. The same five-tuple can produce several independent flows.
   A SYN or SYN-ACK, even with a different sequence number, does not split a
@@ -93,10 +95,14 @@ Byte and paired feature cache identities include the raw version and flow mode.
 Experiment directory names also include the new `flowdarkflow` tag. Re-extract and
 retrain; do not compare new results against checkpoints using old flow pools.
 
-File deduplication is disabled by default to preserve independent PCAPs,
-including byte-identical files. Opt in only if that is desired. Flow-level
-train/validation/test splits remain flow-disjoint but are not PCAP-grouped;
-identical or highly related captures may still produce correlated samples.
+File deduplication is enabled by default: PCAPs are skipped only when their
+contents are byte-identical (SHA-256 verified), and identical files with
+conflicting labels cause an error. Disable it with `--no-pcap-deduplicate`
+(HyperTor runner), `--pcap_deduplicate=false` (HyperTor flags), or
+`--no-deduplicate` (experiment adapters) when each capture must remain
+independent. This is file-level deduplication, not packet/flow-level duplicate
+removal. Flow-level train/validation/test splits remain flow-disjoint but are
+not PCAP-grouped; highly related captures may still produce correlated samples.
 For evaluation of cross-capture generalization, audit or separately group
 splits by PCAP. Compare raw, eligible and retained counts, packet counts,
 durations and per-capture fallback before attributing accuracy changes to
