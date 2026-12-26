@@ -31,7 +31,7 @@ from hypertor.core.episode_capacity import required_test_flows
 from hypertor.aug.tcp import tor
 from hypertor.aug.tcp.tor import TCPSequenceSimulator
 from hypertor.core import pcap_cache as pc
-from hypertor.core.metrics import class_balanced_accuracy, class_balanced_cross_entropy
+from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.common_ht import DatasetConfig
 from hypertor.core.episode_capacity import rebalance_split_counts
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
@@ -48,7 +48,7 @@ def seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def build_encoder(channels=64, norm="batch"):
+def build_encoder(channels=64, norm="running-batch"):
     # Match the previous MAML convolutional feature extractor, without its linear head
     layers = []
     for i in range(3):
@@ -67,7 +67,7 @@ def build_encoder(channels=64, norm="batch"):
     return nn.Sequential(*layers, nn.AdaptiveAvgPool2d(1), nn.Flatten())
 
 
-def build_model(channels=64, norm="batch"):
+def build_model(channels=64, norm="running-batch"):
     from easyfsl.methods.prototypical_networks import PrototypicalNetworks
 
     return PrototypicalNetworks(
@@ -626,47 +626,102 @@ class Episodes:
 
 
 def meta_step(net, optimizer, batch):
+    """One EasyFSL-style episodic update (one episode by default)."""
     optimizer.zero_grad(set_to_none=True)
     if len(batch) == 4 and all(torch.is_tensor(item) for item in batch):
         tasks = list(zip(*batch))
     else:
         tasks = batch
-        
+
     loss, acc = 0.0, 0.0
-    # Same task-wise accumulation and number of episodes per update as MAML
     for xs, ys, xq, yq in tasks:
         net.process_support_set(xs, ys)
         logits = net(xq)
-        l = class_balanced_cross_entropy(logits, yq)
-        (l / len(tasks)).backward()
-        loss = loss + l.detach() / len(tasks)
-        acc = acc + class_balanced_accuracy(logits.detach(), yq) / len(tasks)
+        # EasyFSL's episodic-training example uses nn.CrossEntropyLoss(), i.e.
+        # the sample-mean CE over all Query examples (not per-class reweighting).
+        task_loss = F.cross_entropy(logits, yq)
+        (task_loss / len(tasks)).backward()
+        loss = loss + task_loss.detach() / len(tasks)
+        acc = acc + (logits.detach().argmax(dim=1) == yq).float().mean() / len(tasks)
         clear_episode(net)
 
     optimizer.step()
     return loss, acc
 
 
+def build_optimizer(net, args):
+    """EasyFSL episodic-training reference optimizer: SGD + momentum."""
+    return torch.optim.SGD(
+        net.parameters(),
+        lr=args.meta_lr,
+        momentum=args.momentum,
+        weight_decay=args.weight_decay,
+    )
+
+
+def build_scheduler(optimizer, args):
+    """EasyFSL episodic-training reference MultiStepLR schedule."""
+    return torch.optim.lr_scheduler.MultiStepLR(
+        optimizer,
+        milestones=args.scheduler_milestones,
+        gamma=args.scheduler_gamma,
+    )
+
+
+def training_config(args):
+    return {
+        "optimizer": "SGD",
+        "learning_rate": float(args.meta_lr),
+        "momentum": float(args.momentum),
+        "weight_decay": float(args.weight_decay),
+        "epochs": int(args.epochs),
+        "episodes_per_epoch": int(args.episodes_per_epoch),
+        "task_num": int(args.task_num),
+        "scheduler": "MultiStepLR",
+        "scheduler_milestones": [int(x) for x in args.scheduler_milestones],
+        "scheduler_gamma": float(args.scheduler_gamma),
+        "query_loss": "cross_entropy",
+    }
+
+
 def train(net, episodes, args, device, selector=None):
     net.train()
-
-    opt = torch.optim.AdamW(
-        net.parameters(), lr=args.meta_lr, weight_decay=args.weight_decay
-    )
+    opt = build_optimizer(net, args)
+    scheduler = build_scheduler(opt, args)
     reset_peak(device)
     t0 = time.perf_counter()
-    for step in range(1, args.train_steps + 1):
-        # Variable classwise K/Q can produce different task tensor lengths.
-        batch = [to_device(episodes(), device) for _ in range(args.task_num)]
-        loss, acc = meta_step(net, opt, batch)
-        if step == 1 or step % args.log_every == 0 or step == args.train_steps:
-            print(
-                f"step={step} loss={loss.item():.5f} acc={acc.item() * 100:.2f}%",
-                flush=True,
-            )
-        del batch, loss, acc
-        if selector is not None and selector.check(net, step):
+    step = 0
+    stop = False
+    for epoch in range(1, args.epochs + 1):
+        epoch_losses, epoch_accuracies = [], []
+        for _ in range(args.episodes_per_epoch):
+            step += 1
+            # task_num=1 matches the EasyFSL notebook: one episode per update.
+            # Larger values remain available as an explicit episodic gradient batch.
+            batch = [to_device(episodes(), device) for _ in range(args.task_num)]
+            loss, acc = meta_step(net, opt, batch)
+            epoch_losses.append(float(loss.item()))
+            epoch_accuracies.append(float(acc.item()) * 100.0)
+            if step == 1 or step % args.log_every == 0 or step == args.train_steps:
+                print(
+                    f"epoch={epoch}/{args.epochs} step={step}/{args.train_steps} "
+                    f"loss={loss.item():.5f} acc={acc.item() * 100:.2f}% "
+                    f"lr={opt.param_groups[0]['lr']:.6g}",
+                    flush=True,
+                )
+            del batch, loss, acc
+            if selector is not None and selector.check(net, step):
+                stop = True
+                break
+        print(
+            f"epoch={epoch}/{args.epochs} "
+            f"loss={statistics.mean(epoch_losses):.5f} "
+            f"acc={statistics.mean(epoch_accuracies):.2f}%",
+            flush=True,
+        )
+        if stop:
             break
+        scheduler.step()
 
     if selector is not None:
         selector.restore(net)
@@ -685,7 +740,8 @@ def evaluate(net, episodes, args, device):
     sync(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    adapt_times, query_times, accs = [], [], []
+    adapt_times, query_times, accs, class_balanced_accs = [], [], [], []
+    correct_counts, query_counts = [], []
 
     def one(measured):
         xs, ys, xq, yq = to_device(episodes(), device)
@@ -704,7 +760,13 @@ def evaluate(net, episodes, args, device):
         if measured:
             adapt_times.append((middle - start) * 1000.0)
             query_times.append((end - middle) * 1000.0)
-            accs.append(class_balanced_accuracy(logits, yq).item() * 100.0)
+            predictions = logits.argmax(dim=1)
+            correct_counts.append(int((predictions == yq).sum().item()))
+            query_counts.append(int(yq.numel()))
+            accs.append((predictions == yq).float().mean().item() * 100.0)
+            class_balanced_accs.append(
+                class_balanced_accuracy(logits, yq).item() * 100.0
+            )
 
         clear_episode(net)
 
@@ -718,11 +780,15 @@ def evaluate(net, episodes, args, device):
 
     sync(device)
     mem = peak(device)
-    avg = statistics.mean(accs)
+    # EasyFSL's evaluate() aggregates all correct predictions and all Query
+    # samples, rather than averaging class accuracies or task accuracies.
+    avg = 100.0 * sum(correct_counts) / sum(query_counts)
     std = statistics.stdev(accs) if len(accs) > 1 else 0.0
 
     return dict(
         accuracy_pct=avg,
+        episode_accuracy_mean_pct=statistics.mean(accs),
+        class_balanced_accuracy_pct=statistics.mean(class_balanced_accs),
         episode_accuracy_std_pct=std,
         episode_accuracy_ci95_approx_pct=1.96 * std / math.sqrt(len(accs)),
         adaptation_ms=statistics.mean(adapt_times),
@@ -803,18 +869,30 @@ def parser():
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument("--channels", type=int, default=64)
     p.add_argument(
-        "--norm", choices=["batch", "group", "running-batch"], default="batch"
+        "--norm", choices=["batch", "group", "running-batch"], default="running-batch"
     )
-    p.add_argument("--meta-lr", type=float, default=0.001)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--meta-lr", type=float, default=0.01)
+    p.add_argument("--momentum", type=float, default=0.9)
+    p.add_argument("--weight-decay", type=float, default=5e-4)
     p.add_argument(
         "--target-count",
         choices=["effective", "learned"],
         default="effective",
         help="Effective = shared encoder + N*D prototype scalars; learned = shared encoder only.",
     )
-    p.add_argument("--task-num", type=int, default=4)
-    p.add_argument("--train-steps", type=int, default=10000)
+    p.add_argument("--task-num", type=int, default=1)
+    p.add_argument("--epochs", type=int, default=200)
+    p.add_argument("--episodes-per-epoch", type=int, default=500)
+    p.add_argument(
+        "--scheduler-milestones", type=int, nargs="+", default=[120, 160]
+    )
+    p.add_argument("--scheduler-gamma", type=float, default=0.1)
+    p.add_argument(
+        "--train-steps",
+        type=int,
+        default=None,
+        help="Deprecated compatibility override: run this many episodes in one epoch.",
+    )
     p.add_argument("--eval-episodes", type=int, default=1024)
     p.add_argument("--warmup", type=int, default=50)
     p.add_argument("--log-every", type=int, default=100)
@@ -824,6 +902,8 @@ def parser():
     p.add_argument("--eval-only-checkpoint")
 
     add_validation_flags(p)
+    # If not explicitly set, validate once per epoch (episodes_per_epoch).
+    p.set_defaults(val_every=None, val_episodes=100)
 
     return p
 
@@ -927,6 +1007,17 @@ def main():
     if args.smoke_test:
         smoke_test()
         return
+    if args.train_steps is not None:
+        if args.train_steps < 1:
+            raise ValueError("--train-steps must be positive")
+        # Preserve old command lines while steering new runs to the reference
+        # epoch/scheduler protocol.
+        args.epochs = 1
+        args.episodes_per_epoch = args.train_steps
+        args.scheduler_milestones = []
+    args.train_steps = args.epochs * args.episodes_per_epoch
+    if args.val_every is None:
+        args.val_every = args.episodes_per_epoch
     if args.height != len(PROTONET_INPUT_FEATURE_NAMES):
         raise ValueError(
             "ProtoNet adapter uses exactly these input features: "
@@ -934,6 +1025,8 @@ def main():
         )
     if (
         min(
+            args.epochs,
+            args.episodes_per_epoch,
             args.train_steps,
             args.eval_episodes,
             args.task_num,
@@ -953,6 +1046,15 @@ def main():
         raise ValueError(
             "Invalid sizes, packet limits, sequence lengths, or step counts"
         )
+    if (
+        args.meta_lr <= 0
+        or args.momentum < 0
+        or args.weight_decay < 0
+        or args.scheduler_gamma <= 0
+        or any(m <= 0 or m >= args.epochs for m in args.scheduler_milestones)
+        or sorted(args.scheduler_milestones) != args.scheduler_milestones
+    ):
+        raise ValueError("Invalid ProtoNet optimizer or scheduler configuration")
     if not 0.0 < args.train_fraction < 1.0:
         raise ValueError("--train-fraction must be strictly between 0 and 1")
     if args.samples_per_label < 0:
@@ -1073,6 +1175,7 @@ def main():
         height=args.height,
         seq_len=args.seq_len,
     )
+    current_training_config = training_config(args)
 
     if args.eval_only_checkpoint:
         ckpt = torch.load(
@@ -1090,6 +1193,10 @@ def main():
         if ckpt.get("selection_config") != selection_config:
             raise ValueError(
                 "Checkpoint training/validation configuration mismatch; retrain"
+            )
+        if ckpt.get("training_config") != current_training_config:
+            raise ValueError(
+                "Checkpoint uses a different ProtoNet optimizer/episode schedule; retrain"
             )
         if (
             ckpt.get("train_labels") != tr
@@ -1109,6 +1216,7 @@ def main():
                 model_config=model_config,
                 split_cache_key=split_cache_key,
                 selection_config=selection_config,
+                training_config=current_training_config,
                 selection=selection,
                 train_labels=tr,
                 test_labels=te,
@@ -1127,6 +1235,7 @@ def main():
         clean_fit_accuracy_pct=clean_train_accuracy,
         clean_fit_minus_test_accuracy_pct=clean_train_accuracy - result["accuracy_pct"],
         validation_config=selection_config,
+        training_config=current_training_config,
         validation=selection,
         fit_flow_counts={str(c): len(clean_groups[c]) for c in tr},
         fit_augmented_row_counts={

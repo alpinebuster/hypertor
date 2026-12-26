@@ -199,16 +199,27 @@ def _load_cache(
 
 
 def _resize(samples: torch.Tensor, flows_shape: tuple[int, int]) -> torch.Tensor:
-    if samples.dim() == 2:  # HW
+    """Resize batched samples without confusing short flows with channels-last.
+
+    Dataset helpers pass either [B,H,W], [B,C,H,W] or [B,H,W,C].  PCAP flows
+    use BCHW [B,1,3,T], including when T is <= 4.
+    """
+    flows_shape = tuple(map(int, flows_shape))
+    if samples.dim() == 2:  # one HW sample
         samples = samples.unsqueeze(0).unsqueeze(0)
-    elif samples.dim() == 3:
-        if samples.shape[-1] <= 4:  # HWC (TF Style)
-            samples = samples.permute(2, 0, 1).unsqueeze(0)
-        else:  # CHW
-            samples = samples.unsqueeze(0)
+    elif samples.dim() == 3:  # batch of grayscale HW samples
+        samples = samples.unsqueeze(1)
     elif samples.dim() == 4:
-        if samples.shape[-1] <= 4:  # BHWC
+        is_flow_bchw = (
+            samples.shape[1] in (1, 3, 4)
+            and samples.shape[2] == flows_shape[0]
+        )
+        if not is_flow_bchw and samples.shape[-1] in (1, 3, 4):  # BHWC
             samples = samples.permute(0, 3, 1, 2)
+    else:
+        raise ValueError(
+            f"Expected HW, BHW, BCHW or BHWC samples, got {tuple(samples.shape)}"
+        )
 
     return F.interpolate(
         samples,
@@ -243,7 +254,7 @@ def _make_dataset_helper_unbalanced(
         num_unlabeled_per_class=data_config.num_unlabeled_per_class,
     )
 
-    if flows_shape is not None and samples[0].shape != flows_shape:
+    if flows_shape is not None and tuple(samples.shape[-2:]) != tuple(flows_shape):
         samples = _resize(samples, flows_shape)
 
     sample: datasets.SupervisedSample = (samples, labels, classes)
@@ -277,7 +288,7 @@ def _make_dataset_helper_balanced(
     )
     output: list[datasets.SupervisedSample] = []
     for samples, labels, classes in samples_labels:
-        if flows_shape is not None and samples[0][0].shape != flows_shape:
+        if flows_shape is not None and tuple(samples.shape[-2:]) != tuple(flows_shape):
             samples = _resize(samples, flows_shape)
 
         output.append((samples, labels, classes))
@@ -433,8 +444,20 @@ def make_dataset(
 
         validate_episode(data_config, model_config, numpy_arr)
 
-    if data_config.balanced_batches:
-        # The two batches are "generated separately".
+    classwise_episode = (
+        data_config.pcap_support_per_class is not None
+        or data_config.pcap_query_per_class is not None
+    )
+    if (data_config.pcap_support_per_class is None) != (
+        data_config.pcap_query_per_class is None
+    ):
+        raise ValueError(
+            "Adaptive PCAP episodes require both per-class Support and Query maps"
+        )
+
+    if data_config.balanced_batches or classwise_episode:
+        # Classwise PCAP plans must be sampled as two separate batches even
+        # when the legacy balanced_batches flag is false.
         dataset_maker = _make_dataset_balanced
     else:
         dataset_maker = _make_dataset_unbalanced

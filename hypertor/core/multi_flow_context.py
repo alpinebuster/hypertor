@@ -19,11 +19,15 @@ def _validate_enabled(model_config, data_config, count):
         raise ValueError(
             "Unlabeled auxiliary-context requires `num_labels > 0` and a positive unlabeled budget"
         )
-    if not data_config.balanced_batches:
-        raise ValueError(
-            "Unlabeled auxiliary-context requires `--balanced_batches=True`"
-        )
     support_map = getattr(data_config, "pcap_support_per_class", None)
+    query_map = getattr(data_config, "pcap_query_per_class", None)
+    classwise_episode = support_map is not None and query_map is not None
+    if (support_map is None) != (query_map is None):
+        raise ValueError("Adaptive auxiliary-context requires both Support and Query maps")
+    if not data_config.balanced_batches and not classwise_episode:
+        raise ValueError(
+            "Unlabeled auxiliary-context requires balanced batches or an adaptive per-class PCAP episode plan"
+        )
     if support_map is not None:
         if not support_map or any(int(value) < 1 for value in support_map.values()):
             raise ValueError("Adaptive Support counts must be positive for every class")
@@ -164,9 +168,13 @@ def build_batch_providers(
     )
     validation_pool: Optional[np.ndarray] = None
     if validation_fraction:
-        if not test_cfg.balanced_batches:
+        classwise_episode = (
+            test_cfg.pcap_support_per_class is not None
+            and test_cfg.pcap_query_per_class is not None
+        )
+        if not test_cfg.balanced_batches and not classwise_episode:
             raise ValueError(
-                "Unlabeled auxiliary-context Validation requires `balanced_batches=True`"
+                "Unlabeled auxiliary-context Validation requires balanced batches or an adaptive per-class PCAP episode plan"
             )
         if len(train_pool) < 2 * count:
             raise ValueError(

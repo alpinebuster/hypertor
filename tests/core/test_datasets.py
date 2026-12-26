@@ -6,6 +6,7 @@ import torch
 
 from hypertor.core import common_ht
 from hypertor.core import datasets
+from hypertor.core import train_lib
 
 
 def _make_data(
@@ -176,3 +177,88 @@ def test_augmentation(config: dict):
 
     assert out.shape == images.shape
     assert out.dtype == images.dtype
+
+
+def test_adaptive_pcap_maps_use_disjoint_balanced_batches_without_global_flag():
+    np.random.seed(7)
+    num_flows = 16
+    data = {}
+    for label in (0, 1):
+        rows = np.zeros((num_flows, 1, 3, 8), dtype=np.float32)
+        for flow_id in range(num_flows):
+            rows[flow_id, :, :, :] = label * 100 + flow_id + 1
+        data[label] = rows
+
+    data_config = common_ht.DatasetConfig(
+        dataset_name="sc",
+        use_label_subset=[0, 1],
+        balanced_batches=False,
+        pcap_train_fraction=0.8,
+        pcap_support_per_class={0: 3, 1: 3},
+        pcap_query_per_class={0: 2, 1: 2},
+        smooth_probability=0.0,
+        negate_probability=0.0,
+    )
+    model_config = common_ht.LayerwiseModelConfig(
+        num_labels=2,
+        num_transformer_samples=6,
+        num_cnn_samples=4,
+        flows_shape=(3, 8),
+    )
+
+    batch = train_lib.make_dataset(data, model_config, data_config)
+
+    assert batch.transformer_samples.shape == (6, 1, 3, 8)
+    assert batch.cnn_samples.shape == (4, 1, 3, 8)
+    for label in (0, 1):
+        support_mask = batch.transformer_real_classes == label
+        query_mask = batch.cnn_real_classes == label
+        assert int(support_mask.sum()) == 3
+        assert int(query_mask.sum()) == 2
+        support_ids = set(
+            batch.transformer_samples[support_mask, 0, 0, 0].tolist()
+        )
+        query_ids = set(batch.cnn_samples[query_mask, 0, 0, 0].tolist())
+        assert support_ids.isdisjoint(query_ids)
+
+
+def test_resize_keeps_short_packet_sequences_in_bchw_layout():
+    samples = torch.arange(2 * 1 * 3 * 4, dtype=torch.float32).reshape(2, 1, 3, 4)
+    resized = train_lib._resize(samples, (3, 6))
+    assert resized.shape == (2, 1, 3, 6)
+
+
+def test_unbalanced_pcap_batch_does_not_resize_matching_bchw_shape(monkeypatch):
+    np.random.seed(11)
+    data = {
+        label: np.full((12, 1, 3, 8), label + 1, dtype=np.float32)
+        for label in (0, 1)
+    }
+    data_config = common_ht.DatasetConfig(
+        dataset_name="sc",
+        use_label_subset=[0, 1],
+        balanced_batches=False,
+        pcap_train_fraction=0.8,
+        smooth_probability=0.0,
+        negate_probability=0.0,
+    )
+    model_config = common_ht.LayerwiseModelConfig(
+        num_labels=2,
+        num_transformer_samples=4,
+        num_cnn_samples=4,
+        flows_shape=(3, 8),
+    )
+
+    def unexpected_resize(*_args, **_kwargs):
+        raise AssertionError("same-shape BCHW Flow tensors must not be resized")
+
+    monkeypatch.setattr(train_lib, "_resize", unexpected_resize)
+    batch = train_lib.make_dataset(data, model_config, data_config)
+    assert batch.transformer_samples.shape == (4, 1, 3, 8)
+    assert batch.cnn_samples.shape == (4, 1, 3, 8)
+
+
+def test_resize_treats_three_dimensional_input_as_batch_of_grayscale_flows():
+    samples = torch.arange(3 * 3 * 4, dtype=torch.float32).reshape(3, 3, 4)
+    resized = train_lib._resize(samples, (3, 6))
+    assert resized.shape == (3, 1, 3, 6)

@@ -418,8 +418,6 @@ def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
     if (
         n < 1
         or not train_cfg.pcap_train_fraction
-        or not train_cfg.balanced_batches
-        or not test_cfg.balanced_batches
         or train_cfg.dataset_name != test_cfg.dataset_name
         or train_cfg.auxiliary_count(n) != test_cfg.auxiliary_count(n)
         or labeled_support % n
@@ -427,7 +425,7 @@ def make_pcap_episode_plan(population, model_config, train_cfg, test_cfg):
         or FLAGS.samples_cnn != FLAGS.eval_batch_size
     ):
         raise ValueError(
-            "Adaptive K/Q requires a shared PCAP split, balanced episodes, and integral per-class requested Support/Query counts"
+            "Adaptive K/Q requires a shared PCAP split and integral per-class requested Support/Query counts"
         )
 
     tr = train_cfg.use_label_subset or list(population)

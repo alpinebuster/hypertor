@@ -6,7 +6,7 @@
 # DATA_ROOT must point to the directory containing _traces/.
 # Usage:
 #   `DATA_ROOT=/data CACHE_ROOT=/data/cache HYPERTOR_ROOT=/workspace/hypertor LEXNET_ROOT=/workspace/LEXNet CUDA_VISIBLE_DEVICES=0 bash run_lexnet_all.sh`
-#   `DATASETS="sc" SHOTS="10" AUGS="no_aug aug" RESULT_ROOT="./results/debug_lexnet" bash run_lexnet_all.sh --train-steps 2 --source-warm-steps 0 --source-head-steps 1 --batch-size 16 --ft-steps 2 --ft-head-steps 1 --eval-episodes 5 --warmup 2 --log-every 1`
+#   `DATASETS="sc" SHOTS="10" AUGS="no_aug aug" RESULT_ROOT="./results/debug_lexnet" bash run_lexnet_all.sh --source-epochs 2 --source-warm-epochs 0 --source-push-freq 1 --source-push-start 1 --source-push-last-epochs 1 --source-batch-size 16 --batch-size 16 --ft-steps 2 --ft-head-steps 1 --eval-episodes 5 --warmup 2 --log-every 1`
 #
 set -euo pipefail
 
@@ -79,7 +79,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v7"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v8_epoch_source"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -139,7 +139,11 @@ for dataset in $DATASETS; do
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
           --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
           --k-shot "$shot" --q-query "$Q_QUERY" --samples-per-label "$SAMPLES_PER_LABEL" \
-          --train-steps 10000 --ft-steps 20 --eval-episodes 1024 --warmup 50 \
+          --source-epochs 1000 --source-warm-epochs 5 \
+          --source-push-freq 20 --source-push-start 10 \
+          --source-push-last-epochs 20 --source-batch-size 1024 \
+          --joint-lr-step-size 100 --gamma-lr 0.5 --val-every 10 \
+          --ft-steps 20 --eval-episodes 1024 --warmup 50 \
           --seed "$seed" --eval-seed 2027 --device cuda:0 \
           --source-checkpoint "$checkpoint" \
           --output-dir "$output_dir" \

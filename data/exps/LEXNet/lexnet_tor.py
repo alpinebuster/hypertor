@@ -40,6 +40,7 @@ from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
 
 T = 20
 C = 32
+SOURCE_SCHEDULE_VERSION = "lexnet-official-epoch-schedule-v1"
 LEXNET_SOURCE_FEATURES = ("pkt_dir_seq", "pkt_len_seq")
 COEFS = dict(crs_ent=1.0, clst=0.8, sep=-0.08, reg_protos=1e-3, reg_last=1e-4)
 
@@ -407,6 +408,7 @@ def loss_fn(model, x, y):
 
 
 def optimizer(model, feature_lr, proto_lr, head_lr):
+    """Episode-time optimizer used only for target Support adaptation."""
     return torch.optim.Adam(
         [
             {
@@ -418,6 +420,56 @@ def optimizer(model, feature_lr, proto_lr, head_lr):
             {"params": model.last_layer.parameters(), "lr": head_lr},
         ]
     )
+
+
+def source_optimizers(model, args):
+    """The three independent optimizers used by the upstream LEXNet schedule."""
+    warm_optimizer = torch.optim.Adam(
+        [{"params": [model.prototype_vectors], "lr": args.source_proto_lr}]
+    )
+    joint_optimizer = torch.optim.Adam(
+        [
+            {
+                "params": model.features.parameters(),
+                "lr": args.source_lr,
+                "weight_decay": 1e-3,
+            },
+            {"params": [model.prototype_vectors], "lr": args.source_proto_lr},
+        ]
+    )
+    head_optimizer = torch.optim.Adam(
+        [{"params": model.last_layer.parameters(), "lr": args.source_head_lr}]
+    )
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        joint_optimizer,
+        step_size=args.joint_lr_step_size,
+        gamma=args.gamma_lr,
+    )
+    return warm_optimizer, joint_optimizer, head_optimizer, scheduler
+
+
+
+def is_source_push_epoch(epoch, args):
+    """Match upstream push_epochs = range(epochs)[::push_freq] (1-based loop)."""
+    return (
+        epoch >= args.source_push_start
+        and epoch < args.source_epochs
+        and epoch % args.source_push_freq == 0
+    )
+
+def source_epoch(model, opt, base, augmented, labels, args, device, rng):
+    """One complete shuffled pass over original source Flows."""
+    order = rng.permutation(len(labels))
+    losses = []
+    for start in range(0, len(order), args.source_batch_size):
+        ids = order[start : start + args.source_batch_size]
+        x = draw_views(base[ids], augmented[ids], args.aug_probability, rng)
+        losses.append(
+            update(model, opt, tensor(x, device), tensor(labels[ids], device))
+        )
+    if not losses:
+        raise ValueError("LEXNet source epoch received no training Flows")
+    return float(np.mean(losses))
 
 
 def stage(model, mode):
@@ -477,7 +529,7 @@ def growth_candidates(class_mean_distances, owners, epoch_number=None, cap=None)
 
 
 @torch.no_grad()
-def push(model, x, y, device, batch_size, grow=False, cap=5, epoch_number=None):
+def push(model, x, y, device, batch_size, grow=False, cap=None, epoch_number=None):
     """Project 1x1 prototypes and apply the original LEXNet growth policy.
 
     `epoch_number` enables the upstream epoch gates: growth is disabled from
@@ -604,7 +656,18 @@ def source_snapshot(model, labels):
 
 
 def source_train(args, data, labels, device, val=None, val_labels=None, n_way=None):
+    """Pretrain the LEXNet source model with the original epoch-based schedule.
+
+    The source split remains Flow-disjoint and may use HyperTor TCP augmentation,
+    but the optimizer phases, push cadence, LR schedule and head-only epochs
+    follow the upstream LEXNet training procedure.
+    """
     n = len(labels)
+    if val is not None and (
+        val_labels is None or n_way is None or n_way > len(val_labels)
+    ):
+        raise ValueError("Validation N-way must not exceed the source validation classes")
+
     rng = np.random.default_rng(args.seed + 17)
     b, a, y = source_arrays(data, labels)
     sync(device)
@@ -613,110 +676,135 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
     model = build_model(
         n, [i for i in range(n) for _ in range(args.prototypes)], device
     )
-    opt = optimizer(model, args.source_lr, args.source_proto_lr, args.source_head_lr)
+    warm_opt, joint_opt, head_opt, scheduler = source_optimizers(model, args)
 
-    head_updates = 0
+    head_epochs = 0
     source_peak = peak(device)
-    best_state, best_score, best_step, bad, history = None, -float("inf"), None, 0, []
-    for step in range(1, args.train_steps + 1):
-        stage(model, "warm" if step <= args.source_warm_steps else "joint")
-        ids = rng.choice(len(b), min(args.batch_size, len(b)), replace=False)
-        x = draw_views(b[ids], a[ids], args.aug_probability, rng)
-        loss = update(model, opt, tensor(x, device), tensor(y[ids], device))
+    best_state, best_score, best_epoch, bad, history = None, -float("inf"), None, 0, []
+    segment_epoch = 0
+    completed_epochs = 0
 
-        if step % args.push_every == 0 or step == args.train_steps:
-            # Projection on clean source training examples only; no target labels
-            model, changed = push(
+    def validate(epoch, phase):
+        nonlocal best_state, best_score, best_epoch, bad, source_peak
+        if val is None:
+            return False
+        import copy
+
+        opts = copy.copy(args)
+        opts.warmup, opts.eval_episodes, opts.eval_seed = (
+            0,
+            args.val_episodes,
+            args.eval_seed + 1,
+        )
+        devices = (
+            [
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            ]
+            if device.type == "cuda"
+            else []
+        )
+        if device.type == "cuda":
+            source_peak = max(source_peak, peak(device))
+        candidate = source_snapshot(model, labels)
+        candidate = dict(
+            candidate,
+            features={k: v.to(device) for k, v in candidate["features"].items()},
+            prototype_vectors=candidate["prototype_vectors"].to(device),
+            last_layer={
+                k: v.to(device) for k, v in candidate["last_layer"].items()
+            },
+        )
+        with torch.random.fork_rng(devices=devices):
+            score = float(
+                np.mean(
+                    [
+                        row["accuracy_pct"]
+                        for row in evaluate(
+                            opts, candidate, val, val_labels, n_way, device
+                        )
+                    ]
+                )
+            )
+        if not np.isfinite(score):
+            raise FloatingPointError("Non-finite LEXNet validation accuracy")
+        if device.type == "cuda":
+            reset_peak(device)
+        history.append(
+            {"epoch": int(epoch), "phase": phase, "accuracy_pct": score}
+        )
+        if score > best_score:
+            best_state, best_score, best_epoch, bad = (
+                source_snapshot(model, labels),
+                score,
+                int(epoch),
+                0,
+            )
+        else:
+            bad += 1
+        print(
+            f"validation epoch={epoch} phase={phase} accuracy={score:.2f}%",
+            flush=True,
+        )
+        return bool(args.val_patience and bad >= args.val_patience)
+
+    for epoch in range(1, args.source_epochs + 1):
+        completed_epochs = epoch
+        segment_epoch += 1
+        phase = "warm" if segment_epoch < args.source_warm_epochs else "joint"
+        stage(model, phase)
+        active_opt = warm_opt if phase == "warm" else joint_opt
+        loss = source_epoch(model, active_opt, b, a, y, args, device, rng)
+        if phase == "joint":
+            scheduler.step()
+
+        pushed = False
+        grew = False
+        if is_source_push_epoch(epoch, args):
+            # Push only against clean original source Flows, as upstream does.
+            model, grew = push(
                 model,
                 tensor(b),
                 tensor(y),
                 device,
-                args.batch_size,
-                grow=args.grow_source and step <= args.growth_until,
-                cap=args.max_prototypes,
+                args.source_batch_size,
+                grow=args.grow_source,
+                cap=args.max_prototypes or None,
+                epoch_number=epoch,
             )
-            if changed:
-                opt = optimizer(
-                    model, args.source_lr, args.source_proto_lr, args.source_head_lr
+            pushed = True
+            if grew:
+                # Upstream rebuilds the model after prototype growth and starts
+                # a new warm/joint segment with fresh optimizer state.
+                owners = proto_owners(model)
+                model = build_model(n, owners, device)
+                warm_opt, joint_opt, head_opt, scheduler = source_optimizers(
+                    model, args
                 )
+                segment_epoch = 0
+            elif args.source_push_last_epochs:
+                stage(model, "head")
+                for _ in range(args.source_push_last_epochs):
+                    source_epoch(
+                        model, head_opt, b, a, y, args, device, rng
+                    )
+                    head_epochs += 1
 
-            stage(model, "head")
-            for _ in range(args.source_head_steps):
-                ids = rng.choice(len(b), min(args.batch_size, len(b)), replace=False)
-                update(
-                    model,
-                    opt,
-                    tensor(
-                        draw_views(b[ids], a[ids], args.aug_probability, rng), device
-                    ),
-                    tensor(y[ids], device),
-                )
-                head_updates += 1
-
-        if step == 1 or step % args.log_every == 0 or step == args.train_steps:
+        if epoch == 1 or epoch % args.log_every == 0 or epoch == args.source_epochs:
             print(
-                f"source {step}/{args.train_steps} loss={loss:.4f} P={len(proto_owners(model))}",
+                f"source epoch {epoch}/{args.source_epochs} "
+                f"phase={phase} loss={loss:.4f} P={len(proto_owners(model))}",
                 flush=True,
             )
 
         if val is not None and (
-            step == 1 or step % args.val_every == 0 or step == args.train_steps
+            epoch == 1
+            or epoch % args.val_every == 0
+            or epoch == args.source_epochs
+            or pushed
         ):
-            import copy
-
-            opts = copy.copy(args)
-            opts.warmup, opts.eval_episodes, opts.eval_seed = (
-                0,
-                args.val_episodes,
-                args.eval_seed + 1,
-            )
-            devices = (
-                [
-                    device.index
-                    if device.index is not None
-                    else torch.cuda.current_device()
-                ]
-                if device.type == "cuda"
-                else []
-            )
-            if device.type == "cuda":
-                source_peak = max(source_peak, peak(device))
-            candidate = source_snapshot(model, labels)
-            candidate = dict(
-                candidate,
-                features={k: v.to(device) for k, v in candidate["features"].items()},
-                prototype_vectors=candidate["prototype_vectors"].to(device),
-                last_layer={
-                    k: v.to(device) for k, v in candidate["last_layer"].items()
-                },
-            )
-            with torch.random.fork_rng(devices=devices):
-                score = float(
-                    np.mean(
-                        [
-                            row["accuracy_pct"]
-                            for row in evaluate(
-                                opts, candidate, val, val_labels, n_way, device
-                            )
-                        ]
-                    )
-                )
-            if not np.isfinite(score):
-                raise FloatingPointError("Non-finite LEXNet validation accuracy")
-            if device.type == "cuda":
-                reset_peak(device)
-            history.append({"step": step, "accuracy_pct": score})
-            if score > best_score:
-                best_state, best_score, best_step, bad = (
-                    source_snapshot(model, labels),
-                    score,
-                    step,
-                    0,
-                )
-            else:
-                bad += 1
-            print(f"validation step={step} accuracy={score:.2f}%", flush=True)
-            if bad >= args.val_patience:
+            if validate(epoch, "post-push" if pushed else phase):
                 break
 
     sync(device)
@@ -728,8 +816,18 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
             model.prototype_vectors.copy_(best_state["prototype_vectors"])
         model.last_layer.load_state_dict(best_state["last_layer"])
     stats = dict(
+        source_schedule=SOURCE_SCHEDULE_VERSION,
+        source_epochs_requested=int(args.source_epochs),
+        source_epochs_completed=int(completed_epochs),
+        source_warm_epochs=int(args.source_warm_epochs),
+        source_push_freq=int(args.source_push_freq),
+        source_push_start=int(args.source_push_start),
+        source_push_last_epochs=int(args.source_push_last_epochs),
+        source_batch_size=int(args.source_batch_size),
+        joint_lr_step_size=int(args.joint_lr_step_size),
+        gamma_lr=float(args.gamma_lr),
         validation=dict(
-            best_step=best_step,
+            best_epoch=best_epoch,
             best_validation_accuracy_pct=best_score if best_state is not None else None,
             validation_history=history,
         ),
@@ -744,11 +842,9 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
         source_prototypes_per_class={
             int(i): int(proto_owners(model).count(i)) for i in range(n)
         },
-        source_head_updates=head_updates,
+        source_head_epochs=int(head_epochs),
     )
-    # Preserve the complete source classifier knowledge.  Previously only
-    # the backbone was saved, discarding learned prototypes and their
-    # prototype-to-class weights from the last layer
+    # Preserve the complete source classifier knowledge for target episodes.
     state = {
         "features": {
             k: v.detach().cpu().clone() for k, v in model.features.state_dict().items()
@@ -758,8 +854,6 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
             k: v.detach().cpu().clone()
             for k, v in model.last_layer.state_dict().items()
         },
-        # Owners are source-local class indices; source_labels maps them back
-        # to the dataset-global class IDs
         "prototype_owners": [int(x) for x in proto_owners(model)],
         "source_labels": [int(x) for x in labels],
     }
@@ -910,7 +1004,7 @@ def adapt(args, source_state, chosen_labels, n, sb, sy, device):
                 device,
                 args.batch_size,
                 grow=args.grow_target,
-                cap=args.max_prototypes,
+                cap=args.max_prototypes or None,
             )
             if changed:
                 opt = optimizer(model, args.ft_lr, args.ft_proto_lr, args.ft_head_lr)
@@ -1019,7 +1113,14 @@ def signature(args, data, labels):
         "aug_probability",
         "aug_variants",
         "aug_seed",
-        "train_steps",
+        "source_epochs",
+        "source_warm_epochs",
+        "source_push_freq",
+        "source_push_start",
+        "source_push_last_epochs",
+        "source_batch_size",
+        "joint_lr_step_size",
+        "gamma_lr",
         "val_fraction",
         "val_every",
         "val_episodes",
@@ -1039,18 +1140,21 @@ def signature(args, data, labels):
         "source_lr",
         "source_proto_lr",
         "source_head_lr",
-        "source_warm_steps",
-        "source_head_steps",
         "batch_size",
-        "push_every",
-        "growth_until",
         "grow_source",
         "max_prototypes",
         "prototypes",
         "device",
     )
+    signature_values = {k: getattr(args, k) for k in keys}
+    signature_values.update(
+        adaptive_query=bool(getattr(args, "adaptive_query", False)),
+        k_shot_by_class=getattr(args, "k_shot_by_class", None),
+        q_query_by_class=getattr(args, "q_query_by_class", None),
+        source_schedule=SOURCE_SCHEDULE_VERSION,
+    )
     h = hashlib.sha256(
-        json.dumps({k: getattr(args, k) for k in keys}, sort_keys=True).encode()
+        json.dumps(signature_values, sort_keys=True, default=str).encode()
     )
     h.update(str(labels).encode())
     h.update(json.dumps({"input_features": LEXNET_SOURCE_FEATURES, "input_representation": "absolute_size_plus_direction"}, sort_keys=True).encode())
@@ -1246,12 +1350,13 @@ def parser():
         aug_seed=2000,
         aug_variants=2,
         prototypes=1,
-        max_prototypes=5,
-        train_steps=10000,
-        source_warm_steps=100,
-        push_every=200,
-        growth_until=1000,
-        source_head_steps=20,
+        max_prototypes=0,
+        source_epochs=1000,
+        source_warm_epochs=5,
+        source_push_freq=20,
+        source_push_start=10,
+        source_push_last_epochs=20,
+        source_batch_size=1024,
         batch_size=64,
         ft_steps=20,
         ft_push_every=0,
@@ -1271,6 +1376,7 @@ def parser():
         source_lr=0.001,
         source_proto_lr=0.1,
         source_head_lr=0.01,
+        gamma_lr=0.5,
         ft_lr=0.001,
         ft_proto_lr=0.01,
         ft_head_lr=0.01,
@@ -1284,9 +1390,25 @@ def parser():
         help="Adapt K/Q independently per class to fit disjoint original-flow pools.",
     )
     p.add_argument("--val-fraction", type=float, default=0.1)
-    p.add_argument("--val-every", type=int, default=250)
+    p.add_argument(
+        "--joint-lr-step-size",
+        type=int,
+        default=100,
+        help="Joint-phase StepLR interval in epochs (upstream default: 100).",
+    )
+    p.add_argument(
+        "--val-every",
+        type=int,
+        default=10,
+        help="Run episodic validation every N source epochs; 0 is not supported.",
+    )
     p.add_argument("--val-episodes", type=int, default=16)
-    p.add_argument("--val-patience", type=int, default=20)
+    p.add_argument(
+        "--val-patience",
+        type=int,
+        default=0,
+        help="Stop after this many validation checks without improvement; 0 disables early stopping.",
+    )
     return p
 
 
@@ -1348,10 +1470,12 @@ def smoke(args, reference=False):
     ).reshape(len(z), 1, T, 2, order="F")
     np.testing.assert_allclose(data[0][0], expected)
 
-    args.train_steps = 2
-    args.source_warm_steps = 1
-    args.push_every = 1
-    args.source_head_steps = 1
+    args.source_epochs = 2
+    args.source_warm_epochs = 2
+    args.source_push_freq = 1
+    args.source_push_start = 1
+    args.source_push_last_epochs = 1
+    args.source_batch_size = 16
     args.ft_steps = 2
     args.ft_head_steps = 1
     args.k_shot = 2
@@ -1466,7 +1590,9 @@ def main():
         and args.aug_variants >= 1
         and args.packet_limit >= T
         and 2 <= args.drop_seq_len <= args.packet_limit
-        and 1 <= args.prototypes <= args.max_prototypes
+        and args.prototypes >= 1
+        and args.max_prototypes >= 0
+        and (args.max_prototypes == 0 or args.prototypes <= args.max_prototypes)
     ):
         raise ValueError("Invalid augmentation/prototype configuration")
     if args.tcp_aug and not any((args.nagle, args.shift, args.loss)):
@@ -1475,8 +1601,10 @@ def main():
         )
     if (
         min(
-            args.train_steps,
-            args.push_every,
+            args.source_epochs,
+            args.source_batch_size,
+            args.source_push_freq,
+            args.joint_lr_step_size,
             args.ft_steps,
             args.eval_episodes,
             args.batch_size,
@@ -1486,13 +1614,18 @@ def main():
         )
         <= 0
         or min(
+            args.source_warm_epochs,
+            args.source_push_start,
+            args.source_push_last_epochs,
             args.warmup,
-            args.source_head_steps,
             args.ft_head_steps,
             args.ft_push_every,
             args.query_batch_size,
         )
         < 0
+        or args.val_every < 1
+        or args.val_episodes < 1
+        or args.val_patience < 0
     ):
         raise ValueError("Invalid training/evaluation counts")
 
@@ -1512,8 +1645,10 @@ def main():
         min_test_flows,
     )
     n = args.n_way or len(test_labels)
-    if not 2 <= n <= len(test_labels):
-        raise ValueError("Invalid N-way")
+    if not 2 <= n <= min(len(test_labels), len(train_labels)):
+        raise ValueError(
+            "N-way must be at least 2 and no larger than both source and target class counts"
+        )
 
     apply_adaptive_query(
         args,
@@ -1536,7 +1671,7 @@ def main():
             )
 
     fit_raw, val_raw = {}, {}
-    if min(args.val_every, args.val_episodes, args.val_patience) < 1:
+    if args.val_every < 1 or args.val_episodes < 1 or args.val_patience < 0:
         raise ValueError("Invalid validation configuration")
     for k in split_labels:
         b, a = raw_train[k]
@@ -1618,9 +1753,19 @@ def main():
                 ckpt,
             )
         else:
-            raise ValueError(
-                "Source checkpoint configuration/data mismatch: change path or --retrain-source"
-            )
+            old_metrics = obj.get("metrics", {})
+            old_schedule = old_metrics.get("source_schedule")
+            if old_schedule != SOURCE_SCHEDULE_VERSION:
+                logging.warning(
+                    "Source checkpoint uses the obsolete step-based LEXNet "
+                    "few-shot schedule (%r); retraining with the upstream "
+                    "epoch-based schedule.",
+                    old_schedule,
+                )
+            else:
+                raise ValueError(
+                    "Source checkpoint configuration/data mismatch: change path or --retrain-source"
+                )
 
     if not reuse_checkpoint:
         state, stats = source_train(

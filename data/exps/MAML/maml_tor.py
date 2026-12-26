@@ -34,7 +34,7 @@ from hypertor.core.flow_episodes import sample_disjoint_flow_episode
 from hypertor.aug.tcp import tor
 from hypertor.aug.tcp.tor import TCPSequenceSimulator, TCPAugmentationConfig
 from hypertor.core import pcap_cache as pc
-from hypertor.core.metrics import class_balanced_accuracy, class_balanced_cross_entropy
+from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.common_ht import DatasetConfig
 
 
@@ -67,8 +67,9 @@ def build_model(n_way, channels=64, norm="batch"):
 
 
 def support_loss(net, params, buffers, x, y):
+    """Original MAML support objective: sample-mean cross entropy."""
     logits = functional_call(net, (params, buffers), (x,))
-    return class_balanced_cross_entropy(logits, y)
+    return F.cross_entropy(logits, y)
 
 
 def task_loss(net, params, buffers, xs, ys, xq, yq, steps, lr):
@@ -79,9 +80,9 @@ def task_loss(net, params, buffers, xs, ys, xq, yq, steps, lr):
         params = {k: p - lr * g[k] for k, p in params.items()}
 
     logits = functional_call(net, (params, buffers), (xq,))
-    return class_balanced_cross_entropy(logits, yq), class_balanced_accuracy(
-        logits, yq
-    )
+    # The PyTorch reference uses ordinary mean CE over all Query examples.
+    # Class-balanced accuracy is retained as a secondary diagnostic only.
+    return F.cross_entropy(logits, yq), (logits.argmax(dim=1) == yq).float().mean()
 
 
 def adapt_eval(net, xs, ys, steps, lr):
@@ -598,7 +599,7 @@ class Episodes:
     def __init__(self, cfg, data, labels, n_way, k, q, shape, groups=None):
         self.n_way, self.k, self.q = n_way, k, q
         labels = sorted(data) if labels is None else labels
-        if not 1 <= n_way <= len(labels) <= 8:
+        if not 2 <= n_way <= len(labels) <= 8:
             raise ValueError(f"n_way={n_way}, selected classes={labels}")
         for c in labels:
             if c not in data:
@@ -648,11 +649,13 @@ def meta_step(net, optimizer, batch, steps, lr):
     else:
         tasks = batch
         
-    # Full second-order MAML; accumulate the mean meta-gradient one task at a time.
+    # Full second-order MAML. The reference calls backward once per task and
+    # therefore SUMS task gradients before the outer Adam update. Keep the
+    # reported loss/accuracy averaged for readable logs.
     loss, acc = 0.0, 0.0
     for task in tasks:
         l, a = task_loss(net, params, buffers, *task, steps, lr)
-        (l / len(tasks)).backward()
+        l.backward()
         loss = loss + l.detach() / len(tasks)
         acc = acc + a.detach() / len(tasks)
 
@@ -660,11 +663,30 @@ def meta_step(net, optimizer, batch, steps, lr):
     return loss, acc
 
 
-def train(net, episodes, args, device, selector=None):
-    net.train()
-    opt = torch.optim.AdamW(
+def build_meta_optimizer(net, args):
+    """Build the outer optimizer used by the official PyTorch MAML example."""
+    return torch.optim.Adam(
         net.parameters(), lr=args.meta_lr, weight_decay=args.weight_decay
     )
+
+
+def meta_training_config(args):
+    return {
+        "optimizer": "Adam",
+        "meta_lr": float(args.meta_lr),
+        "weight_decay": float(args.weight_decay),
+        "task_num": int(args.task_num),
+        "inner_steps": int(args.inner_steps),
+        "inner_lr": float(args.inner_lr),
+        "train_steps": int(args.train_steps),
+        "gradient_order": "second_order",
+        "task_gradient_reduction": "sum_like_pytorch_reference",
+    }
+
+
+def train(net, episodes, args, device, selector=None):
+    net.train()
+    opt = build_meta_optimizer(net, args)
     reset_peak(device)
     t0 = time.perf_counter()
     for step in range(1, args.train_steps + 1):
@@ -699,7 +721,8 @@ def evaluate(net, episodes, args, device):
     sync(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    adapt_times, query_times, accs = [], [], []
+    adapt_times, query_times, accs, class_balanced_accs = [], [], [], []
+    correct_counts, query_counts = [], []
 
     def one(measured):
         xs, ys, xq, yq = to_device(episodes(), device)
@@ -716,7 +739,13 @@ def evaluate(net, episodes, args, device):
         if measured:
             adapt_times.append((middle - start) * 1000.0)
             query_times.append((end - middle) * 1000.0)
-            accs.append(class_balanced_accuracy(logits, yq).item() * 100.0)
+            predictions = logits.argmax(dim=1)
+            correct_counts.append(int((predictions == yq).sum().item()))
+            query_counts.append(int(yq.numel()))
+            accs.append((predictions == yq).float().mean().item() * 100.0)
+            class_balanced_accs.append(
+                class_balanced_accuracy(logits, yq).item() * 100.0
+            )
 
     for _ in range(args.warmup):
         one(False)
@@ -728,11 +757,15 @@ def evaluate(net, episodes, args, device):
 
     sync(device)
     mem = peak(device)
-    avg = statistics.mean(accs)
+    # Match the reference test loop: concatenate Query predictions and compute
+    # one sample-weighted accuracy. Keep episode/class-balanced summaries too.
+    avg = 100.0 * sum(correct_counts) / sum(query_counts)
     std = statistics.stdev(accs) if len(accs) > 1 else 0.0
 
     return dict(
         accuracy_pct=avg,
+        episode_accuracy_mean_pct=statistics.mean(accs),
+        class_balanced_accuracy_pct=statistics.mean(class_balanced_accs),
         episode_accuracy_std_pct=std,
         episode_accuracy_ci95_approx_pct=1.96 * std / math.sqrt(len(accs)),
         adaptation_ms=statistics.mean(adapt_times),
@@ -815,8 +848,8 @@ def parser():
     p.add_argument("--test-inner-steps", type=int, default=None)
     p.add_argument("--inner-lr", type=float, default=0.1)
     p.add_argument("--meta-lr", type=float, default=0.001)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--task-num", type=int, default=4)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--task-num", type=int, default=32)
     p.add_argument("--train-steps", type=int, default=10000)
     p.add_argument("--eval-episodes", type=int, default=1024)
     p.add_argument("--warmup", type=int, default=50)
@@ -854,7 +887,7 @@ def smoke_test():
             l = F.cross_entropy(functional_call(net2, ps, (x,)), y)
             gs = torch.autograd.grad(l, tuple(ps.values()), create_graph=True)
             ps = {k: p - 0.1 * g for (k, p), g in zip(ps.items(), gs)}
-        (F.cross_entropy(functional_call(net2, ps, (q,)), z) / len(xs)).backward()
+        F.cross_entropy(functional_call(net2, ps, (q,)), z).backward()
 
     assert torch.isfinite(l1)
     for p1, p2 in zip(net.parameters(), net2.parameters()):
@@ -1062,6 +1095,10 @@ def main():
             raise ValueError(
                 "Checkpoint training/validation configuration mismatch; retrain"
             )
+        if ckpt.get("training_config") != meta_training_config(args):
+            raise ValueError(
+                "Checkpoint uses a different MAML optimizer/loss/meta-batch protocol; retrain"
+            )
         if (
             ckpt.get("train_labels") != tr
             or ckpt.get("test_labels") != te
@@ -1086,6 +1123,7 @@ def main():
                 ),
                 split_cache_key=split_cache_key,
                 selection_config=selection_config,
+                training_config=meta_training_config(args),
                 selection=selection,
                 train_labels=tr,
                 test_labels=te,
@@ -1104,6 +1142,7 @@ def main():
         clean_fit_accuracy_pct=clean_train_accuracy,
         clean_fit_minus_test_accuracy_pct=clean_train_accuracy - result["accuracy_pct"],
         validation_config=selection_config,
+        training_config=meta_training_config(args),
         validation=selection,
         fit_flow_counts={str(c): len(clean_groups[c]) for c in tr},
         fit_augmented_row_counts={

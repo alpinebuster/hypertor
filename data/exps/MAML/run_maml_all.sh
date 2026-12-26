@@ -23,6 +23,9 @@ SCRIPT="$HERE/maml_tor.py"
 : "${PYTHON:=python}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${Q_QUERY:=15}"
+: "${TASK_NUM:=32}"
+: "${WEIGHT_DECAY:=0}"
+: "${TRAIN_STEPS:=10000}"
 : "${ADAPTIVE_QUERY:=1}"
 # Adaptive K/Q is enabled by default; set ADAPTIVE_QUERY=0 to keep fixed episodes.
 for arg in "$@"; do
@@ -80,7 +83,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v7"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_mamlref_v8_task${TASK_NUM}_steps${TRAIN_STEPS}_wd${WEIGHT_DECAY//./p}"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -154,8 +157,9 @@ for dataset in $DATASETS; do
           --inner-steps 5 \
           --inner-lr 0.1 \
           --meta-lr 0.001 \
-          --task-num 4 \
-          --train-steps 10000 \
+          --weight-decay "$WEIGHT_DECAY" \
+          --task-num "$TASK_NUM" \
+          --train-steps "$TRAIN_STEPS" \
           --eval-episodes 1024 \
           --warmup 50 \
           --seed "$seed" \
