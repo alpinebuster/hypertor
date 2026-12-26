@@ -140,40 +140,35 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         (command_file,) = log_root.glob(f"*_{dataset}.commands.txt")
         subprocess.run(["bash", "-n", str(command_file)], check=True)
         lines = command_file.read_text().splitlines()
-        assert f"DATASETS={dataset}" in "\n".join(lines)
-        assert f"--datasets {dataset}" in "\n".join(lines)
+        if dataset == "cicdarknet":
+            assert f"--datasets {dataset}" in "\n".join(lines)
+        else:
+            assert f"tcpaug: no experiments for {dataset}; not launched." in "\n".join(lines)
 
         launch_lines = [
             line
             for line in lines
             if line.startswith("nohup ") and line.rstrip().endswith("&")
         ]
-        # One ablation launcher plus all six comparison models.
-        assert len(launch_lines) == 1 + len(launcher.COMPARISON_LAUNCHERS)
-        assert all(
-            ' > "$LOG_DIR/' in line and " 2>&1 &" in line for line in launch_lines
-        )
+        # TCP-Aug is a Results table only for CICDarknet, TCUB and SafeSurf;
+        # it must not start any baseline comparison launchers.
+        expected_launches = 1 if dataset == "cicdarknet" else 0
+        assert len(launch_lines) == expected_launches
+        assert all(' > "$LOG_DIR/' in line and " 2>&1 &" in line for line in launch_lines)
         ablation_lines = [
             line for line in launch_lines if "scripts/run_experiments.py" in line
         ]
-        assert len(ablation_lines) == 1
-        assert "--gpu 1" in ablation_lines[0]
-        assert "CUDA_VISIBLE_DEVICES=1" in ablation_lines[0]
-        assert "--adaptive-query" in ablation_lines[0]
-        assert "--pcap-backend darkflow" in ablation_lines[0]
+        assert len(ablation_lines) == expected_launches
+        if ablation_lines:
+            assert "--gpu 1" in ablation_lines[0]
+            assert "CUDA_VISIBLE_DEVICES=1" in ablation_lines[0]
+            assert "--adaptive-query" in ablation_lines[0]
+            assert "--pcap-backend darkflow" in ablation_lines[0]
         comparison_lines = [line for line in launch_lines if "bash " in line]
-        assert len(comparison_lines) == len(launcher.COMPARISON_LAUNCHERS)
-        assert all("ADAPTIVE_QUERY=1" in line for line in comparison_lines)
-        for line in comparison_lines:
-            expected_mode = "scapy" if "/NetMamba/" in line else "darkflow"
-            assert f"PCAP_BACKEND={expected_mode}" in line
-        assert all("SAMPLES_PER_LABEL=0" in line for line in comparison_lines)
-        assert all("CUDA_VISIBLE_DEVICES=1" in line for line in comparison_lines)
-        assert all(f"DATASETS={dataset}" in line for line in comparison_lines)
-        assert all("SHOTS=5 10" in line for line in comparison_lines)
+        assert comparison_lines == []
+        if dataset == "sc":
+            assert "tcpaug: no experiments for sc; not launched." in "\n".join(lines)
         assert all("--dry-run" not in line for line in launch_lines)
-        for model, script in launcher.COMPARISON_LAUNCHERS.items():
-            assert sum(f"/{model}/{script}" in line for line in comparison_lines) == 1
         assert str(command_file) in manifest_text
 
 
@@ -191,7 +186,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
             *([] if auto else ["--gpus", *devices]),
             "--include-supervised",
             "--datasets", "sc",
-            "--tables", "tcpaug",
+            "--tables", "main",
             "--seeds", "2026",
             "--comparison-shots", "5", "10",
             "--python", "/poetry/env/bin/python",
@@ -237,7 +232,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     # The dry-run artifact is one independently runnable command file per
     # dataset; individual jobs are background commands within that file.
     table_command = ablation
-    assert "--datasets sc" in table_command and "--tables tcpaug" in table_command
+    assert "--datasets sc" in table_command and "--tables main" in table_command
     assert "--adaptive-query" in table_command
 
     assert not (tmp_path / "runs").exists()
@@ -285,7 +280,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
         "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowdarkflow_"
-        "idle30p0_active120_udp1_dedup0_clean_support_query_val_v7_"
+        "idle30p0_active120_udp1_dedup0_clean_support_query_val_mamlref_v8_task32_steps10000_wd0_"
         "adaptivekq15_samples0/seed2026"
     )
     plus = [row for row in matrix["records"] if row["model"] == "NetMambaPlus"]
@@ -333,12 +328,12 @@ def test_dry_run_splits_every_table_and_isolates_reports(tmp_path):
         [sys.executable, str(launcher.ROOT / "scripts/run_experiments.py"), *argv],
         check=True, capture_output=True,
     )
-    base = {"main", "tcpaug", "vp", "vp_context"}
+    base = {"main", "tcpaug", "vp"}
     expected = {
         "cicdarknet": base,
         "tcub": base,
-        "safesurf2025": base | {"seqlen"},
-        "sc": base | {"component", "cost", "efficiency", "auxiliary"},
+        "safesurf2025": base,
+        "sc": {"main", "vp", "component", "cost", "efficiency", "auxiliary"},
     }
     reports = set()
     for dataset in launcher.DATASETS:
@@ -366,7 +361,7 @@ def test_dry_run_splits_every_table_and_isolates_reports(tmp_path):
             if active:
                 launched.add(table)
                 assert f'"$LOG_DIR/ablation_{table}.pid"' in text
-        assert represented == list(launcher.TABLES)
+        assert represented == [table for table in launcher.TABLES if table in expected[dataset]]
         assert launched == expected[dataset]
         assert sum(line.startswith("nohup env ") and " bash " in line for line in text.splitlines()) == len(launcher.COMPARISON_LAUNCHERS)
     assert not (tmp_path / "runs").exists()
@@ -460,13 +455,13 @@ def test_plan_covers_paper_experiment_families_and_auxiliary_controls():
     tables = {key[0] for key in cells}
     assert set(launcher.TABLES) <= tables
     assert sum(key[0] == "main" for key in cells) == 4 * 3 * 2
-    assert sum(key[0] == "vp_context" for key in cells) == 12
-    assert sum(key[0] == "seqlen" for key in cells) == 5
-    seqlen_runs = [
-        run for key, runs in cells.items() if key[0] == "seqlen" for run in runs
+    assert not any(key[0] in {"vp_context", "seqlen"} for key in cells)
+    tcpaug_runs = [
+        run for key, runs in cells.items() if key[0] == "tcpaug" for run in runs
     ]
-    assert {run.dataset for run in seqlen_runs} == {"safesurf2025"}
-    assert {run.t for run in seqlen_runs} == set(launcher.LENGTHS)
+    assert {run.dataset for run in tcpaug_runs} == {
+        "cicdarknet", "tcub", "safesurf2025"
+    }
     assert sum(key[0] == "efficiency" for key in cells) == 2
     assert sum(key[0] == "auxiliary" for key in cells) == 1 + 3 * 6
 
@@ -896,3 +891,123 @@ def test_main_shot_subset_and_total_auxiliary_budget():
     assert "--unlabeled_samples_per_episode=3" in flags
     assert "--max_prob_remove_unlabeled=0.7" in flags
     assert "--push_start=10000" in flags
+
+
+def test_efficiency_only_schedules_its_three_10shot_noaug_baselines():
+    args = launcher.parser().parse_args(
+        ["--tables", "efficiency", "--datasets", *launcher.DATASETS, "--dry-run"]
+    )
+    commands = list(launcher.comparison_commands(args, {}))
+    assert {model for _, model, _, _ in commands} == {"ProtoNet", "MAML", "MetaRockETC"}
+    assert {dataset for dataset, _, _, _ in commands} == {"sc"}
+    for _, _, env, _ in commands:
+        assert env["SHOTS"] == "10"
+        assert env["AUGS"] == "no_aug"
+
+    cells = launcher.plan(args)
+    assert {key[0] for key in cells} == {"efficiency"}
+    assert len(cells) == 2
+
+
+def test_tcpaug_only_does_not_launch_baselines_or_sc_runs():
+    args = launcher.parser().parse_args(
+        ["--tables", "tcpaug", "--datasets", "cicdarknet", "sc", "--dry-run"]
+    )
+    cells = launcher.plan(args)
+    assert {run.dataset for key, runs in cells.items() for run in runs} == {"cicdarknet"}
+    assert list(launcher.comparison_commands(args, {})) == []
+    assert launcher.comparison_models_for_tables(args) == ()
+
+
+def test_comparison_split_tags_match_method_launcher_layouts():
+    args = launcher.parser().parse_args(["--tables", "main", "--datasets", "sc"])
+    expected_suffixes = {
+        "MAML": "clean_support_query_val_mamlref_v8_task32_steps10000_wd0_adaptivekq15_samples0",
+        "ProtoNet": "clean_support_query_val_protonetref_v8_e200_ep500_task1_lr0p01_wd0p0005_mom0p9_ms120_160_g0p1_adaptivekq15_samples0",
+        "MetaRockETC": "clean_support_query_val_v7_adaptivekq15_samples0",
+        "LEXNet": "clean_support_query_val_v8_epoch_source_adaptivekq15_samples0",
+        "NetMamba": "heldout_val_v8_adaptivekq15_samples0",
+        "NetMambaPlus": "sizesigned_sizes_debiaszero_ip_port_seqdarkflow_v4_flow_disjoint_support_query_val_v9_bibyte10x160_adaptivekq15_samples0",
+    }
+    for model, suffix in expected_suffixes.items():
+        assert launcher.comparison_split_tag(args, model).endswith(suffix)
+
+
+def test_comparison_commands_preserve_configured_mamba_python_and_checkpoint_paths(monkeypatch):
+    monkeypatch.setenv("NETMAMBA_PYTHON", "/env/netmamba/bin/python")
+    monkeypatch.setenv("NETMAMBAPLUS_PYTHON", "/env/netmambaplus/bin/python")
+    monkeypatch.setenv("CHECKPOINT", "/models/pretrained-checkpoint.pth")
+    monkeypatch.setenv("NETMAMBA_ROOT", "/models/netmamba-source")
+    args = launcher.parser().parse_args(["--tables", "main", "--datasets", "sc"])
+    args.python = "/env/hypertor/bin/python"
+    envs = {
+        model: env
+        for _, model, env, _ in launcher.comparison_commands(args, {})
+    }
+    assert envs["NetMamba"]["NETMAMBA_PYTHON"] == "/env/netmamba/bin/python"
+    assert envs["NetMambaPlus"]["NETMAMBAPLUS_PYTHON"] == "/env/netmambaplus/bin/python"
+    assert envs["NetMamba"]["CHECKPOINT"] == "/models/pretrained-checkpoint.pth"
+    assert envs["NetMambaPlus"]["CHECKPOINT"] == "/models/pretrained-checkpoint.pth"
+    assert envs["NetMamba"]["NETMAMBA_ROOT"] == "/models/netmamba-source"
+    assert envs["NetMambaPlus"]["NETMAMBA_ROOT"] == "/models/netmamba-source"
+
+
+def test_model_specific_checkpoint_paths_take_precedence_over_shared_override(monkeypatch):
+    monkeypatch.setenv("CHECKPOINT", "/models/shared-checkpoint.pth")
+    monkeypatch.setenv("NETMAMBA_CHECKPOINT", "/models/netmamba-specific.pth")
+    monkeypatch.setenv("NETMAMBA_PLUS_CHECKPOINT", "/models/netmambaplus-specific.pth")
+    args = launcher.parser().parse_args(["--tables", "main", "--datasets", "sc"])
+    args.python = "/env/hypertor/bin/python"
+    envs = {
+        model: env
+        for _, model, env, _ in launcher.comparison_commands(args, {})
+    }
+    assert envs["NetMamba"]["CHECKPOINT"] == "/models/netmamba-specific.pth"
+    assert envs["NetMambaPlus"]["CHECKPOINT"] == "/models/netmambaplus-specific.pth"
+
+
+def test_quick_validation_keeps_original_training_budgets_and_existing_paths():
+    import re
+
+    script = launcher.ROOT / "scripts/quick_validate_comparisons.sh"
+    source = script.read_text(encoding="utf-8")
+    subprocess.run(["bash", "-n", str(script)], check=True)
+    for forbidden in (
+        "TRAIN_STEPS=2",
+        "EPOCHS=2",
+        "--train-steps 2",
+        "--eval-episodes 2",
+        "--ft-steps 2",
+        "--source-epochs 2",
+    ):
+        assert forbidden not in source
+    for variable in (
+        "HYPERTOR_PYTHON",
+        "NETMAMBA_PYTHON",
+        "NETMAMBAPLUS_PYTHON",
+        "CHECKPOINT",
+        "NETMAMBA_CHECKPOINT",
+        "NETMAMBA_PLUS_CHECKPOINT",
+    ):
+        assert not re.search(rf"(?m)^\s*(?:export\s+)?{variable}=", source)
+    assert "Original per-method training/evaluation budgets are unchanged" in source
+    assert 'RESULT_ROOT="$RESULT_ROOT/comparisons/$model"' in source
+
+
+def test_main_comparison_filters_augmentations_and_unavailable_netmamba_aug():
+    args = launcher.parser().parse_args(
+        [
+            "--tables", "main",
+            "--datasets", "sc",
+            "--comparison-shots", "5", "10",
+            "--main-augs", "aug",
+            "--comparison-models", "MAML", "NetMamba",
+        ]
+    )
+    commands = list(launcher.comparison_commands(args, {}))
+    assert [model for _, model, _, _ in commands] == ["MAML"]
+    assert commands[0][2]["SHOTS"] == "5 10"
+    assert commands[0][2]["AUGS"] == "aug"
+    cells = launcher.plan(args)
+    assert all(key[1].endswith("-SimAll") for key in cells)
+    assert len(cells) == 2
