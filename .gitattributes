@@ -4,3 +4,4 @@
 img-hypertor.detailed.png filter=lfs diff=lfs merge=lfs -text
 img-hypertor.png filter=lfs diff=lfs merge=lfs -text
 *.jpg filter=lfs diff=lfs merge=lfs -text
+*.exe filter=lfs diff=lfs merge=lfs -text

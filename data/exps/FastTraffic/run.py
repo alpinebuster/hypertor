@@ -52,7 +52,7 @@ def gen_train(dataset,ls,train_path):
 def main():
 
     # dataset path 
-    dataset = "/home/work/zzz/hypertor/data/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+    dataset = "../../_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
     embedding = 'random'
     model_name = 'FastTraffic' 
   
