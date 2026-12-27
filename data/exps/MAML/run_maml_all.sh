@@ -46,7 +46,7 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
 fi
 : "${SAMPLES_PER_LABEL:=0}"
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=0}"
+: "${INCLUDE_UDP:=1}"
 : "${PCAP_BACKEND:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${IDLE_TIMEOUT:=30}"

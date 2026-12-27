@@ -280,7 +280,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
         "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowdarkflow_"
-        "idle30p0_active120_udp0_dedup1_clean_support_query_val_mamlref_v11_hypertransformer_batch_bn_task32_steps10000_wd0_"
+        "idle30p0_active120_udp1_dedup1_clean_support_query_val_mamlref_v11_hypertransformer_batch_bn_task32_steps10000_wd0_"
         "adaptivekq15_samples0/seed2026"
     )
     plus = [row for row in matrix["records"] if row["model"] == "NetMambaPlus"]
@@ -414,7 +414,7 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     assert args.samples_per_label == 0
     assert args.adaptive_query is True
     assert args.pcap_backend == "darkflow"
-    assert args.include_udp is False and args.pcap_deduplicate is True
+    assert args.include_udp is True and args.pcap_deduplicate is True
     assert (args.idle_timeout, args.active_timeout, args.val_patience) == (30.0, 120, 20)
     assert args.train_fraction == 0.8
     assert args.val_fraction == 0.1
@@ -1022,5 +1022,5 @@ def test_comparison_and_supervised_launchers_default_to_tcp_and_deduplicate():
     paths.append(launcher.ROOT / "data" / "exps" / "supervised" / "run_supervised_all.sh")
     for path in paths:
         source = path.read_text()
-        assert ': "${INCLUDE_UDP:=0}"' in source
+        assert ': "${INCLUDE_UDP:=1}"' in source
         assert ': "${PCAP_DEDUPLICATE:=1}"' in source

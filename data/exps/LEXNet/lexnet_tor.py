@@ -1317,8 +1317,8 @@ def parser():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
+        default=True,
+        help="Include UDP packets in the shared IP-flow pool (default: true); ICMPv4/v6 are always included",
     )
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--nagle", action=argparse.BooleanOptionalAction, default=True)

@@ -47,6 +47,26 @@ def _udp():
     return b"\0" * 12 + b"\x08\x00" + ip + struct.pack("!HHHH", 12346, 53, 8, 0)
 
 
+def _icmp4(reverse=False):
+    src, dst = b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02"
+    if reverse:
+        src, dst = dst, src
+    ip = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, 28, 0, 0, 64, 1, 0, src, dst,
+    )
+    icmp = bytes((0 if reverse else 8, 0, 0, 0, 0, 1, 0, 1))
+    return b"\0" * 12 + b"\x08\x00" + ip + icmp
+
+
+def _icmp6(reverse=False):
+    src = bytes.fromhex("20010db8000000000000000000000001")
+    dst = bytes.fromhex("20010db8000000000000000000000002")
+    if reverse:
+        src, dst = dst, src
+    ip = struct.pack("!IHBB16s16s", 0x60000000, 8, 58, 64, src, dst)
+    icmp = bytes((129 if reverse else 128, 0, 0, 0, 0, 1, 0, 1))
+    return b"\0" * 12 + b"\x86\xdd" + ip + icmp
+
 def _frames():
     return [
         (0, _tcp(flags=2)),
@@ -213,7 +233,7 @@ def test_native_flow_cache_contract_without_compiler(tmp_path, monkeypatch):
         def __len__(self):
             return 54
 
-    module = SimpleNamespace(API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
+    module = SimpleNamespace(API_VERSION=pc.DARKFLOW_API_VERSION, FEATURE_NAMES=pc.FEATURE_NAMES,
                              FLOW_API_VERSION=pc.DARKFLOW_FLOW_API_VERSION, FlowReader=Reader)
     monkeypatch.setitem(sys.modules, "darkflow_native", module)
     class ScapyReader:
@@ -261,7 +281,7 @@ def test_native_flow_rejects_unsupported_options_and_incompatible_binding(monkey
     with pytest.raises(ValueError, match="whole nonnegative"):
         pc._raw_parse_options(dataclasses.replace(options, idle_timeout=0.5))
     monkeypatch.setitem(sys.modules, "darkflow_native", SimpleNamespace(
-        API_VERSION=1, FEATURE_NAMES=pc.FEATURE_NAMES,
+        API_VERSION=pc.DARKFLOW_API_VERSION, FEATURE_NAMES=pc.FEATURE_NAMES,
         FLOW_API_VERSION=pc.DARKFLOW_FLOW_API_VERSION + 1, FlowReader=object, FrameReader=object,
     ))
     with pytest.raises(RuntimeError, match="flow-level ABI"):
@@ -312,6 +332,33 @@ def test_real_native_flow_reader_and_cache(tmp_path, writer):
     reader = module.FrameReader(str(source))
     assert [r[0] for r in reader.read_selected([0, 2])] == [0, 2]
     assert [r[0] for r in reader.read_selected([4])] == [4]
+
+
+def test_native_flow_reader_includes_icmpv4_and_icmpv6(tmp_path):
+    _native_module()
+    module = pc._load_darkflow_flow_native()
+    source = _pcap(
+        tmp_path / "icmp.pcap",
+        frames=[
+            (0, _icmp4()),
+            (1_000, _icmp4(reverse=True)),
+            (2_000, _icmp6()),
+            (3_000, _icmp6(reverse=True)),
+        ],
+    )
+    reader = module.FlowReader(str(source))
+    flows, stats = _collect_native_flows(reader)
+    assert [(flow[0], flow[1], flow[2]) for flow in flows] == [
+        (0, 1, 2), (2, 58, 2)
+    ]
+    assert stats[:2] == (4, 4)
+    assert reader.protocol_packet_counts == (0, 0, 2, 2)
+    assert reader.pending_flow_counts == (0, 0)
+    for flow in flows:
+        matrix = _flow_matrix(flow)
+        np.testing.assert_array_equal(matrix[0], [1, -1])
+        np.testing.assert_array_equal(matrix[3], [0, 0])
+        np.testing.assert_array_equal(matrix[4:12], np.zeros((8, 2)))
 
 
 def test_real_native_flow_splits_and_signed_time(tmp_path):

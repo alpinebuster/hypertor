@@ -263,7 +263,7 @@ def test_stream_allows_median_shift_without_classification_change():
 
 
 def test_rolled_back_native_reader_uses_raw_capture_clock(tmp_path):
-    # FLOW_API_VERSION=2 from the uploaded source does not implement
+    # FLOW_API_VERSION=3 from the uploaded source does not implement
     # timestamp quarantine. Preserve its raw timestamps rather than asserting
     # a removed reader property or silently skipping the native integration.
     _native_module()

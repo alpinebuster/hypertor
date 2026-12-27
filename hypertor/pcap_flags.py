@@ -16,7 +16,7 @@ flags.DEFINE_bool(
 flags.DEFINE_integer(
     "pcap_packet_limit",
     256,
-    "Cache at most this many original packets per flow (TCP or UDP); >= target_seq_len.",
+    "Cache at most this many original packets per IP flow (TCP/UDP/ICMP); >= target_seq_len.",
 )
 flags.DEFINE_enum(
     "pcap_backend",
@@ -33,13 +33,13 @@ flags.DEFINE_enum(
 flags.DEFINE_float(
     "pcap_idle_timeout",
     30.0,
-    "TCP/UDP idle expiry in whole seconds (strict whole-second comparison; zero is not disabled).",
+    "TCP/UDP/ICMP idle expiry in whole seconds (strict whole-second comparison; zero is not disabled).",
 )
 flags.DEFINE_integer("pcap_active_timeout", 120, "Maximum flow age in seconds (strict expiry).")
 flags.DEFINE_bool(
     "include_udp",
-    False,
-    "Include UDP flows alongside TCP flows when parsing raw PCAP files (default: false).",
+    True,
+    "Include UDP flows alongside TCP; ICMPv4/v6 are always included (default: true).",
 )
 flags.DEFINE_string(
     "pcap_label_map",

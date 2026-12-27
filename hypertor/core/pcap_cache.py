@@ -1,4 +1,4 @@
-"""PCAP -> raw transport-flow cache -> configuration-specific `NumPy` cache.
+"""PCAP -> raw IP-flow cache -> configuration-specific `NumPy` cache.
 
 Training output: {global_label: normalized float32[N, 1, H, T]}.
 SQLite stores raw features; normalization is applied only to NPZ views.
@@ -39,12 +39,12 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 18
+RAW_CACHE_VERSION = 19
 VIEW_CACHE_VERSION = 22  # Signed length/elapsed-time/IAT model view.
-# Single flow contract: native DarkFlow bidirectional transport lifecycle.
+# Single flow contract: native DarkFlow bidirectional IP-flow lifecycle.
 DARKFLOW_IDLE_TIMEOUT = 30.0
 FLOW_MODE = "darkflow"
-DARKFLOW_FLOW_API_VERSION = 2
+DARKFLOW_FLOW_API_VERSION = 3
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
 TIMESTAMP_DAY_NS = 86_400_000_000_000
@@ -52,7 +52,7 @@ TIMESTAMP_OUTLIER_DAYS = 180
 TIMESTAMP_REFERENCE_PACKETS = 4096
 PARSER_BACKENDS = ("darkflow", "scapy")
 FALLBACK_BACKENDS = ("none", "scapy")
-DARKFLOW_API_VERSION = 1
+DARKFLOW_API_VERSION = 2
 UNLABELED_ID = -1
 CLASS_NAMES = (
     "Browsing",
@@ -194,7 +194,7 @@ class PcapOptions:
     fingerprint: str = "stat"  # "sha256" re-reads source bytes on every invocation
     sampling_seed: int = 2026
     unlabeled: bool = False
-    include_udp: bool = False
+    include_udp: bool = True
     flow_mode: str = dataclasses.field(default=FLOW_MODE, init=False)
     parser_backend: str = "darkflow"
     # DarkFlow remains primary. Scapy is used only for recognized DarkFlow
@@ -276,11 +276,12 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "idle_timeout": float(options.idle_timeout),
         "active_timeout": int(options.active_timeout),
         "include_udp": bool(options.include_udp),
+        "protocol_policy": "tcp-udp-icmp-v1",
         "flow_mode": options.flow_mode,
         "parser_backend": options.parser_backend,
         "expiration_check_interval": DARKFLOW_EXPIRATION_CHECK_INTERVAL,
-        "reopen_policy": "any-transport-after-export-v1",
-        "timeout_policy": "strict-whole-seconds-tcp-udp-v1",
+        "reopen_policy": "any-ip-flow-after-export-v2",
+        "timeout_policy": "strict-whole-seconds-tcp-udp-icmp-v2",
         "timestamp_policy": ("native-capture-clock-v1" if options.parser_backend == "darkflow"
                              else "stream-prefix-median-day-verified-packet-drop-v3"),
         "timestamp_reference_packets": TIMESTAMP_REFERENCE_PACKETS,
@@ -643,7 +644,7 @@ def _load_darkflow_native():
     return darkflow_native
 
 
-def _iter_packet_records(path, capture=None, *, include_udp=False,
+def _iter_packet_records(path, capture=None, *, include_udp=True,
                          parser_backend="scapy", with_native=False, progress_callback=None):
     if parser_backend != "scapy":
         raise ValueError("DarkFlow extraction must use FlowReader, not packet replay")
@@ -819,7 +820,7 @@ def _iter_scapy_packet_records(
     path: Path,
     capture: dict[str, Any] | None = None,
     *,
-    include_udp: bool = False,
+    include_udp: bool = True,
     with_native: bool = False,
     progress_callback=None,
 ) -> Iterator[PacketRecord | tuple[PacketRecord, Any]]:
@@ -858,7 +859,7 @@ def _iter_scapy_packet_records(
                     if next_sweep is None or clock >= next_sweep:
                         pending_sweep = clock if pending_sweep is None else max(pending_sweep, clock)
                         next_sweep = clock + DARKFLOW_EXPIRATION_CHECK_INTERVAL * 1_000_000_000
-                # Include all captured packets, even non-TCP/UDP traffic.
+                # Include all captured records, including non-IP traffic in capture statistics.
                 _update_capture_stats(capture, raw_ns, outlier=outlier)
                 if progress_callback is not None:
                     progress_callback(packet_count)
@@ -897,6 +898,11 @@ def _iter_scapy_packet_records(
                 if protocol == 6 and isinstance(transport, TCP):
                     flags, sequence, window = int(transport.flags), int(transport.seq), int(transport.window)
                 elif include_udp and protocol == 17 and isinstance(transport, UDP):
+                    flags = sequence = window = 0
+                elif protocol in (1, 58) and len(bytes(transport)) >= 4:
+                    # RustiFlow's shared PacketFeatures decoder admits ICMPv4
+                    # and ICMPv6 as flows. They have no transport ports or
+                    # TCP-only sequence/window fields.
                     flags = sequence = window = 0
                 else:
                     continue
@@ -941,8 +947,8 @@ def _iter_scapy_packet_records(
                     protocol=protocol,
                     src=str(ip.src),
                     dst=str(ip.dst),
-                    sport=int(transport.sport),
-                    dport=int(transport.dport),
+                    sport=int(getattr(transport, "sport", 0) or 0),
+                    dport=int(getattr(transport, "dport", 0) or 0),
                     # Darkflow's IPv4 PacketFeatures.length is the IP total_length.
                     # Do not include the Ethernet header as CICFlowMeter's len(packet) does.
                     length=packet_length,
@@ -989,17 +995,32 @@ def _flow_events(packets, options: PcapOptions, inventory=None):
         return ack is not None and ((ack - expected) & 0xffffffff) < 0x80000000
 
     for ordinal, (packet, native) in enumerate(packets):
-        if packet.protocol not in (6, 17) or (packet.protocol == 17 and not options.include_udp):
+        if (
+            packet.protocol not in (1, 6, 17, 58)
+            or (packet.protocol == 17 and not options.include_udp)
+        ):
             continue
+        protocol_name = {1: "icmp", 6: "tcp", 17: "udp", 58: "icmpv6"}[packet.protocol]
         if inventory is not None:
+            inventory["decoded_flow_packet_count"] = inventory.get("decoded_flow_packet_count", 0) + 1
+            # Keep the legacy key for consumers of older reports; it now
+            # counts every admitted IP flow protocol, including ICMP.
             inventory["decoded_transport_packet_count"] = inventory.get("decoded_transport_packet_count", 0) + 1
+            decoded_counts = inventory.setdefault("decoded_protocol_packet_counts", {})
+            decoded_counts[protocol_name] = decoded_counts.get(protocol_name, 0) + 1
         if packet.timestamp_outlier:
             # Before membership, direction, TCP state, packet limit or timeout
             # processing. The original capture ordinal is not renumbered.
             if inventory is not None:
+                inventory["timestamp_excluded_flow_packet_count"] = inventory.get(
+                    "timestamp_excluded_flow_packet_count", 0) + 1
                 inventory["timestamp_excluded_transport_packet_count"] = inventory.get(
                     "timestamp_excluded_transport_packet_count", 0) + 1
             continue
+        if inventory is not None:
+            inventory["accepted_flow_packet_count"] = inventory.get("accepted_flow_packet_count", 0) + 1
+            accepted_counts = inventory.setdefault("protocol_packet_counts", {})
+            accepted_counts[protocol_name] = accepted_counts.get(protocol_name, 0) + 1
         now = packet.time_ns // 1000 * 1000
         sweep = packet.sweep_ns
         if packet.ordinal is None and (next_check is None or now >= next_check):
@@ -1106,7 +1127,7 @@ def _native_flow_values(flow, packet_limit):
     n = min(full_n, packet_limit)
     index = np.frombuffer(ordinals, dtype="<u8")
     if (
-        full_n < 1 or fid < 0 or protocol not in (6, 17) or last < first
+        full_n < 1 or fid < 0 or protocol not in (1, 6, 17, 58) or last < first
         or len(data) != LEN_FEATURES * n * 8 or len(headers) != n
         or len(index) != min(full_n, max(packet_limit, 5))
         or index[0] != fid or np.any(index[1:] <= index[:-1])
@@ -1146,15 +1167,23 @@ def _extract_native_flows(connection, path, options, capture, progress):
             count += 1
         (capture["packet_count"], capture["accepted_packet_count"], capture["first_ns"],
          capture["last_ns"], capture["timestamp_regressions"], capture["max_backward_ns"]) = stats
-        # ABI 1 admits every decoded transport packet. Refuse a stale
+        # ABI 3 admits TCP, optional UDP, and ICMPv4/v6 packets. Refuse a stale
         # handshake-gated reader even if it advertises a compatible ABI.
         if getattr(reader, "discarded_continuation_packet_count", 0):
             raise DarkFlowUnavailableError("Incompatible DarkFlow lifecycle: discarded continuations")
+        capture["decoded_flow_packet_count"] = capture["accepted_packet_count"]
+        capture["accepted_flow_packet_count"] = capture["accepted_packet_count"]
         capture["decoded_transport_packet_count"] = capture["accepted_packet_count"]
         progress(capture["packet_count"], capture["accepted_packet_count"], count,
                  completed_packets=processed,
                  pending_flows=getattr(reader, "pending_flow_counts", None))
     connection.execute("DROP TABLE native_prefix_ordinals")
+    counts = getattr(reader, "protocol_packet_counts", None)
+    if counts is not None:
+        capture["protocol_packet_counts"] = dict(
+            zip(("tcp", "udp", "icmp", "icmpv6"), map(int, counts))
+        )
+        capture["decoded_protocol_packet_counts"] = dict(capture["protocol_packet_counts"])
     capture["timestamp_outlier_packet_count"] = int(getattr(reader, "timestamp_outlier_packet_count", 0))
     capture["_timestamp_quarantined_ids"] = set(getattr(reader, "timestamp_quarantined_flow_ids", ()))
     if processed != capture["accepted_packet_count"]:
@@ -1184,7 +1213,7 @@ def _extract_to_sqlite(
     *,
     progress_interval: float = 5.0,
 ) -> None:
-    """Stream decoded packets; persist each transport-flow prefix without retaining `Scapy` packets.
+    """Stream decoded packets; persist each IP-flow prefix without retaining `Scapy` packets.
 
     Both backends retain independent transport-flow generations; prefix
     truncation never changes a flow's lifetime or count.
@@ -1205,8 +1234,13 @@ def _extract_to_sqlite(
         "_last_seen_ns": None,
         "discarded_continuation_packet_count": 0,
         "decoded_transport_packet_count": 0,
+        "decoded_flow_packet_count": 0,
+        "accepted_flow_packet_count": 0,
+        "protocol_packet_counts": {},
+        "decoded_protocol_packet_counts": {},
         "timestamp_outlier_packet_count": 0,
         "timestamp_excluded_transport_packet_count": 0,
+        "timestamp_excluded_flow_packet_count": 0,
         "timestamp_invalid_packet_count": 0,
     }
     initial_stat = _stat(path)
@@ -1234,7 +1268,7 @@ def _extract_to_sqlite(
         capture_span = ((capture["last_ns"] - capture["first_ns"]) / 1e9
                         if capture["first_ns"] is not None else 0.0)
         LOG.info(
-            "[RAW BUILD PROGRESS] %s | packets=%d | transport=%d | "
+            "[RAW BUILD PROGRESS] %s | packets=%d | flow_packets=%d | "
             "completed_flows=%d | pending_packets=%d | discarded_continuations=%d | active/queued_flows=%s | "
             "capture_span_s=%.3f | elapsed=%.1fs | speed=%.0f pkt/s",
             path.name,
@@ -1351,7 +1385,7 @@ def _extract_to_sqlite(
                        timestamp_quarantined_packet_count=removed_packets)
         excluded = capture["timestamp_excluded_transport_packet_count"]
         if capture["timestamp_outlier_packet_count"]:
-            LOG.warning("[PCAP TIMESTAMP FILTER] %s | outlier_records=%d | invalid_timestamp_records=%d | excluded_transport_packets=%d | "
+            LOG.warning("[PCAP TIMESTAMP FILTER] %s | outlier_records=%d | invalid_timestamp_records=%d | excluded_flow_packets=%d | "
                         "quarantined_flows=%d | quarantined_flow_packets=%d | tolerance_days=%d",
                         path.name, capture["timestamp_outlier_packet_count"], capture["timestamp_invalid_packet_count"], excluded,
                         len(invalid_ids), removed_packets, TIMESTAMP_OUTLIER_DAYS)
@@ -1377,17 +1411,22 @@ def _extract_to_sqlite(
         discarded = capture["discarded_continuation_packet_count"]
         decoded = capture["decoded_transport_packet_count"]
         if decoded != processed + discarded + removed_packets + excluded or decoded > capture["packet_count"]:
-            raise RuntimeError("Transport admission inventory mismatch; no cache published")
+            raise RuntimeError("IP flow-protocol admission inventory mismatch; no cache published")
         capture.update(stored_packet_count=stored_packets, max_flow_packets=max_packets,
                        max_flow_duration_ns=max_duration_ns, prefix_capped_flows=capped)
         capture_span = ((capture["last_ns"] - capture["first_ns"]) / 1e9
                         if capture["first_ns"] is not None else 0.0)
         LOG.info("[RAW FLOW INVENTORY] %s | capture_span_s=%.3f | flows=%d | "
-                 "full_packets=%d | discarded_continuations=%d | timestamp_quarantined_flows=%d | "
-                 "timestamp_quarantined_packets=%d | decoded_transport=%d | stored_packets=%d | prefix_capped_flows=%d | "
-                 "max_flow_packets=%d | max_flow_duration_s=%.3f",
-                 path.name, capture_span, count, full_packets, discarded, len(invalid_ids), removed_packets, decoded, stored_packets, capped,
-                 max_packets, max_duration_ns / 1e9)
+                 "full_packets=%d | accepted_flow_packets=%d | discarded_continuations=%d | "
+                 "timestamp_quarantined_flows=%d | timestamp_quarantined_packets=%d | "
+                 "decoded_flow_packets=%d | protocols=%s | decoded_protocols=%s | "
+                 "stored_packets=%d | prefix_capped_flows=%d | max_flow_packets=%d | max_flow_duration_s=%.3f",
+                 path.name, capture_span, count, full_packets,
+                 capture.get("accepted_flow_packet_count", processed + removed_packets),
+                 discarded, len(invalid_ids), removed_packets, decoded,
+                 capture.get("protocol_packet_counts", {}),
+                 capture.get("decoded_protocol_packet_counts", {}),
+                 stored_packets, capped, max_packets, max_duration_ns / 1e9)
         capture["flow_count"] = count
         capture["accepted_packet_count"] = processed
         capture.pop("_last_seen_ns", None)
@@ -1411,7 +1450,7 @@ def _extract_to_sqlite(
         os.replace(name, output)
         elapsed = max(time.monotonic() - started_at, 1e-9)
         LOG.info(
-            "[RAW BUILD DONE] %s | packets=%d | transport=%d | flows=%d | "
+            "[RAW BUILD DONE] %s | packets=%d | flow_packets=%d | flows=%d | "
             "elapsed=%.1fs | speed=%.0f pkt/s",
             path.name,
             capture["packet_count"],
@@ -1559,7 +1598,7 @@ def _replay_selected_flows(
     # selected test flows. Report raw packet progress so long PCAPs do not look
     # stalled while the flow partitioner is working.
     total_packets = int(capture.get("packet_count", 0))
-    total_transport_packets = int(capture.get("accepted_packet_count", 0))
+    total_flow_packets = int(capture.get("accepted_packet_count", 0))
     total_bytes = path.stat().st_size
     progress_interval = max(1.0, float(progress_interval))
     started_at = time.monotonic()
@@ -1579,12 +1618,12 @@ def _replay_selected_flows(
 
     LOG.info(
         "[RAW REPLAY START] %s | selected_flows=%d/%d | "
-        "raw_packets=%d | transport_packets=%d | size=%.2f MiB | mode=%s",
+        "raw_packets=%d | flow_packets=%d | size=%.2f MiB | mode=%s",
         path.name,
         len(wanted),
         expected_count,
         total_packets,
-        total_transport_packets,
+        total_flow_packets,
         total_bytes / (1024 * 1024),
         options.flow_mode,
     )
@@ -1613,8 +1652,8 @@ def _replay_selected_flows(
             else 100.0
         )
         transport_pct = (
-            min(100.0, 100.0 * processed / total_transport_packets)
-            if total_transport_packets
+            min(100.0, 100.0 * processed / total_flow_packets)
+            if total_flow_packets
             else 100.0
         )
         flow_pct = (
@@ -1623,7 +1662,7 @@ def _replay_selected_flows(
         selected_pct = 100.0 * len(result) / len(wanted)
         LOG.info(
             "[RAW REPLAY PROGRESS] %s | packets=%d/%d (%.1f%%) | "
-            "transport=%d/%d (%.1f%%) | flows=%d/%d (%.1f%%) | "
+            "flow_packets=%d/%d (%.1f%%) | flows=%d/%d (%.1f%%) | "
             "selected=%d/%d (%.1f%%, active=%d) | elapsed=%s | "
             "speed=%.0f pkt/s | ETA=%s",
             path.name,
@@ -1631,7 +1670,7 @@ def _replay_selected_flows(
             total_packets,
             raw_pct,
             processed,
-            total_transport_packets,
+            total_flow_packets,
             transport_pct,
             count,
             expected_count,
@@ -2072,7 +2111,7 @@ def _dataset_statistics(
     duplicates,
     cache_key,
     *,
-    include_udp: bool = False,
+    include_udp: bool = True,
     flow_mode: str = FLOW_MODE,
     parser_backend: str = "darkflow",
     fallback_backend: str = "scapy",
@@ -2123,10 +2162,16 @@ def _dataset_statistics(
                 "prefix_stop_reason": capture.get("prefix_stop_reason"),
                 "complete_packet_count": int(capture.get("packet_count", 0)),
                 "transport_packet_count": int(capture.get("accepted_packet_count", 0)),
+                "flow_packet_count": int(capture.get("accepted_flow_packet_count", capture.get("accepted_packet_count", 0))),
                 "decoded_transport_packet_count": int(capture.get("decoded_transport_packet_count", 0)),
+                "decoded_flow_packet_count": int(capture.get("decoded_flow_packet_count", capture.get("accepted_packet_count", 0))),
+                "accepted_flow_packet_count": int(capture.get("accepted_flow_packet_count", capture.get("accepted_packet_count", 0))),
+                "protocol_packet_counts": capture.get("protocol_packet_counts", {}),
+                "decoded_protocol_packet_counts": capture.get("decoded_protocol_packet_counts", capture.get("protocol_packet_counts", {})),
                 "discarded_continuation_packet_count": int(capture.get("discarded_continuation_packet_count", 0)),
                 "timestamp_outlier_packet_count": int(capture.get("timestamp_outlier_packet_count", 0)),
                 "timestamp_excluded_transport_packet_count": int(capture.get("timestamp_excluded_transport_packet_count", 0)),
+                "timestamp_excluded_flow_packet_count": int(capture.get("timestamp_excluded_flow_packet_count", capture.get("timestamp_excluded_transport_packet_count", 0))),
                 "timestamp_invalid_packet_count": int(capture.get("timestamp_invalid_packet_count", 0)),
                 "timestamp_quarantined_flow_count": int(capture.get("timestamp_quarantined_flow_count", 0)),
                 "timestamp_quarantined_packet_count": int(capture.get("timestamp_quarantined_packet_count", 0)),
@@ -2219,7 +2264,8 @@ def _dataset_statistics(
         "truncated_tail_pcaps": truncated_tail_pcaps,
         "per_pcap_flows": per_pcap_flows,
         "per_pcap_timestamp_order": per_pcap_timestamp_order,
-        "transport_protocols": ["TCP", "UDP"] if include_udp else ["TCP"],
+        "flow_protocols": (["TCP", "UDP"] if include_udp else ["TCP"]) + ["ICMP", "ICMPv6"],
+        "transport_protocols": (["TCP", "UDP"] if include_udp else ["TCP"]) + ["ICMP", "ICMPv6"],
         "original_flows": sum(original.values()),
         "eligible_flows": sum(eligible.values()),
         "retained_flows": sum(retained.values()),

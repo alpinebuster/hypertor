@@ -29,17 +29,19 @@ replay uses Scapy directly; its model environment needs no binding.
 ## Shared flow lifecycle
 
 - One capture owns one independent flow table. A bidirectional key includes
-  IP version, transport protocol and both IP/port endpoints. IPv4/IPv6 and
-  TCP/UDP are supported; UDP is disabled by default and can be enabled with
-  `--include_udp=true` (HyperTor) or `--include-udp` (experiment adapters).
-  TCP and UDP cannot merge.
+  IP version, protocol and both IP/port endpoints. The binding admits TCP,
+  UDP, ICMPv4 and ICMPv6, matching the protocols decoded by RustiFlow's
+  shared `PacketFeatures`/`FlowTable`. UDP is enabled by default; disable it
+  explicitly with `--include_udp=false` (HyperTor) or `--no-include-udp`
+  (experiment adapters). ICMP has zero transport ports and remains isolated
+  by IP version, protocol and endpoint pair. Different protocols cannot merge.
 - Identity is the first capture record ordinal, local to its source-specific
-  raw SQLite file. The same five-tuple can produce several independent flows.
+  raw SQLite file. The same endpoint tuple can produce several independent flows.
   A SYN or SYN-ACK, even with a different sequence number, does not split a
   live tuple. RST or both FINs acknowledged closes the flow. After any export,
   the next packet of that tuple starts a new flow (including ACK/DATA/FIN/RST).
   No retired-tuple history or handshake admission gate is used.
-- HyperTor defaults to idle=30 and active=120 seconds for **both TCP and UDP**;
+- HyperTor defaults to idle=30 and active=120 seconds for **TCP, UDP and ICMP flows**;
   these are HyperTor experiment settings, not the standalone Rust defaults.
   DarkFlow compares elapsed whole seconds using integer truncation and strict
   `>` (idle=30 expires at 31 seconds, not at 30 seconds plus one microsecond).
@@ -51,7 +53,7 @@ replay uses Scapy directly; its model environment needs no binding.
   immediately before each update. End of capture exports remaining flows.
   Feature prefix truncation does not change membership, full packet count or
   observed flow duration.
-- Native flow ABI 2 uses raw capture timestamps; no timestamp-era filtering
+- Native flow ABI 3 uses raw capture timestamps; no timestamp-era filtering
   is added to DarkFlow. Scapy excludes only extreme-time records before flow
   membership and timeout processing. The existing reference is the median UTC
   day of the first 4096 records (valid timestamps only), with a ±180-day window
@@ -89,7 +91,7 @@ in HyperTor. A native tail-only truncation can preserve complete records.
 Raw cache publishing is atomic. Per-capture effective backend and failure
 reason are recorded in statistics and paired-view metadata.
 
-Raw schema version 18, view version 22 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
+Raw schema version 19, view version 22 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
 choices and their effective per-capture provenance enter cache identity.
 Byte and paired feature cache identities include the raw version and flow mode.
 Experiment directory names also include the new `flowdarkflow` tag. Re-extract and
@@ -110,7 +112,7 @@ flow extraction. The native cause histogram separates idle, active, reset/FIN an
 raw logs report total/accepted/rejected records. The legacy continuation-discard
 counter stays zero for the new contract. Scapy reports
 `timestamp_outlier_packet_count` (all flagged records),
-`timestamp_excluded_transport_packet_count` (decoded TCP/UDP records dropped
+`timestamp_excluded_transport_packet_count` (decoded TCP/UDP/ICMP records dropped
 before membership), and `timestamp_invalid_packet_count` (records with missing
 or invalid time that were never decoded/admitted). Legacy whole-flow quarantine
 counters are zero for Scapy. Healthy records of a flow remain eligible.
@@ -156,4 +158,4 @@ without the native compiler or GPU.
 
 ### Diagnosing low flow counts
 
-`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, or EOF. Each timeout exports one prefix-bearing flow instance; the next packet of that tuple can start another instance. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.
+`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, or EOF. Each timeout exports one prefix-bearing flow instance; the next packet of that tuple can start another instance. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, per-protocol TCP/UDP/ICMP counts, stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.

@@ -24,7 +24,7 @@ COMMON_ARGS=(
     --nosimulate_packet_duplication
     --simulation_seeds=2026,2026
     --simulation_samples_perclass=20
-    --include_udp=false
+    --include_udp=true
 )
 
 SELECTIONS=(

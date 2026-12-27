@@ -239,7 +239,7 @@ def test_adapter_backend_flags(relative):
     assert (defaults.idle_timeout, defaults.active_timeout) == (30.0, 120)
     if hasattr(defaults, "val_patience"):
         assert defaults.val_patience == 20
-    assert defaults.include_udp is False and defaults.deduplicate is True
+    assert defaults.include_udp is True and defaults.deduplicate is True
     if relative.startswith(("MAML/", "ProtoNet/", "MetaRockETC/")):
         assert defaults.simulation_views_per_flow == 2
     explicit = parser.parse_args(required + ([] if byte_only else ["--pcap-backend", "scapy"]) + ["--idle-timeout", "120", "--no-include-udp", "--deduplicate"])
@@ -265,7 +265,7 @@ def test_supervised_timeout_and_patience_defaults(relative, monkeypatch):
     monkeypatch.setattr(sys, "argv", [relative, *required])
     defaults = parse_args()
     assert (defaults.idle_timeout, defaults.active_timeout) == (30.0, 120)
-    assert defaults.include_udp is False and defaults.deduplicate is True
+    assert defaults.include_udp is True and defaults.deduplicate is True
     if model == "lexnet":
         assert (defaults.val_patience, defaults.val_min_patience_steps) == (20, 3000)
         assert defaults.val_every == 0 and defaults.val_passes == 10

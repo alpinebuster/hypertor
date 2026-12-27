@@ -51,10 +51,11 @@ echo "[DarkFlow] Building and installing Python binding..."
 "${PY[@]}" -c '
 import darkflow_native as d
 
-assert d.API_VERSION == 1, "Unexpected packet API version"
+assert d.API_VERSION == 2, "Unexpected packet API version"
 assert len(d.FEATURE_NAMES) == 15, "Unexpected feature count"
 
 print("[DarkFlow] Module:", d.__file__)
+assert d.FLOW_API_VERSION == 3, "Unexpected flow API version"
 print("[DarkFlow] Packet API:", d.API_VERSION)
 print("[DarkFlow] Flow API:", d.FLOW_API_VERSION)
 print("[DarkFlow] Features:", d.FEATURE_NAMES)

@@ -192,7 +192,7 @@ def _native_packet_part(packet):
         return "0" * HEX_CHARS_PER_PACKET
 
 
-def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=False, active_timeout=120):
+def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=True, active_timeout=120):
     """Standalone capture encoding uses the same per-PCAP cache and replay."""
     path = Path(path).resolve()
     options = pc.PcapOptions(idle_timeout=idle_timeout, active_timeout=active_timeout, include_udp=include_udp,
@@ -1376,8 +1376,8 @@ def parser():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
+        default=True,
+        help="Include UDP packets in the shared IP-flow pool (default: true); ICMPv4/v6 are always included",
     )
     p.add_argument("--packet-limit", type=int, default=256)
     p.add_argument("--idle-timeout", type=float, default=30.0)

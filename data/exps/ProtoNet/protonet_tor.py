@@ -828,8 +828,8 @@ def parser():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Include UDP packets in the shared HyperTor flow pool (default: false)",
+        default=True,
+        help="Include UDP packets in the shared IP-flow pool (default: true); ICMPv4/v6 are always included",
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
     p.add_argument("--split-seed", type=int, default=2026)

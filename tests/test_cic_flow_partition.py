@@ -1,5 +1,6 @@
 """Flow-boundary regression tests for the shared PCAP flow contract."""
 
+import dataclasses
 import json
 from decimal import Decimal
 
@@ -108,6 +109,40 @@ def test_active_timeout_and_tcp_only(tmp_path, monkeypatch):
     assert rows == [(19, 3600*NS, 6, 19), (1, 0, 6, 1)]
 
 
+def test_icmpv4_and_icmpv6_are_part_of_the_shared_flow_contract(tmp_path, monkeypatch):
+    packets = [
+        dataclasses.replace(pkt(0, protocol=1, flags=0), sport=0, dport=0),
+        dataclasses.replace(pkt(1, protocol=1, flags=0, reverse=True), sport=0, dport=0),
+        dataclasses.replace(pkt(2, protocol=58, version=6, flags=0), sport=0, dport=0),
+        dataclasses.replace(pkt(3, protocol=58, version=6, flags=0, reverse=True), sport=0, dport=0),
+    ]
+    db, rows, capture = extract(tmp_path, monkeypatch, packets)
+    assert rows == [(2, NS, 1, 2), (2, NS, 58, 2)]
+    assert capture["decoded_flow_packet_count"] == 4
+    assert capture["accepted_flow_packet_count"] == 4
+    assert capture["protocol_packet_counts"] == {"icmp": 2, "icmpv6": 2}
+    assert capture["decoded_protocol_packet_counts"] == {"icmp": 2, "icmpv6": 2}
+
+
+def test_scapy_decoder_extracts_icmpv4_and_icmpv6(tmp_path):
+    pytest.importorskip("scapy.all")
+    from scapy.all import Ether, IP, IPv6, ICMP, wrpcap
+    from scapy.layers.inet6 import ICMPv6EchoRequest
+
+    path = tmp_path / "icmp-scapy.pcap"
+    wrpcap(
+        str(path),
+        [
+            Ether() / IP(src="10.0.0.1", dst="10.0.0.2") / ICMP(type=8),
+            Ether() / IPv6(src="2001:db8::1", dst="2001:db8::2") / ICMPv6EchoRequest(),
+        ],
+    )
+    records = list(pc._iter_scapy_packet_records(path, include_udp=True))
+    assert [record.protocol for record in records] == [1, 58]
+    assert all((record.sport, record.dport, record.flags, record.window) == (0, 0, 0, 0)
+               for record in records)
+
+
 def test_capture_scope_with_identical_bytes(tmp_path, monkeypatch):
     sources = []
     for name in ("a.pcap", "b.pcap"):
@@ -120,7 +155,7 @@ def test_capture_scope_with_identical_bytes(tmp_path, monkeypatch):
             yield record
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
     options = pc.PcapOptions(parser_backend="scapy")
-    assert options.deduplicate and not options.include_udp
+    assert options.deduplicate and options.include_udp
     ready, skipped = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
     selected, counts = pc._select_flows(ready, 0, 1, 2026)
     assert not skipped and counts == {1: 2}
@@ -272,7 +307,7 @@ def test_syn_with_payload_and_delayed_syn_ack_not_new(tmp_path, monkeypatch):
 def test_default_idle_timeout_keeps_30_second_gap_and_expires_at_31(tmp_path, monkeypatch, protocol):
     options = pc.PcapOptions()
     assert (options.idle_timeout, options.active_timeout) == (30.0, 120)
-    assert not options.include_udp and options.deduplicate
+    assert options.include_udp and options.deduplicate
     packets = [pkt(t, protocol=protocol) for t in (0, 30, 60.999999, 91.999999)]
     _, rows, capture = extract(tmp_path, monkeypatch, packets, include_udp=(protocol == 17))
     assert rows == [(3, 60_999_999_000, protocol, 3), (1, 0, protocol, 1)]

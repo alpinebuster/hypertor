@@ -54,7 +54,7 @@ def parse_args():
     p.add_argument("--output-dir", required=True)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
         default="darkflow", help="DarkFlow PCAP extraction backend",

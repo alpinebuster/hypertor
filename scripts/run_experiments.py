@@ -2282,7 +2282,7 @@ def parser():
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--include-udp", action=argparse.BooleanOptionalAction, default=False
+        "--include-udp", action=argparse.BooleanOptionalAction, default=True
     )
     p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
     p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=True)
