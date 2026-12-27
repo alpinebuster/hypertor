@@ -34,12 +34,16 @@ def parse_args():
     p.add_argument("--output-dir", required=True)
     p.add_argument("--nb-classes", type=int, required=True)
     p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--seqlen", "--seq-len", dest="seqlen", type=int, default=20)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument(
         "--size-key", choices=("sizes", "signed_sizes"), default="signed_sizes"
     )
     p.add_argument("--device", default="cuda")
-    return p.parse_args()
+    args = p.parse_args()
+    if not 16 <= args.seqlen <= 1024:
+        p.error("--seqlen must be in [16, 1024]")
+    return args
 
 
 def serializable(result):
@@ -76,6 +80,7 @@ def main():
         data_metadata.get("byte_encoding") != BYTE_ENCODING
         or data_metadata.get("byte_length") != BYTE_LEN
         or data_metadata.get("byte_debias") not in ("zero_ip_port", "none")
+        or data_metadata.get("sequence_length") != args_cli.seqlen
     ):
         raise RuntimeError(
             "NetMamba+ supervised data does not use the native bidirectional "
@@ -101,7 +106,7 @@ def main():
     args.num_packet = BYTE_PACKET_NUM
     args.num_packet_byte = BYTES_PER_PACKET
     args.stride_size = 4
-    args.seq_len = 20
+    args.seq_len = args_cli.seqlen
     args.size_key = args_cli.size_key
     args.nb_classes = args_cli.nb_classes
     args.data_path = args_cli.data_dir

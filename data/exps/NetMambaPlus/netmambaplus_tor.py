@@ -17,12 +17,13 @@ from hypertor.core.episode_capacity import required_test_flows
 from hypertor.aug.tcp.netmambaplus import support_views
 
 
+DEFAULT_SEQLEN = 20
 BYTE_PACKET_NUM = 10
 HEADER_BYTES = 80
 PAYLOAD_BYTES = 80
 BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
-CACHE_SCHEMA = 12
+CACHE_SCHEMA = 13
 BYTE_ENCODING = {
     "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
     "flow_mode": "bi",
@@ -82,7 +83,7 @@ def validate_sequence_source(meta):
         raise ValueError("Invalid paired cache backend/sequence provenance")
 
 
-def load_data(path, pool="test"):
+def load_data(path, pool="test", expected_seqlen=DEFAULT_SEQLEN):
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"].item()))
         b, s, t, sa, ta, y, ids, protocols = (
@@ -170,22 +171,22 @@ def load_data(path, pool="test"):
         or sa.shape[1] != 0
         or meta.get("test_augmented_samples") != 0
         or meta.get("support_augmented_samples") != 0
-        or meta["seq_len"] != 20
-        or raw.shape != (m, 15, 20)
+        or meta["seq_len"] != expected_seqlen
+        or raw.shape != (m, 15, expected_seqlen)
         or raw.dtype != np.float64
         or not np.isfinite(raw).all()
         or not np.isin(raw[:, 0], [-1, 0, 1]).all()
         or not np.any(raw[:, 0] != 0, axis=1).all()
-        or headers.shape != (m, 20)
+        or headers.shape != (m, expected_seqlen)
         or headers.dtype != np.uint8
         or b.shape != (m, BYTE_LEN)
         or b.dtype != np.uint8
-        or s.shape != (m, 20)
-        or t.shape != (m, 20)
+        or s.shape != (m, expected_seqlen)
+        or t.shape != (m, expected_seqlen)
         or sa.ndim != 3
         or sa.shape[0] != m
         or sa.shape[1] != 0
-        or sa.shape[2] != 20
+        or sa.shape[2] != expected_seqlen
         or sa.shape != ta.shape
         or ids.shape != (m,)
         or protocols.shape != (m,)
@@ -272,6 +273,46 @@ def tensors(data, idx, labels, device, include_aug=False):
     return b, s, t, y, raw, size_key, tcp_mask
 
 
+def resize_fuse3_pos_embed(pos_embed, target_seq_len, num_byte_patches):
+    """Resize only the size/IAT position grids; preserve byte positions exactly."""
+    source_len = int(pos_embed.shape[1])
+    extra_len = int(num_byte_patches) + 3  # size CLS, IAT CLS, byte patches + byte CLS
+    sequence_tokens = source_len - extra_len
+    if sequence_tokens <= 0 or sequence_tokens % 2:
+        raise ValueError(
+            f"Cannot infer NetMamba+ source sequence length from pos_embed {tuple(pos_embed.shape)}"
+        )
+    source_seq_len = sequence_tokens // 2
+    if source_seq_len == int(target_seq_len):
+        return pos_embed
+
+    size_tokens = pos_embed[:, :source_seq_len]
+    size_cls = pos_embed[:, source_seq_len : source_seq_len + 1]
+    iat_start = source_seq_len + 1
+    iat_tokens = pos_embed[:, iat_start : iat_start + source_seq_len]
+    iat_cls = pos_embed[:, iat_start + source_seq_len : iat_start + source_seq_len + 1]
+    byte_tokens = pos_embed[:, iat_start + source_seq_len + 1 :]
+    if byte_tokens.shape[1] != int(num_byte_patches) + 1:
+        raise ValueError(
+            "NetMamba+ checkpoint positional embedding has an unexpected byte-token layout: "
+            f"{tuple(pos_embed.shape)} with {num_byte_patches} byte patches"
+        )
+
+    def interpolate(tokens):
+        return F.interpolate(
+            tokens.transpose(1, 2),
+            size=int(target_seq_len),
+            mode="linear",
+            align_corners=False,
+        ).transpose(1, 2)
+
+    resized = torch.cat(
+        [interpolate(size_tokens), size_cls, interpolate(iat_tokens), iat_cls, byte_tokens],
+        dim=1,
+    )
+    return resized
+
+
 def official_model(args, n, size_key, device):
     # Keep the CPU reference smoke test independent of the optional fused-Mamba
     # dependencies (timm, causal-conv1d, mamba-ssm).
@@ -292,7 +333,7 @@ def official_model(args, n, size_key, device):
         num_packet=BYTE_PACKET_NUM,
         num_packet_byte=BYTES_PER_PACKET,
         stride_size=4,
-        seq_len=20,
+        seq_len=args.seqlen,
         size_key=size_key,
     )
     model = get_model_classifier(cfg)
@@ -301,8 +342,12 @@ def official_model(args, n, size_key, device):
     )  # only load trusted official checkpoint
     if not isinstance(ck, dict) or "model" not in ck:
         raise ValueError("official checkpoint should contain model state dict")
-    state = ck["model"]
+    state = dict(ck["model"])
     expected = model.state_dict()
+    if "pos_embed" in state and state["pos_embed"].shape != expected["pos_embed"].shape:
+        state["pos_embed"] = resize_fuse3_pos_embed(
+            state["pos_embed"], args.seqlen, model.num_byte_patches
+        )
     encoder = {}
     # Decoder size distinguishes released unsigned vs signed pretraining even though encoder shapes match
     decoder = state.get("size_decoder_pred.weight")
@@ -636,6 +681,7 @@ def evaluate(data, args, model, groups, device):
         augmentation_protocol=("support_ft_sequence_views_clean_query" if args.tcp_aug
                                else "disabled_clean_support_clean_query_pretrained_checkpoint"),
         include_udp=bool(data["meta"].get("include_udp", False)),
+        seq_len=args.seqlen,
         pcap_flow_mode=data["meta"].get("pcap_flow_mode", "darkflow"),
         pcap_backend=data["meta"].get("pcap_backend", "unknown"),
         sequence_source=data["meta"].get("sequence_source", "unknown"),
@@ -730,6 +776,7 @@ def main():
     p.add_argument(
         "--dataset", default="sc", choices=["cicdarknet", "tcub", "safesurf2025", "sc"]
     )
+    p.add_argument("--seqlen", "--seq-len", dest="seqlen", type=int, default=DEFAULT_SEQLEN)
     p.add_argument("--cache")
     p.add_argument(
         "--validation-cache",
@@ -811,6 +858,8 @@ def main():
         help="CPU synthetic reference only, no real Mamba",
     )
     a = p.parse_args()
+    if not 16 <= a.seqlen <= 1024:
+        p.error("--seqlen must be in [16, 1024]")
     seed_all(a.seed)
     if (
         min(
@@ -849,23 +898,23 @@ def main():
         a.n_way = 7
         rng = np.random.default_rng(2)
         m = len(labels) * 5
-        raw = np.zeros((m, 15, 20), dtype=np.float64)
+        raw = np.zeros((m, 15, a.seqlen), dtype=np.float64)
         raw[:, 0] = 1
-        raw[:, 1] = rng.integers(80, 300, (m, 20))
-        raw[:, 2] = np.arange(20) * 1000
+        raw[:, 1] = rng.integers(80, 300, (m, a.seqlen))
+        raw[:, 2] = np.arange(a.seqlen) * 1000
         raw[:, 8] = 1
         from hypertor.aug.tcp.netmambaplus import native_sequence_from_raw
-        encoded = [native_sequence_from_raw(row, "sizes") for row in raw]
+        encoded = [native_sequence_from_raw(row, "sizes", seq_len=a.seqlen) for row in raw]
         data = {
             "raw_sequence": raw,
-            "tcp_headers": np.full((m, 20), 40, dtype=np.uint8),
+            "tcp_headers": np.full((m, a.seqlen), 40, dtype=np.uint8),
             "labels": np.repeat(labels, 5),
             "ids": np.asarray([f"synthetic:{i}" for i in range(m)]),
             "bytes": rng.integers(0, 256, (m, BYTE_LEN), dtype=np.uint8),
             "sizes": np.stack([row[0] for row in encoded]),
             "intervals": np.stack([row[1] for row in encoded]),
-            "aug_sizes": np.empty((m, 0, 20), dtype="f"),
-            "aug_intervals": np.empty((m, 0, 20), dtype="f"),
+            "aug_sizes": np.empty((m, 0, a.seqlen), dtype="f"),
+            "aug_intervals": np.empty((m, 0, a.seqlen), dtype="f"),
             "protocols": np.asarray([6] * m, dtype=np.uint8),
             "meta": {
                 "schema": CACHE_SCHEMA,
@@ -890,7 +939,7 @@ def main():
                     }
                 ],
                 "size_key": "sizes",
-                "seq_len": 20,
+                "seq_len": a.seqlen,
             },
         }
 
@@ -929,7 +978,7 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
 
-    data = load_data(a.cache)
+    data = load_data(a.cache, expected_seqlen=a.seqlen)
     if data["meta"]["dataset"] != a.dataset:
         raise ValueError("cache dataset does not match --dataset")
     if (
@@ -977,7 +1026,7 @@ def main():
             p.error(
                 "--validation-cache is required (or explicitly use --val-episodes 0)"
             )
-        val = load_data(a.validation_cache, pool="train")
+        val = load_data(a.validation_cache, pool="train", expected_seqlen=a.seqlen)
         if val["meta"]["split_manifest_sha256"] != data["meta"][
             "split_manifest_sha256"
         ] or set(val["ids"]) & set(data["ids"]):

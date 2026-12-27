@@ -4,6 +4,8 @@ import random
 from typing import Optional
 
 import numpy as np
+
+from hypertor.sequence_config import resolve_sequence_length
 from absl import flags
 
 from hypertor.sequence_time import chronological_sequence
@@ -110,7 +112,9 @@ def make_tcp_augmentation_config():
         simulate_packet_shift=FLAGS.simulate_packet_shift,
         simulate_packet_loss=FLAGS.simulate_packet_loss,
         simulate_packet_duplication=FLAGS.simulate_packet_duplication,
-        target_seq_len=FLAGS.tcpsim_target_seq_len,
+        target_seq_len=resolve_sequence_length(
+            FLAGS.seqlen, FLAGS.flows_shape, FLAGS.tcpsim_target_seq_len
+        ),
         drop_seq_len=FLAGS.drop_seq_len,
         num_newold_flows=FLAGS.newold_flows,
         simulation_seeds=_normalize_seed_range(FLAGS.simulation_seeds),

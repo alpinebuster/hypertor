@@ -54,7 +54,11 @@ fi
 : "${PCAP_BACKEND:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${AUG_SEED:=2000}"
-: "${PACKET_LIMIT:=256}"
+: "${SEQLEN:=20}"
+if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
+    echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+: "${PACKET_LIMIT:=$(( SEQLEN > 256 ? SEQLEN : 256 ))}"
 : "${IDLE_TIMEOUT:=30}"
 : "${ACTIVE_TIMEOUT:=120}"
 : "${RECURSIVE:=1}"
@@ -81,7 +85,7 @@ fi
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
     case "${arg%%=*}" in
-        --dataset|--cache|--checkpoint|--labels|--k-shot|--q-query|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout)
+        --dataset|--cache|--checkpoint|--labels|--k-shot|--q-query|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout|--seqlen|--seq-len)
             echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
@@ -97,6 +101,12 @@ prep_aug_args=()
     echo "AUG_VARIANTS must be 0: NetMamba+ few-shot Validation/Test caches are clean-only" >&2
     exit 2
 }
+if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
+    echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+if [[ ! "$PACKET_LIMIT" =~ ^[0-9]+$ || "$PACKET_LIMIT" -lt "$SEQLEN" || "$PACKET_LIMIT" -gt 1024 ]]; then
+    echo "PACKET_LIMIT must be between SEQLEN and 1024" >&2; exit 2
+fi
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2; fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
@@ -110,7 +120,7 @@ case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
 sequence_tag=""
 if [[ "$PCAP_BACKEND" == darkflow ]]; then sequence_tag="seqdarkflow_v4_"; fi
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_size${SIZE_KEY}_debias${DEBIAS}_${sequence_tag}flow_disjoint_support_query_val_v9_bibyte10x160"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_size${SIZE_KEY}_debias${DEBIAS}_${sequence_tag}flow_disjoint_support_query_val_v9_bibyte10x160_seqlen${SEQLEN}_packet${PACKET_LIMIT}"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -150,7 +160,7 @@ for dataset in $DATASETS; do
             --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
             --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
             --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
-            --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
+            --min-flow-packets "$MIN_FLOW_PACKETS" --seqlen "$SEQLEN" --packet-limit "$PACKET_LIMIT" \
             "${include_udp_args[@]}" \
             --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}" \
             --print-cache-path "${prep_extra[@]}")"
@@ -162,7 +172,7 @@ for dataset in $DATASETS; do
             --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
             --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
             --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
-            --min-flow-packets "$MIN_FLOW_PACKETS" --packet-limit "$PACKET_LIMIT" \
+            --min-flow-packets "$MIN_FLOW_PACKETS" --seqlen "$SEQLEN" --packet-limit "$PACKET_LIMIT" \
             "${include_udp_args[@]}" \
             --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}" \
             --pool train --print-cache-path "${prep_extra[@]}")"
@@ -178,7 +188,7 @@ for dataset in $DATASETS; do
                     --labels "$class_labels" \
                     --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
                     --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query "$Q_QUERY" \
-                    --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
+                    --seqlen "$SEQLEN" --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
                     --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 --device cuda:0 \
                     --output-dir "$output_dir" \
                     "${adaptive_args[@]}" "${ft_aug_args[@]}" "$@"

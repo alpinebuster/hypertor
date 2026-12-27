@@ -68,7 +68,8 @@ def parse_args():
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
-    p.add_argument("--packet-limit", type=int, default=256)
+    p.add_argument("--seqlen", "--seq-len", dest="seqlen", type=int, default=20)
+    p.add_argument("--packet-limit", type=int, default=None)
     p.add_argument("--min-flow-packets", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
@@ -156,6 +157,10 @@ def validate_sequence_source(metadata, args):
 
 def main():
     args = parse_args()
+    if args.packet_limit is None:
+        args.packet_limit = max(256, args.seqlen)
+    if not 16 <= args.seqlen <= 1024 or not args.seqlen <= args.packet_limit <= 1024:
+        raise ValueError("Require 16 <= seqlen <= packet_limit <= 1024")
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -208,6 +213,7 @@ def main():
         idle_timeout=args.idle_timeout,
         active_timeout=getattr(args, "active_timeout", 120),
         packet_limit=args.packet_limit,
+        seqlen=args.seqlen,
         min_flow_packets=args.min_flow_packets,
         samples_per_label=args.samples_per_label,
         pcap_sampling_seed=args.pcap_sampling_seed,
@@ -351,7 +357,7 @@ def main():
             "packet_inter_arrival_time_sequence",
         ],
         "size_key": args.size_key,
-        "sequence_length": 20,
+        "sequence_length": args.seqlen,
         "byte_length": BYTE_LEN,
         "byte_encoding": train_meta["byte_encoding"],
         "byte_debias": train_meta["byte_debias"],

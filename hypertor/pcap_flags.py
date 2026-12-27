@@ -2,6 +2,8 @@
 
 from absl import flags
 
+from hypertor.sequence_config import resolve_sequence_length
+
 FLAGS = flags.FLAGS
 
 if "data_pcap_dir" not in FLAGS:
@@ -15,8 +17,8 @@ flags.DEFINE_bool(
 )
 flags.DEFINE_integer(
     "pcap_packet_limit",
-    256,
-    "Cache at most this many original packets per flow; >= target_seq_len.",
+    0,
+    "Cache at most this many original packets per flow; 0 auto-selects max(256, seqlen). Explicit values must be >= seqlen.",
 )
 flags.DEFINE_enum(
     "pcap_backend",
@@ -78,9 +80,26 @@ flags.DEFINE_integer("pcap_split_seed", 2026, "Seed for the stratified original-
 
 
 def options() -> dict:
+    # Keep the raw per-flow prefix long enough for the selected model input.
+    # Zero means automatic; an explicitly undersized limit is a configuration
+    # error rather than silently truncating model inputs.
+    seqlen = resolve_sequence_length(
+        FLAGS.seqlen,
+        FLAGS.flows_shape,
+        FLAGS.tcpsim_target_seq_len,
+    )
+    packet_limit = int(FLAGS.pcap_packet_limit)
+    if packet_limit == 0:
+        packet_limit = max(256, seqlen)
+    if packet_limit < seqlen:
+        raise ValueError(
+            f"pcap_packet_limit={packet_limit} is smaller than seqlen={seqlen}"
+        )
+    if packet_limit > 1024:
+        raise ValueError("pcap_packet_limit must be <= 1024")
     return {
         "recursive": FLAGS.pcap_recursive,
-        "packet_limit": FLAGS.pcap_packet_limit,
+        "packet_limit": packet_limit,
         "idle_timeout": FLAGS.pcap_idle_timeout,
         "active_timeout": FLAGS.pcap_active_timeout,
         "parser_backend": FLAGS.pcap_backend,

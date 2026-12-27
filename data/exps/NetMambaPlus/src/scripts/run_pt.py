@@ -2,7 +2,18 @@ import os
 import subprocess
 
 BYTE_PACKET_NUM = 5
-SEQ_PACKET_NUM = 20
+def configured_seq_len():
+    raw = os.environ.get("SEQLEN", "20")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise SystemExit("SEQLEN must be an integer in 16..1024") from exc
+    if not 16 <= value <= 1024:
+        raise SystemExit("SEQLEN must be an integer in 16..1024")
+    return value
+
+
+SEQ_PACKET_NUM = configured_seq_len()
 STRIDE_LEN = 4
 HEADER_BYTE_NUM = 80
 PAYLOAD_BYTE_NUM = 240

@@ -1385,7 +1385,11 @@ def parser():
         query_batch_size=0,
         log_every=100,
     ).items():
-        p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
+        option = "--" + k.replace("_", "-")
+        if k == "drop_seq_len":
+            p.add_argument(option, "--min-flow-packets", dest=k, type=int, default=v)
+        else:
+            p.add_argument(option, type=int, default=v)
 
     p.add_argument(
         "--seqlen", "--seq-len", type=int, default=20,

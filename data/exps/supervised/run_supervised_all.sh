@@ -31,8 +31,13 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${PCAP_SAMPLING_SEED:=2026}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PACKET_LIMIT:=256}"
-: "${LEXNET_SEQLEN:=20}"
+: "${SEQLEN:=}"
+: "${LEXNET_SEQLEN:=${SEQLEN:-20}}"
+: "${NETMAMBAPLUS_SEQLEN:=${SEQLEN:-20}}"
 : "${LEXNET_PACKET_LIMIT:=$PACKET_LIMIT}"
+if [[ ! "$PACKET_LIMIT" =~ ^[0-9]+$ || "$PACKET_LIMIT" -lt 16 || "$PACKET_LIMIT" -gt 1024 ]]; then
+  echo "PACKET_LIMIT must be an integer in 16..1024" >&2; exit 2
+fi
 : "${LEXNET_MIN_FLOW_PACKETS:=16}"
 : "${IDLE_TIMEOUT:=30}"
 : "${ACTIVE_TIMEOUT:=120}"
@@ -75,6 +80,17 @@ init_experiment_logging "$0" "$@"
 want_method() {
   [[ " $METHODS " == *" $1 "* ]]
 }
+
+for pair in "LEXNET_SEQLEN:$LEXNET_SEQLEN" "NETMAMBAPLUS_SEQLEN:$NETMAMBAPLUS_SEQLEN"; do
+  name="${pair%%:*}"; value="${pair#*:}"
+  if [[ ! "$value" =~ ^[0-9]+$ || "$value" -lt 16 || "$value" -gt 1024 ]]; then
+    echo "$name must be an integer in 16..1024" >&2; exit 2
+  fi
+done
+if want_method netmambaplus && (( PACKET_LIMIT < NETMAMBAPLUS_SEQLEN )); then
+  echo "Raising PACKET_LIMIT=$PACKET_LIMIT to NETMAMBAPLUS_SEQLEN=$NETMAMBAPLUS_SEQLEN" >&2
+  PACKET_LIMIT="$NETMAMBAPLUS_SEQLEN"
+fi
 
 label_count() {
   local spec="$1" token lo hi count=0
@@ -340,7 +356,7 @@ for dataset in $DATASETS; do
   fi
 
   if want_method netmambaplus; then
-    plus_split_tag="${split_tag}_netmambaplus_bibyte10x160_v1"
+    plus_split_tag="${split_tag}_netmambaplus_bibyte10x160_seqlen${NETMAMBAPLUS_SEQLEN}_packet${PACKET_LIMIT}_v1"
     if [[ "$PCAP_BACKEND" == darkflow ]]; then plus_split_tag="${plus_split_tag}_seqdarkflow_v4"; fi
     data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$plus_split_tag"
     prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$plus_split_tag"
@@ -363,6 +379,7 @@ for dataset in $DATASETS; do
       --samples-per-label "$SAMPLES_PER_LABEL" \
       --min-flow-packets "$MIN_FLOW_PACKETS" \
       --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
+      --seqlen "$NETMAMBAPLUS_SEQLEN" \
       --packet-limit "$PACKET_LIMIT" \
       --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT" \
       --pcap-fallback-backend scapy \
@@ -383,7 +400,7 @@ for dataset in $DATASETS; do
         --num_packet 10 \
         --num_packet_byte 160 \
         --stride_size 4 \
-        --seq_len 20 \
+        --seq_len "$NETMAMBAPLUS_SEQLEN" \
         --size_key "$SIZE_KEY" \
         --nb_classes "$nb_classes" \
         --finetune "$NETMAMBAPLUS_CHECKPOINT" \
@@ -411,6 +428,7 @@ for dataset in $DATASETS; do
         --nb-classes "$nb_classes" \
         --batch-size "$NETMAMBAPLUS_BATCH_SIZE" \
         --size-key "$SIZE_KEY" \
+        --seqlen "$NETMAMBAPLUS_SEQLEN" \
         --device cuda
     done
   fi

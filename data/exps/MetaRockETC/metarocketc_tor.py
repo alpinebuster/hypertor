@@ -1191,7 +1191,7 @@ def parser():
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
-    p.add_argument("--packet-limit", type=int, default=256)
+    p.add_argument("--packet-limit", type=int, default=None)
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
@@ -1210,7 +1210,7 @@ def parser():
         default=2,
         help="Fixed MeTaRockETC input channels: signed packet size and packet IAT.",
     )
-    p.add_argument("--seq-len", type=int, default=40)
+    p.add_argument("--seq-len", "--seqlen", dest="seq_len", type=int, default=40)
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument("--tcp-aug", action="store_true")
@@ -1439,6 +1439,8 @@ class ReferenceModel(nn.Module):
 
 def main():
     args = parser().parse_args()
+    if args.packet_limit is None:
+        args.packet_limit = max(256, args.seq_len)
     if args.reference_smoke_test:
         smoke_test(args, reference=True)
         return
@@ -1451,13 +1453,13 @@ def main():
         raise ValueError("Test steps cannot exceed the number of learned inner steps")
     if (
         args.height != len(METAROCKETC_INPUT_FEATURE_NAMES)
-        or args.seq_len < 10
+        or not 16 <= args.seq_len <= 1024
         or args.num_features < 672
         or args.num_stages < 1
         or args.numba_threads < 1
     ):
         raise ValueError(
-            "Require H=2 (signed packet size and packet IAT), T >= 10, num_features >= 672, stages and threads >= 1"
+            "Require H=2 (signed packet size and packet IAT), 16 <= T <= 1024, num_features >= 672, stages and threads >= 1"
         )
     if args.first_order_steps < 0 or args.multi_step_loss_steps < 0:
         raise ValueError("Schedule steps cannot be negative")
@@ -1493,7 +1495,9 @@ def main():
         raise ValueError("--data-pcap-dir is required")
     if (
         args.packet_limit < args.seq_len
+        or args.packet_limit > 1024
         or args.drop_seq_len < 1
+        or args.drop_seq_len > args.seq_len
         or args.drop_seq_len > args.packet_limit
     ):
         raise ValueError("Invalid packet limit / sequence length configuration")

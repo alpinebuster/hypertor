@@ -66,6 +66,28 @@ flows to one of those pools, while each episode draws its class-wise K/Q
 samples from the relevant pool. It does not put validation or Test flows into
 gradient updates.
 
+## Packet sequence length
+
+Sequence-aware experiments accept packet sequence lengths from 16 through
+1024. The HyperTor trainer and cache builder accept `--seqlen`; its legacy
+`--flows_shape=3,T` and `--tcpsim_target_seq_len=T` remain supported and are
+resolved to the same width. `scripts/run_experiments.py` accepts `--seq-len`
+(or `--seqlen`) and defaults to 32. An explicitly supplied shared length is
+inherited by LEXNet unless `--lexnet-seqlen` overrides it; without a shared
+length, LEXNet keeps its original default of 20. The MAML, ProtoNet,
+MetaRockETC, and NetMamba+ launchers accept `SEQLEN`; LEXNet accepts `SEQLEN`
+(or `LEXNET_SEQLEN` in the supervised batch launcher).
+`PACKET_LIMIT` controls the raw per-flow prefix retained by the PCAP cache and
+must be at least the selected sequence length; launchers automatically raise
+the default when it is too small (most use `max(256, SEQLEN)`, while the
+standalone LEXNet launcher defaults to `SEQLEN`).
+
+The NetMamba byte-only baseline is an intentional exception: its released
+model consumes a fixed five-packet / 1600-byte representation, so a generic
+16..1024 packet sequence length would not change its actual model input.
+NetMamba+ keeps its fixed byte branch but supports a variable size/IAT sequence
+length, with pretrained positional embeddings resized for the selected length.
+
 ## TCP sequence augmentation budget
 
 For TCP sequence augmentation, `simulation_samples_perclass=0` means every

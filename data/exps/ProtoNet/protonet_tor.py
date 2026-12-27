@@ -821,7 +821,7 @@ def parser():
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fingerprint", choices=["stat", "sha256"], default="stat")
-    p.add_argument("--packet-limit", type=int, default=256)
+    p.add_argument("--packet-limit", type=int, default=None)
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
     p.add_argument("--pcap-sampling-seed", type=int, default=2026)
@@ -835,7 +835,7 @@ def parser():
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--shuffle-labels-seed", type=int, default=0)
     p.add_argument("--height", type=int, default=3)
-    p.add_argument("--seq-len", type=int, default=32)
+    p.add_argument("--seq-len", "--seqlen", dest="seq_len", type=int, default=32)
     p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument("--tcp-aug", action="store_true")
@@ -1013,6 +1013,8 @@ def smoke_test():
 
 def main():
     args = parser().parse_args()
+    if args.packet_limit is None:
+        args.packet_limit = max(256, args.seq_len)
     if args.smoke_test:
         smoke_test()
         return
@@ -1049,8 +1051,11 @@ def main():
         < 1
         or args.warmup < 0
         or args.drop_seq_len < 1
+        or not 16 <= args.seq_len <= 1024
+        or args.drop_seq_len > args.seq_len
         or args.drop_seq_len > args.packet_limit
         or args.packet_limit < args.seq_len
+        or args.packet_limit > 1024
     ):
         raise ValueError(
             "Invalid sizes, packet limits, sequence lengths, or step counts"

@@ -137,8 +137,14 @@ def str_to_arr_with_mask(string, max_len=50, pad_value=0.):
     return arr, pad_mask
 
 
+def _validate_seq_len(seq_len):
+    if not 16 <= int(seq_len) <= 1024:
+        raise ValueError("seq_len must be in [16, 1024]")
+
+
 def process_uni_flow_data(data: list,
                           num_packet, header_len, payload_len, seq_len):
+    _validate_seq_len(seq_len)
     idx2label = {}
     for idx, item in enumerate(data):
         byte_data, byte_pad_mask = string_list_to_arr_with_mask(item["data"], num_string=num_packet, 
@@ -163,6 +169,7 @@ def process_uni_flow_data(data: list,
 
 
 def process_bi_flow_data(data: list, num_packet, num_packet_byte, seq_len, size_key):
+    _validate_seq_len(seq_len)
     idx2label = {}
     for idx, item in enumerate(data):
         item["data"] = string_list_to_arr(item["data"], num_string=num_packet, string_len=num_packet_byte)

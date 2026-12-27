@@ -68,7 +68,7 @@ AUGMENTATION_FLAGS = {
 MAX_PROB_REMOVE_UNLABELED = 0.7
 US = (1, 2, 3, 4, 6, 9)
 SHOTS = (5, 10, 20)
-LENGTHS = (16, 32, 64, 128, 256)
+LENGTHS = (16, 32, 64, 128, 256, 512, 1024)
 EFFICIENCY_SHOT = 10
 EFFICIENCY_BASELINES = ("ProtoNet", "MAML", "MetaRockETC")
 MAIN_AUGS = ("no_aug", "aug")
@@ -443,6 +443,13 @@ def comparison_commands(args, cfg):
                     "ACTIVE_TIMEOUT": str(args.active_timeout),
                     "RECURSIVE": str(int(args.recursive)),
                 }
+                if model in ("MAML", "ProtoNet", "MetaRockETC", "NetMambaPlus"):
+                    env["SEQLEN"] = str(args.seq_len)
+                    env["PACKET_LIMIT"] = str(effective_packet_limit(args))
+                elif model == "NetMamba":
+                    # Native NetMamba consumes a fixed five-packet byte input;
+                    # keep its raw cache cap at the historical 256 packets.
+                    env["PACKET_LIMIT"] = "256"
                 flags = [
                     "--eval-episodes",
                     str(args.eval_episodes),
@@ -496,7 +503,8 @@ def comparison_commands(args, cfg):
                             HYPERTOR_PYTHON=hypertor_python,
                             NETMAMBAPLUS_PYTHON=netmambaplus_python,
                             NETMAMBA_PYTHON=netmambaplus_python,  # legacy alias
-                            PACKET_LIMIT="256",
+                            SEQLEN=str(args.seq_len),
+                            PACKET_LIMIT=str(effective_packet_limit(args)),
                         )
                     else:
                         netmamba_python = pyenv_python("netmamba")
@@ -518,9 +526,9 @@ def comparison_commands(args, cfg):
                     if model == "LEXNet":
                         env["LEXNET_ROOT"] = str(model_root)
                         env["MIN_FLOW_PACKETS"] = str(args.lexnet_min_flow_packets)
-                        env["SEQLEN"] = str(args.lexnet_seqlen)
+                        env["SEQLEN"] = str(effective_lexnet_seqlen(args))
                         env["PACKET_LIMIT"] = str(
-                            args.lexnet_packet_limit or args.lexnet_seqlen
+                            args.lexnet_packet_limit or effective_lexnet_seqlen(args)
                         )
                         flags += ["--data-seed", str(args.sampling_seed)]
                     else:
@@ -528,8 +536,6 @@ def comparison_commands(args, cfg):
                         flags += [
                             "--height",
                             str(baseline_height),
-                            "--seq-len",
-                            str(args.seq_len),
                             "--pcap-sampling-seed",
                             str(args.sampling_seed),
                         ]
@@ -598,11 +604,13 @@ def supervised_commands(args, cfg, dataset):
             "SAMPLES_PER_LABEL": str(args.samples_per_label),
             "PCAP_SAMPLING_SEED": str(args.sampling_seed),
             "MIN_FLOW_PACKETS": str(args.drop_seq_len),
-            "PACKET_LIMIT": "256",
+            "SEQLEN": str(args.seq_len),
+            "PACKET_LIMIT": "256" if method == "netmamba" else str(effective_packet_limit(args)),
+            "NETMAMBAPLUS_SEQLEN": str(args.seq_len),
             "LEXNET_MIN_FLOW_PACKETS": str(args.lexnet_min_flow_packets),
-            "LEXNET_SEQLEN": str(args.lexnet_seqlen),
+            "LEXNET_SEQLEN": str(effective_lexnet_seqlen(args)),
             "LEXNET_PACKET_LIMIT": str(
-                args.lexnet_packet_limit or args.lexnet_seqlen
+                args.lexnet_packet_limit or effective_lexnet_seqlen(args)
             ),
             "IDLE_TIMEOUT": str(args.idle_timeout),
             "ACTIVE_TIMEOUT": str(args.active_timeout),
@@ -664,6 +672,23 @@ def _tag_decimal(value):
     return str(value).replace(".", "p")
 
 
+def effective_packet_limit(args):
+    """Return the raw per-flow prefix cap for the selected model sequence."""
+    requested = getattr(args, "packet_limit", None)
+    value = max(256, int(args.seq_len)) if requested is None else int(requested)
+    if not int(args.seq_len) <= value <= 1024:
+        raise ValueError(
+            f"packet_limit must be between seq_len ({args.seq_len}) and 1024"
+        )
+    return value
+
+
+def effective_lexnet_seqlen(args):
+    """LEXNet keeps its paper default (20) unless a shared or local length is set."""
+    value = getattr(args, "lexnet_seqlen", None)
+    return 20 if value is None else int(value)
+
+
 def _launcher_setting(name, default):
     """Mirror a launcher default while honoring an explicitly exported value."""
     return os.environ.get(name, str(default))
@@ -674,8 +699,20 @@ def comparison_split_tag(args, model):
     train = _tag_decimal(args.train_fraction)
     idle = _tag_decimal(args.idle_timeout)
     backend = "scapy" if model == "NetMamba" else args.pcap_backend
-    prefix = (
-        f"samples{args.samples_per_label}_train{train}_split{args.split_seed}"
+    if model == "MetaRockETC":
+        prefix = (
+            f"samples{args.samples_per_label}_train{train}"
+            f"_val{_tag_decimal(args.val_fraction)}_split{args.split_seed}"
+        )
+    else:
+        prefix = f"samples{args.samples_per_label}_train{train}_split{args.split_seed}"
+    if model == "LEXNet":
+        lex_packet_limit = args.lexnet_packet_limit or effective_lexnet_seqlen(args)
+        prefix += (
+            f"_seqlen{effective_lexnet_seqlen(args)}_minflow{args.lexnet_min_flow_packets}"
+            f"_packet{lex_packet_limit}"
+        )
+    prefix += (
         f"_backend{backend}_flowdarkflow_idle{idle}_active{args.active_timeout}"
         f"_udp{int(args.include_udp)}_dedup{int(args.pcap_deduplicate)}_"
     )
@@ -686,6 +723,7 @@ def comparison_split_tag(args, model):
             f"_task{_launcher_setting('TASK_NUM', 32)}"
             f"_steps{_launcher_setting('TRAIN_STEPS', 10000)}"
             f"_wd{_tag_decimal(_launcher_setting('WEIGHT_DECAY', 0))}"
+            f"_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
         )
     elif model == "ProtoNet":
         milestones = _launcher_setting("SCHEDULER_MILESTONES", "120 160").replace(" ", "_")
@@ -699,9 +737,10 @@ def comparison_split_tag(args, model):
             f"_mom{_tag_decimal(_launcher_setting('MOMENTUM', 0.9))}"
             f"_ms{milestones}"
             f"_g{_tag_decimal(_launcher_setting('SCHEDULER_GAMMA', 0.1))}"
+            f"_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
         )
     elif model == "MetaRockETC":
-        suffix = "clean_support_query_val_v7"
+        suffix = f"clean_support_query_val_v8_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
     elif model == "LEXNet":
         suffix = "clean_support_query_val_v8_epoch_source"
     elif model == "NetMamba":
@@ -712,6 +751,7 @@ def comparison_split_tag(args, model):
             f"size{_launcher_setting('SIZE_KEY', 'signed_sizes')}"
             f"_debias{_launcher_setting('DEBIAS', 'zero_ip_port')}_"
             f"{sequence_tag}flow_disjoint_support_query_val_v9_bibyte10x160"
+            f"_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
         )
     else:
         raise ValueError(f"Unknown comparison model: {model}")
@@ -1631,6 +1671,9 @@ def base_flags(args, config, run):
         aux_train = ""
     label_ids = parse_label_spec(labels)
     n = args.n_way if args.n_way is not None else len(label_ids)
+    raw_packet_limit = max(effective_packet_limit(args), run.t)
+    if raw_packet_limit > 1024:
+        raise ValueError(f"run sequence length {run.t} exceeds packet limit cap 1024")
     if not 2 <= n <= len(label_ids):
         raise ValueError(
             f"{run.dataset} has {len(label_ids)} selected classes "
@@ -1650,6 +1693,7 @@ def base_flags(args, config, run):
         f"--samples_transformer={n * run.k + run.u}",
         f"--samples_cnn={n * args.q}",
         f"--eval_batch_size={n * args.q}",
+        f"--seqlen={run.t}",
         f"--flows_shape={args.height},{run.t}",
         f"--shared_input_dim={args.height}",
         f"--tcpsim_target_seq_len={run.t}",
@@ -1661,7 +1705,7 @@ def base_flags(args, config, run):
         "--pcap_fallback_backend=scapy",
         f"--pcap_idle_timeout={args.idle_timeout}",
         f"--pcap_active_timeout={args.active_timeout}",
-        "--pcap_packet_limit=256",
+        f"--pcap_packet_limit={raw_packet_limit}",
         boolean("pcap_deduplicate", args.pcap_deduplicate),
         "--pcap_strict_labels=true",
         boolean("pcap_recursive", args.recursive),
@@ -2239,7 +2283,8 @@ def parser():
         default=3,
         help="HyperTor feature height (fixed at 3: direction, length, elapsed time).",
     )
-    p.add_argument("--seq-len", type=int, default=32)
+    p.add_argument("--seq-len", "--seqlen", dest="seq_len", type=int, default=32)
+    p.add_argument("--packet-limit", type=int, default=None, help="Raw packets retained per flow; defaults to max(256, --seq-len).")
     p.add_argument("--full-aug", choices=AUGS[1:], default="SimAll")
     p.add_argument("--full-u", type=int, choices=US, default=3)
     p.add_argument("--train-steps", type=int, default=60000)
@@ -2264,8 +2309,8 @@ def parser():
         help="Minimum real packets per LEXNet flow (16..--lexnet-seqlen)",
     )
     p.add_argument(
-        "--lexnet-seqlen", type=int, default=20,
-        help="LEXNet packet sequence length (16..1024); independent of other baselines' --seq-len",
+        "--lexnet-seqlen", "--lexnet-seq-len", dest="lexnet_seqlen", type=int, default=None,
+        help="LEXNet packet sequence length (16..1024); defaults to an explicitly supplied --seq-len, otherwise 20",
     )
     p.add_argument(
         "--lexnet-packet-limit", type=int, default=None,
@@ -2321,7 +2366,22 @@ def parser():
 
 def main():
     p = parser()
-    args = p.parse_args()
+    argv = sys.argv[1:]
+    args = p.parse_args(argv)
+    shared_seq_len_was_set = any(
+        token in ("--seq-len", "--seqlen")
+        or token.startswith("--seq-len=")
+        or token.startswith("--seqlen=")
+        for token in argv
+    )
+    if args.lexnet_seqlen is None and shared_seq_len_was_set:
+        args.lexnet_seqlen = args.seq_len
+    if args.lexnet_seqlen is None:
+        args.lexnet_seqlen = 20
+    try:
+        args.packet_limit = effective_packet_limit(args)
+    except ValueError as exc:
+        p.error(str(exc))
     if args.gpu is not None and args.gpu != "-1" and not valid_gpu_id(args.gpu):
         p.error("Use a single CUDA index, GPU/MIG UUID or -1")
     if args.gpu == "-1" and args.gpus:
@@ -2353,11 +2413,12 @@ def main():
         or min(args.val_every, args.val_episodes, args.val_patience) < 1
         or not 0 < args.train_fraction < 1
         or not 0 <= args.val_fraction < 1
-        or not 2 <= args.seq_len <= 256
-        or not 2 <= args.drop_seq_len <= 256
-        or not 16 <= args.lexnet_min_flow_packets <= args.lexnet_seqlen
-        or not 16 <= args.lexnet_seqlen <= 1024
-        or not args.lexnet_seqlen <= (args.lexnet_packet_limit or args.lexnet_seqlen) <= 1024
+        or not 16 <= args.seq_len <= 1024
+        or not 2 <= args.drop_seq_len <= args.seq_len
+        or not args.seq_len <= args.packet_limit <= 1024
+        or not 16 <= args.lexnet_min_flow_packets <= effective_lexnet_seqlen(args)
+        or not 16 <= effective_lexnet_seqlen(args) <= 1024
+        or not effective_lexnet_seqlen(args) <= (args.lexnet_packet_limit or effective_lexnet_seqlen(args)) <= 1024
         or (args.n_way is not None and args.n_way < 2)
         or args.samples_per_label < 0
         or args.simulation_samples < 0

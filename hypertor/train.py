@@ -37,6 +37,7 @@ from hypertor.core.episode_capacity import (
     verify_pool_counts,
 )
 from hypertor.core.pcap_cache import HYPERTOR_FEATURE_NAMES, load_pcap_dataset
+from hypertor.sequence_config import resolve_sequence_length
 
 FLAGS = flags.FLAGS
 
@@ -91,6 +92,9 @@ def make_optimizer_config():
 def _common_model_config():
     """Returns common ModelConfig parameters with HyperTor's fixed feature view."""
     flows_shape = util.normalize_absl_list(FLAGS.flows_shape)
+    flows_shape = (flows_shape[0], resolve_sequence_length(
+        FLAGS.seqlen, FLAGS.flows_shape, FLAGS.tcpsim_target_seq_len
+    ))
     if flows_shape[0] != len(HYPERTOR_FEATURE_NAMES):
         raise ValueError(
             "HyperTor must use exactly these three input features: "

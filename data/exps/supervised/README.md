@@ -91,13 +91,22 @@ The preparation scripts retain the model-specific native inputs:
   `pkt_len_seq`; its MinMax scalers are fit on Train only.
 - NetMamba: the official 5-packet, 1600-byte representation; each row is saved
   as a 40×40 grayscale PNG for the official `ImageFolder` loader.
-- NetMamba+: the official 5×320-byte input plus 20-step signed-size and IAT
-  sequences from DarkFlow's native direction, packet length and elapsed time
-  features, written in the JSON format expected by its native loader. Byte
-  encoding stays unchanged; packet ordinals keep bytes and sequences aligned.
+- NetMamba+: the official fixed 10×160-byte input plus configurable signed-size
+  and IAT sequences (default 20, range 16..1024) from DarkFlow's native
+  direction, packet length and elapsed-time features, written in the JSON
+  format expected by its native loader. Byte encoding stays unchanged; packet
+  ordinals keep bytes and sequences aligned.
   The HyperTor NPZ cache stores shifted sizes and encoded IATs; the preparation
   script reverses those transforms before serialization because the native
   JSON loader applies them itself.
+
+For sequence-aware methods, set `SEQLEN` to share one length across LEXNet and
+NetMamba+; method-specific overrides are `LEXNET_SEQLEN` and
+`NETMAMBAPLUS_SEQLEN`. The accepted range is 16..1024. `PACKET_LIMIT` is the
+raw per-flow prefix retained by the cache and is automatically raised to at
+least the selected sequence length (up to 1024). The NetMamba byte-only
+baseline is intentionally fixed to its released five-packet/1600-byte input;
+its raw `PACKET_LIMIT` does not change the model's input length.
 
 No TCP augmentation is enabled in this baseline, so the comparison starts from
 clean inputs for all three methods.

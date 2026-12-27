@@ -124,8 +124,9 @@ def main(args):
                 print(f"Removing key {k} from pretrained checkpoint")
                 del checkpoint_model[k]
 
-        # interpolate position embedding
-        # interpolate_pos_embed(model, checkpoint_model)
+        # Resize only the variable-length size/IAT positional groups when the
+        # requested --seq_len differs from the released pretraining length.
+        interpolate_pos_embed(model, checkpoint_model)
 
         # load pre-trained model
         msg = model.load_state_dict(checkpoint_model, strict=False)
@@ -253,6 +254,8 @@ def main(args):
 
 if __name__ == '__main__':
     args = get_args_parser().parse_args()
+    if not 16 <= args.seq_len <= 1024:
+        raise SystemExit("--seq_len must be in [16, 1024]")
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     main(args)

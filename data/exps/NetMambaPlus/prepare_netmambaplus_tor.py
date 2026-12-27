@@ -19,7 +19,6 @@ from hypertor.aug.tcp.netmambaplus import native_sequence_from_raw
 from hypertor.core.episode_capacity import rebalance_split_counts
 
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
-L = 20
 BYTE_PACKET_NUM = 10
 HEADER_BYTES = 80
 PAYLOAD_BYTES = 80
@@ -35,7 +34,7 @@ BYTE_ENCODING = {
     "byte_length": BYTE_LEN,
     "merge_packet_bytes": True,
 }
-CACHE_SCHEMA = 12
+CACHE_SCHEMA = 13
 NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_dir_seq",
     "pkt_len_seq",
@@ -245,8 +244,8 @@ def read_valid_cache(path, key, manifest, args, signature=None):
             ):
                 return False
             raw, headers = z["raw_sequence"], z["tcp_headers"]
-            if (raw.shape != (m, pc.LEN_FEATURES, L) or raw.dtype != np.float64
-                or not np.isfinite(raw).all() or headers.shape != (m, L)
+            if (raw.shape != (m, pc.LEN_FEATURES, args.seqlen) or raw.dtype != np.float64
+                or not np.isfinite(raw).all() or headers.shape != (m, args.seqlen)
                 or headers.dtype != np.uint8 or not np.isin(raw[:, 0], [-1, 0, 1]).all()
                 or not np.any(raw[:, 0] != 0, axis=1).all()):
                 return False
@@ -257,10 +256,10 @@ def read_valid_cache(path, key, manifest, args, signature=None):
 
             lim = 3000 if args.size_key == "signed_sizes" else 1500
             for name, shape, lower, upper in (
-                ("sizes", (m, L), 0, lim),
-                ("intervals", (m, L), 0.5, 1),
-                ("aug_sizes", (m, 0, L), 0, lim),
-                ("aug_intervals", (m, 0, L), 0.5, 1),
+                ("sizes", (m, args.seqlen), 0, lim),
+                ("intervals", (m, args.seqlen), 0.5, 1),
+                ("aug_sizes", (m, 0, args.seqlen), 0, lim),
+                ("aug_intervals", (m, 0, args.seqlen), 0.5, 1),
             ):
                 a = z[name]
                 if (
@@ -409,7 +408,7 @@ def prepare(args):
             "flow_mode": "bi",
             "size_key": args.size_key,
             "debias": canonical_debias(args.debias),
-            "seq_len": L,
+            "seq_len": int(args.seqlen),
             "byte_length": BYTE_LEN,
             "byte_encoding": BYTE_ENCODING,
             "byte_backend": "scapy",
@@ -459,21 +458,21 @@ def prepare(args):
         for c, refs in sorted(active.items()):
             for db, identity, _ in refs:
                 b, raw, protocol = paired[Path(db)][int(identity)]
-                raw_prefix = pc._fit(raw, L)
-                s, t = native_sequence_from_raw(raw_prefix, args.size_key)
+                raw_prefix = pc._fit(raw, args.seqlen)
+                s, t = native_sequence_from_raw(raw_prefix, args.size_key, seq_len=args.seqlen)
                 raw_sequences.append(raw_prefix)
                 headers = pc._load_tcp_headers(Path(db), int(identity))
                 if len(headers) != raw.shape[1]:
                     raise ValueError("Raw sequence and TCP headers are not aligned")
-                padded_headers = np.zeros(L, dtype=np.uint8)
-                padded_headers[:min(L, len(headers))] = headers[:L]
+                padded_headers = np.zeros(args.seqlen, dtype=np.uint8)
+                padded_headers[:min(args.seqlen, len(headers))] = headers[:args.seqlen]
                 tcp_headers.append(padded_headers)
                 bs.append(b)
                 ss.append(s)
                 ts.append(t)
                 protocols.append(protocol)
-                avs.append(np.empty((0, L), dtype=np.float32))
-                avt.append(np.empty((0, L), dtype=np.float32))
+                avs.append(np.empty((0, args.seqlen), dtype=np.float32))
+                avt.append(np.empty((0, args.seqlen), dtype=np.float32))
         if pc._inventory(root, options) != records:
             raise RuntimeError("PCAP inventory changed during paired cache build")
 
@@ -498,7 +497,7 @@ def prepare(args):
             "test_flow_counts": {str(c): len(r) for c, r in te.items()},
             "eligible_flow_counts": {str(c): int(n) for c, n in candidates.items()},
             "duplicate_pcap_files": len(duplicates),
-            "seq_len": L,
+            "seq_len": int(args.seqlen),
             "size_key": args.size_key,
             "input_features": signature["input_features"],
             "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
@@ -635,7 +634,8 @@ def main():
     )
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
-    p.add_argument("--packet-limit", type=int, default=256)
+    p.add_argument("--seqlen", "--seq-len", dest="seqlen", type=int, default=20)
+    p.add_argument("--packet-limit", type=int, default=None)
     p.add_argument(
         "--min-flow-packets",
         "--min-packets",
@@ -692,6 +692,8 @@ def main():
     p.add_argument("--max-rtt", type=float, default=0.011)
     p.add_argument("--mss", type=int, default=1460)
     a = p.parse_args()
+    if a.packet_limit is None:
+        a.packet_limit = max(256, a.seqlen)
     a.debias = canonical_debias(a.debias)
     if a.aug_variants != 0:
         p.error(
@@ -707,7 +709,9 @@ def main():
         )
         < 0
         or min(a.k_shot, a.q_query) < 1
-        or a.packet_limit < L
+        or not 16 <= a.seqlen <= 1024
+        or a.packet_limit < a.seqlen
+        or a.packet_limit > 1024
         or not 2 <= a.min_flow_packets <= a.packet_limit
         or not np.isfinite(a.idle_timeout)
         or a.idle_timeout < 0

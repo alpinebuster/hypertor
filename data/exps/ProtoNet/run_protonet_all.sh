@@ -24,6 +24,11 @@ SCRIPT="$HERE/protonet_tor.py"
 : "${PYTHON:=python}"
 : "${TRAIN_FRACTION:=0.8}"
 : "${Q_QUERY:=15}"
+: "${SEQLEN:=32}"
+if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
+  echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+: "${PACKET_LIMIT:=$(( SEQLEN > 256 ? SEQLEN : 256 ))}"
 : "${EPOCHS:=200}"
 : "${EPISODES_PER_EPOCH:=500}"
 : "${TASK_NUM:=1}"
@@ -69,7 +74,7 @@ init_experiment_logging "$0" "$@"
 # Keep the experiment grid and data split controlled by environment variables
 for arg in "$@"; do
   case "${arg%%=*}" in
-    --dataset|--samples-per-label|--k-shot|--q-query|--tcp-aug|--seed|--train-labels|--test-labels|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout)
+    --dataset|--samples-per-label|--k-shot|--q-query|--tcp-aug|--seed|--train-labels|--test-labels|--output-dir|--data-pcap-dir|--cache-dir|--train-fraction|--split-seed|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout|--seq-len|--seqlen|--packet-limit)
       echo "Use batch environment variables instead of $arg" >&2
       exit 2
       ;;
@@ -80,6 +85,12 @@ for arg in "$@"; do
   esac
 done
 
+if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
+  echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+if [[ ! "$PACKET_LIMIT" =~ ^[0-9]+$ || "$PACKET_LIMIT" -lt "$SEQLEN" || "$PACKET_LIMIT" -gt 1024 ]]; then
+  echo "PACKET_LIMIT must be between SEQLEN and 1024" >&2; exit 2
+fi
 if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then
   echo "INCLUDE_UDP must be 0 or 1" >&2
   exit 2
@@ -94,7 +105,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_protonetref_v11_hypertransformer_batch_bn_e${EPOCHS}_ep${EPISODES_PER_EPOCH}_task${TASK_NUM}_lr${LEARNING_RATE//./p}_wd${WEIGHT_DECAY//./p}_mom${MOMENTUM//./p}_ms${SCHEDULER_MILESTONES// /_}_g${SCHEDULER_GAMMA//./p}"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_protonetref_v11_hypertransformer_batch_bn_e${EPOCHS}_ep${EPISODES_PER_EPOCH}_task${TASK_NUM}_lr${LEARNING_RATE//./p}_wd${WEIGHT_DECAY//./p}_mom${MOMENTUM//./p}_ms${SCHEDULER_MILESTONES// /_}_g${SCHEDULER_GAMMA//./p}_seqlen${SEQLEN}_packet${PACKET_LIMIT}"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -160,7 +171,8 @@ for dataset in $DATASETS; do
           --split-seed "$SPLIT_SEED" \
           --clean-test \
           --height 3 \
-          --seq-len 32 \
+          --seq-len "$SEQLEN" \
+          --packet-limit "$PACKET_LIMIT" \
           --k-shot "$shot" \
           --q-query "$Q_QUERY" \
           --samples-per-label "$SAMPLES_PER_LABEL" \

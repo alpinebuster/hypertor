@@ -36,6 +36,11 @@ flags.DEFINE_string(
 flags.DEFINE_integer("num_labels", 7, "Number of labels to pick for each task.")
 KERNEL_SIZE = flags.DEFINE_integer("kernel_size", 3, "Kernel size for the conv layers.")
 STRIDE = flags.DEFINE_integer("stride", 2, "Stride of the conv layers.")
+flags.DEFINE_integer(
+    "seqlen",
+    None,
+    "Canonical packet sequence length (16..1024); overrides the legacy flows_shape width and TCP augmentation target when supplied.",
+)
 flags.DEFINE_list(
     "flows_shape",
     ["3", "32"],

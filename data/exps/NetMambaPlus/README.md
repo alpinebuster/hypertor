@@ -305,3 +305,12 @@ poetry run bash scripts/install_darkflow_binding.sh
 reads the original PCAP and encodes byte features for exactly the same flow
 members. DarkFlow's FrameReader is not used for byte extraction. No independent
 byte partition is performed for the paired model. Rebuild raw and paired caches.
+
+The size/IAT sequence length is configurable with `SEQLEN` (or `--seqlen` in
+the preparation and evaluation adapters), from 16 through 1024 packets. The
+few-shot launcher defaults to 20 and sets `PACKET_LIMIT` to at least `SEQLEN`;
+for example, use `SEQLEN=512 PACKET_LIMIT=512` for a 512-packet size/IAT input.
+The native byte branch remains the released fixed 10-packet × 160-byte layout;
+changing `SEQLEN` resizes only the size/IAT streams and their positional
+embeddings. Pretrained positional embeddings for those two streams are
+interpolated when the requested length differs from the released checkpoint.

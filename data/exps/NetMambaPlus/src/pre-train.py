@@ -113,6 +113,8 @@ def main(args):
 
 if __name__ == '__main__':
     args = get_args_parser().parse_args()
+    if not 16 <= args.seq_len <= 1024:
+        raise SystemExit("--seq_len must be in [16, 1024]")
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     main(args)

@@ -46,3 +46,7 @@ DarkFlow. Keep the original CPython 3.10.13 environment. There is no byte-only
 backend selector. The same five-tuple generation, timeout and per-PCAP
 isolation rules apply as in the shared sequence pipeline. `IDLE_TIMEOUT` and
 `ACTIVE_TIMEOUT` control lifecycle limits (defaults 30 and 120 seconds).
+The byte-only model keeps its released fixed five-packet / 1600-byte input. It
+has no variable 16..1024 packet `SEQLEN` because changing that would change the
+pretrained model's input representation; `PACKET_LIMIT` controls only how much
+raw flow prefix is cached, not how many packets the byte model consumes.

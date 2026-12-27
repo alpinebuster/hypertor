@@ -7,6 +7,7 @@ from hypertor import aug_flags  # noqa: F401; registers TCP augmentation flags
 from hypertor import pcap_flags
 from hypertor.aug.tcp import tor
 from hypertor.core.common_ht import DatasetConfig
+from hypertor.sequence_config import resolve_sequence_length
 from hypertor.core.pcap_cache import (
     CLASS_NAMES,
     UNLABELED_ID,
@@ -49,7 +50,13 @@ def main(argv):
         num_samples_per_label=FLAGS.samples_per_label,
         shuffle_labels_seed=0,
     )
-    flows_shape = tuple(map(int, FLAGS.flows_shape))
+    configured_shape = tuple(map(int, FLAGS.flows_shape))
+    flows_shape = (
+        configured_shape[0],
+        resolve_sequence_length(
+            FLAGS.seqlen, FLAGS.flows_shape, FLAGS.tcpsim_target_seq_len
+        ),
+    )
     augmentation_enabled = any(
         getattr(config.tcp_aug_config, name)
         for name in (
@@ -106,6 +113,7 @@ if __name__ == "__main__":
         --pcap_label_map=./label_map.json \
         --samples_per_label=0 \
         --newold_flows=1 \
+        --seqlen=32 \
         --flows_shape=3,32 \
         --tcpsim_target_seq_len=32 \
         --drop_seq_len=5 \

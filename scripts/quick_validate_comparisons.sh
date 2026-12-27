@@ -51,13 +51,23 @@ ROOT="$(cd -- "$HERE/.." && pwd)"
 : "${RECURSIVE:=1}"
 : "${PCAP_SAMPLING_SEED:=2026}"
 : "${MIN_FLOW_PACKETS:=5}"
-: "${PACKET_LIMIT:=256}"
+: "${SEQLEN:=32}"
+if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
+  echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+: "${PACKET_LIMIT:=$(( SEQLEN > 256 ? SEQLEN : 256 ))}"
 : "${VAL_FRACTION:=0.1}"
 
 [[ "$ADAPTIVE_QUERY" == 1 ]] || {
   echo "ADAPTIVE_QUERY=0 is not supported by the current HyperTor experiment protocol." >&2
   exit 2
 }
+if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
+  echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+if [[ ! "$PACKET_LIMIT" =~ ^[0-9]+$ || "$PACKET_LIMIT" -lt "$SEQLEN" || "$PACKET_LIMIT" -gt 1024 ]]; then
+  echo "PACKET_LIMIT must be between SEQLEN and 1024" >&2; exit 2
+fi
 case "$INCLUDE_UDP" in 0|1) ;; *) echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2 ;; esac
 case "$PCAP_DEDUPLICATE" in 0|1) ;; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2 ;; esac
 case "$RECURSIVE" in 0|1) ;; *) echo "RECURSIVE must be 0 or 1" >&2; exit 2 ;; esac
@@ -65,7 +75,7 @@ case "$RECURSIVE" in 0|1) ;; *) echo "RECURSIVE must be 0 or 1" >&2; exit 2 ;; e
 export HYPERTOR_ROOT DATA_ROOT CACHE_ROOT
 export Q_QUERY ADAPTIVE_QUERY TRAIN_FRACTION SAMPLES_PER_LABEL SPLIT_SEED
 export INCLUDE_UDP PCAP_BACKEND PCAP_DEDUPLICATE IDLE_TIMEOUT ACTIVE_TIMEOUT RECURSIVE
-export PCAP_SAMPLING_SEED MIN_FLOW_PACKETS PACKET_LIMIT
+export PCAP_SAMPLING_SEED MIN_FLOW_PACKETS SEQLEN PACKET_LIMIT
 
 read -r -a DATASET_LIST <<< "$DATASETS"
 read -r -a SHOT_LIST <<< "$SHOTS"
@@ -120,6 +130,8 @@ COMMON_ARGS=(
   --split-seed "$SPLIT_SEED"
   --sampling-seed "$PCAP_SAMPLING_SEED"
   --drop-seq-len "$MIN_FLOW_PACKETS"
+  --seq-len "$SEQLEN"
+  --packet-limit "$PACKET_LIMIT"
   --idle-timeout "$IDLE_TIMEOUT"
   --active-timeout "$ACTIVE_TIMEOUT"
   --pcap-backend "$PCAP_BACKEND"
@@ -135,7 +147,7 @@ if [[ "$RECURSIVE" == 1 ]]; then COMMON_ARGS+=(--recursive); else COMMON_ARGS+=(
 printf '\n[QUICK VALIDATION] dataset(s): %s\n' "$DATASETS"
 printf '[QUICK VALIDATION] shot(s): %s | augmentation(s): %s | seed(s): %s\n' "$SHOTS" "$AUGS" "$SEEDS"
 printf '[QUICK VALIDATION] models: %s | ours: %s | full augmentation: %s\n' "$MODELS" "$RUN_OURS" "$FULL_AUG"
-printf '[QUICK VALIDATION] result root: %s\n' "$RESULT_ROOT"
+printf '[QUICK VALIDATION] result root: %s | seqlen=%s packet_limit=%s\n' "$RESULT_ROOT" "$SEQLEN" "$PACKET_LIMIT"
 printf '[BUDGET] Original per-method training/evaluation budgets are unchanged.\n'
 printf '[ENV] HyperTor/shared Python: %s\n' "$PYTHON_BIN"
 printf '[ENV] NetMamba Python: %s\n' "${NETMAMBA_PYTHON:-launcher default}"
