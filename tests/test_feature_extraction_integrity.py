@@ -59,7 +59,7 @@ def test_corrupt_classic_pcap_stops_before_scapy_decodes(tmp_path, endian, magic
     assert capture.get('corrupt_record_offset', capture.get('truncated_tail_offset')) == 44
 
 
-def test_scapy_can_skip_invalid_timestamp_fraction_without_losing_following_records(tmp_path):
+def test_scapy_stops_at_invalid_timestamp_fraction_like_darkflow(tmp_path):
     from decimal import Decimal
     from types import SimpleNamespace
 
@@ -78,13 +78,14 @@ def test_scapy_can_skip_invalid_timestamp_fraction_without_losing_following_reco
             assert fraction < 1_000_000
             self.f.read(4)
             return SimpleNamespace(time=Decimal(sec) + Decimal(fraction) / 1_000_000)
+    capture = {}
     with path.open('rb') as stream:
         stream.seek(24)
-        records = list(pc._buffered_timestamp_packets(
-            pc._checked_scapy_packets(path, Reader(stream), drop_bad_timestamps=True)))
-    assert [r[1] for r in records] == [100_000_002_000, None, 100_000_007_000]
-    assert records[1][0] is pc._INVALID_TIMESTAMP_PACKET
-    assert records[0][2:] == records[2][2:]
+        records = list(pc._checked_scapy_packets(path, Reader(stream), capture))
+    assert len(records) == 1
+    assert pc._packet_timestamp_ns(records[0]) == 100_000_002_000
+    assert capture["prefix_only"] is True
+    assert capture["corrupt_record_offset"] == 44
 
 
 def test_regressing_timestamps_keep_original_time_and_packet_alignment():

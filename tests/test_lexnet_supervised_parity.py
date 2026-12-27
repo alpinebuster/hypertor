@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
@@ -62,6 +63,10 @@ def test_supervised_cli_defaults_match_official_lexnet_config(monkeypatch):
         ],
     )
     args = supervised.parse_args()
+    assert args.seqlen == 20
+    assert args.packet_limit is None
+    assert args.drop_seq_len == 16
+    assert args.include_udp is False
     assert args.epochs == 1000
     assert args.warm_epochs == 5
     assert args.push_freq == 20
@@ -202,6 +207,50 @@ def test_lexnet_signed_size_adapter_does_not_clip_packet_lengths(monkeypatch):
     )
     signed = lexnet_tor.signed_sizes(raw)
     np.testing.assert_array_equal(signed[:3], [1800.0, -2000.0, 1500.0])
+
+
+def test_lexnet_sequence_length_is_configurable_from_16_to_1024(monkeypatch):
+    monkeypatch.setattr(
+        lexnet_tor.pc,
+        "select_feature_axis",
+        lambda raw, names, axis=0: np.asarray(raw),
+    )
+    raw = np.vstack([
+        np.ones(1024, dtype=np.float32),
+        np.arange(1, 1025, dtype=np.float32),
+    ])
+    original = lexnet_tor.T
+    try:
+        assert lexnet_tor.configure_sequence_length(16) == 16
+        assert lexnet_tor.signed_sizes(raw).shape == (16,)
+        model = lexnet_tor.build_model(2, [0, 1], torch.device("cpu")).eval()
+        with torch.no_grad():
+            logits, _ = model(torch.zeros(2, 1, 16, 2))
+        assert logits.shape == (2, 2)
+
+        assert lexnet_tor.configure_sequence_length(1024) == 1024
+        assert lexnet_tor.signed_sizes(raw).shape == (1024,)
+        model = lexnet_tor.build_model(2, [0, 1], torch.device("cpu")).eval()
+        with torch.no_grad():
+            logits, _ = model(torch.zeros(2, 1, 1024, 2))
+        assert logits.shape == (2, 2)
+
+        with pytest.raises(ValueError, match="16 and 1024"):
+            lexnet_tor.configure_sequence_length(15)
+        with pytest.raises(ValueError, match="16 and 1024"):
+            lexnet_tor.configure_sequence_length(1025)
+    finally:
+        lexnet_tor.configure_sequence_length(original)
+
+
+def test_lexnet_fewshot_cli_accepts_seqlen_and_min_flow_packets():
+    args = lexnet_tor.parser().parse_args([
+        "--seqlen", "1024", "--packet-limit", "1024",
+        "--min-flow-packets", "16",
+    ])
+    assert args.seqlen == 1024
+    assert args.packet_limit == 1024
+    assert args.drop_seq_len == 16
 
 
 def test_lexnet_preprocessing_matches_official_abs_sign_minmax_layout():

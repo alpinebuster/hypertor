@@ -54,17 +54,27 @@ def parse_args():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--include-udp", action=argparse.BooleanOptionalAction, default=False,
+        help="Opt in to UDP and ICMP flows; default is TCP-only for Tor traffic",
+    )
     p.add_argument(
         "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
         default="darkflow", help="DarkFlow PCAP extraction backend",
     )
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
-    p.add_argument("--packet-limit", type=int, default=256)
+    p.add_argument(
+        "--seqlen", "--seq-len", type=int, default=20,
+        help="LEXNet packet-sequence length (16..1024); default: 20",
+    )
+    p.add_argument(
+        "--packet-limit", type=int, default=None,
+        help="Maximum raw packets stored per flow; defaults to --seqlen and must be >= it",
+    )
     p.add_argument("--samples-per-label", type=int, default=0)
     p.add_argument(
-        "--min-flow-packets", "--drop-seq-len", dest="drop_seq_len", type=int, default=5
+        "--min-flow-packets", "--drop-seq-len", dest="drop_seq_len", type=int, default=16
     )
     p.add_argument("--data-seed", type=int, default=2026)
     p.add_argument("--train-fraction", type=float, default=0.8)
@@ -254,6 +264,14 @@ def train_epoch(model, loader, optimizer, device, loss_fn):
 
 def main():
     args = parse_args()
+    if not 16 <= args.seqlen <= 1024:
+        raise ValueError("--seqlen must be between 16 and 1024 packets")
+    if args.packet_limit is None:
+        args.packet_limit = args.seqlen
+    if not args.seqlen <= args.packet_limit <= 1024:
+        raise ValueError("--packet-limit must be between --seqlen and 1024")
+    if not 16 <= args.drop_seq_len <= args.seqlen:
+        raise ValueError("--min-flow-packets must be between 16 and --seqlen")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -300,6 +318,7 @@ def main():
     lx = importlib.util.module_from_spec(spec)
     sys.modules["lexnet_tor"] = lx
     spec.loader.exec_module(lx)
+    lx.configure_sequence_length(args.seqlen)
 
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -593,6 +612,10 @@ def main():
         "dataset": args.dataset,
         "pcap_backend": args.pcap_backend,
         "pcap_flow_mode": lx.pc.FLOW_MODE,
+        "seqlen": int(args.seqlen),
+        "packet_limit": int(args.packet_limit),
+        "min_flow_packets": int(args.drop_seq_len),
+        "protocol_policy": "tcp-only" if not args.include_udp else "tcp-udp-icmp",
         "sequence_source": (
             "darkflow_native_flow" if args.pcap_backend == "darkflow"
             else "python_flow_partition"

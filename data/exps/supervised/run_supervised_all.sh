@@ -31,9 +31,12 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${PCAP_SAMPLING_SEED:=2026}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PACKET_LIMIT:=256}"
+: "${LEXNET_SEQLEN:=20}"
+: "${LEXNET_PACKET_LIMIT:=$PACKET_LIMIT}"
+: "${LEXNET_MIN_FLOW_PACKETS:=16}"
 : "${IDLE_TIMEOUT:=30}"
 : "${ACTIVE_TIMEOUT:=120}"
-: "${INCLUDE_UDP:=1}"
+: "${INCLUDE_UDP:=0}"
 : "${PCAP_BACKEND:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${RECURSIVE:=1}"
@@ -105,6 +108,22 @@ case "$INCLUDE_UDP" in
   1) include_udp_args=(--include-udp) ;;
   *) echo "INCLUDE_UDP must be 0 or 1" >&2; exit 2 ;;
 esac
+if [[ ! "$LEXNET_SEQLEN" =~ ^[0-9]+$ || "$LEXNET_SEQLEN" -lt 16 || "$LEXNET_SEQLEN" -gt 1024 ]]; then
+  echo "LEXNET_SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+if [[ ! "$LEXNET_PACKET_LIMIT" =~ ^[0-9]+$ ]]; then
+  echo "LEXNET_PACKET_LIMIT must be an integer" >&2; exit 2
+fi
+if (( LEXNET_PACKET_LIMIT < LEXNET_SEQLEN )); then
+  echo "Raising LEXNET_PACKET_LIMIT=$LEXNET_PACKET_LIMIT to LEXNET_SEQLEN=$LEXNET_SEQLEN" >&2
+  LEXNET_PACKET_LIMIT="$LEXNET_SEQLEN"
+fi
+if (( LEXNET_PACKET_LIMIT > 1024 )); then
+  echo "LEXNET_PACKET_LIMIT must be <= 1024" >&2; exit 2
+fi
+if want_method lexnet && (( LEXNET_MIN_FLOW_PACKETS < 16 || LEXNET_MIN_FLOW_PACKETS > LEXNET_SEQLEN )); then
+  echo "LEXNET_MIN_FLOW_PACKETS must be between 16 and LEXNET_SEQLEN" >&2; exit 2
+fi
 case "$PCAP_DEDUPLICATE" in
   0) dedup_args=(--no-deduplicate) ;;
   1) dedup_args=(--deduplicate) ;;
@@ -215,8 +234,9 @@ for dataset in $DATASETS; do
   echo "========== dataset=$dataset labels=$class_labels classes=$nb_classes =========="
 
   if want_method lexnet; then
+    lexnet_split_tag="${split_tag}_lexminflow${LEXNET_MIN_FLOW_PACKETS}_seqlen${LEXNET_SEQLEN}_packet${LEXNET_PACKET_LIMIT}"
     for seed in $SEEDS; do
-      out="$RESULT_ROOT/$dataset/lexnet/$split_tag/epochs${LEXNET_EPOCHS}_batch${LEXNET_BATCH_SIZE}_warm${LEXNET_WARM_EPOCHS}_push${LEXNET_PUSH_FREQ}_head${LEXNET_PUSH_LAST_EPOCHS}_ve${LEXNET_VAL_EVERY}_pat${LEXNET_VAL_PATIENCE}/seed$seed"
+      out="$RESULT_ROOT/$dataset/lexnet/$lexnet_split_tag/epochs${LEXNET_EPOCHS}_batch${LEXNET_BATCH_SIZE}_warm${LEXNET_WARM_EPOCHS}_push${LEXNET_PUSH_FREQ}_head${LEXNET_PUSH_LAST_EPOCHS}_ve${LEXNET_VAL_EVERY}_pat${LEXNET_VAL_PATIENCE}/seed$seed"
       run_logged "$out" env \
         "PYTHONPATH=$LEXNET_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
         "$LEXNET_PYTHON" "$HERE/lexnet_supervised.py" \
@@ -231,9 +251,10 @@ for dataset in $DATASETS; do
         --val-fraction "$VAL_FRACTION" \
         --split-seed "$SPLIT_SEED" \
         --samples-per-label "$SAMPLES_PER_LABEL" \
-        --min-flow-packets "$MIN_FLOW_PACKETS" \
+        --min-flow-packets "$LEXNET_MIN_FLOW_PACKETS" \
         --data-seed "$PCAP_SAMPLING_SEED" \
-        --packet-limit "$PACKET_LIMIT" \
+        --seqlen "$LEXNET_SEQLEN" \
+        --packet-limit "$LEXNET_PACKET_LIMIT" \
         --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT" \
         --pcap-backend "$PCAP_BACKEND" \
         "${include_udp_args[@]}" "${dedup_args[@]}" "${recursive_args[@]}" \

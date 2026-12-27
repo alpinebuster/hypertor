@@ -38,11 +38,25 @@ from hypertor.core import pcap_cache as pc
 from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
 
 
+MIN_SEQLEN = 16
+MAX_SEQLEN = 1024
 T = 20
 C = 32
 SOURCE_SCHEDULE_VERSION = "lexnet-official-epoch-schedule-v1"
 LEXNET_SOURCE_FEATURES = ("pkt_dir_seq", "pkt_len_seq")
 COEFS = dict(crs_ent=1.0, clst=0.8, sep=-0.08, reg_protos=1e-3, reg_last=1e-4)
+
+
+def configure_sequence_length(seqlen):
+    """Set the LEXNet temporal input dimension (16..1024 packets)."""
+    global T
+    value = int(seqlen)
+    if not MIN_SEQLEN <= value <= MAX_SEQLEN:
+        raise ValueError(
+            f"--seqlen must be between {MIN_SEQLEN} and {MAX_SEQLEN} packets"
+        )
+    T = value
+    return T
 
 
 def parse_labels(spec, data):
@@ -64,15 +78,18 @@ def parse_labels(spec, data):
     return labels
 
 
-def signed_sizes(raw):
+def signed_sizes(raw, seqlen=None):
     """Build LEXNet's native signed-size sequence from direction and length."""
     raw = np.asarray(raw)
     if raw.ndim != 2 or not np.isfinite(raw).all():
         raise ValueError("Invalid packet sequence")
     selected = pc.select_feature_axis(raw, LEXNET_SOURCE_FEATURES, axis=0)
+    target = T if seqlen is None else int(seqlen)
+    if not MIN_SEQLEN <= target <= MAX_SEQLEN:
+        raise ValueError(f"seqlen must be between {MIN_SEQLEN} and {MAX_SEQLEN}")
 
-    z = np.zeros(T, dtype=np.float32)
-    n = min(T, selected.shape[1])
+    z = np.zeros(target, dtype=np.float32)
+    n = min(target, selected.shape[1])
     # The upstream LEXNet loader consumes the original signed packet sizes:
     # abs(size) and sign(size) are scaled independently later. Do not clip
     # lengths here; the original implementation has no MTU/GRO truncation.
@@ -1103,6 +1120,9 @@ def signature(args, data, labels):
         "seed",
         "data_seed",
         "include_udp",
+        "seqlen",
+        "packet_limit",
+        "drop_seq_len",
         "pcap_backend",
         "idle_timeout",
         "active_timeout",
@@ -1317,8 +1337,8 @@ def parser():
     p.add_argument(
         "--include-udp",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Include UDP packets in the shared IP-flow pool (default: true); ICMPv4/v6 are always included",
+        default=False,
+        help="Opt in to UDP and ICMP flows; default is TCP-only for Tor traffic",
     )
     p.add_argument("--tcp-aug", action="store_true")
     p.add_argument("--nagle", action=argparse.BooleanOptionalAction, default=True)
@@ -1341,8 +1361,7 @@ def parser():
         k_shot=10,
         q_query=15,
         samples_per_label=0,
-        packet_limit=256,
-        drop_seq_len=5,
+        drop_seq_len=16,
         data_seed=2026,
         split_seed=2026,
         seed=2026,
@@ -1367,6 +1386,15 @@ def parser():
         log_every=100,
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
+
+    p.add_argument(
+        "--seqlen", "--seq-len", type=int, default=20,
+        help="LEXNet packet-sequence length (16..1024); default: 20",
+    )
+    p.add_argument(
+        "--packet-limit", type=int, default=None,
+        help="Maximum raw packets stored per flow; defaults to --seqlen and must be >= it",
+    )
 
     p.add_argument("--active-timeout", type=int, default=120)
     for k, v in dict(
@@ -1566,6 +1594,17 @@ def smoke(args, reference=False):
 
 def main():
     args = parser().parse_args()
+    configure_sequence_length(args.seqlen)
+    if args.packet_limit is None:
+        args.packet_limit = T
+    if not T <= args.packet_limit <= MAX_SEQLEN:
+        raise ValueError(
+            f"--packet-limit must be between --seqlen ({T}) and {MAX_SEQLEN}"
+        )
+    if not MIN_SEQLEN <= args.drop_seq_len <= T:
+        raise ValueError(
+            f"--drop-seq-len/--min-flow-packets must be between {MIN_SEQLEN} and --seqlen ({T})"
+        )
     sys.path.insert(0, str(Path(args.lexnet_root).resolve()))
     if args.hypertor_root:
         sys.path.insert(1, str(Path(args.hypertor_root).resolve()))
@@ -1589,7 +1628,7 @@ def main():
         0 <= args.aug_probability <= 1
         and args.aug_variants >= 1
         and args.packet_limit >= T
-        and 2 <= args.drop_seq_len <= args.packet_limit
+        and MIN_SEQLEN <= args.drop_seq_len <= T
         and args.prototypes >= 1
         and args.max_prototypes >= 0
         and (args.max_prototypes == 0 or args.prototypes <= args.max_prototypes)

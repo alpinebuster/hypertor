@@ -313,7 +313,7 @@ def test_real_native_flow_reader_and_cache(tmp_path, writer):
     _native_module()
     module = pc._load_darkflow_flow_native()
     source = writer(tmp_path / "chat.pcap")
-    full, stats = _collect_native_flows(module.FlowReader(str(source)))
+    full, stats = _collect_native_flows(module.FlowReader(str(source), include_udp=True))
     assert [f[:3] for f in full] == [(0, 6, 4), (4, 17, 1)]
     assert stats[:2] == (6, 5) and stats[4:] == (1, 200)
     assert full[0][5] == "TCP Reset"
@@ -327,7 +327,7 @@ def test_real_native_flow_reader_and_cache(tmp_path, writer):
     assert pc._load_tcp_headers(db, 0).tolist() == [40, 44]
     with pc._read_db(db) as connection:
         assert connection.execute("SELECT * FROM flow_stats ORDER BY id").fetchall() == [(0, 4, 1000, 6), (4, 1, 0, 17)]
-    filtered, stats = _collect_native_flows(module.FlowReader(str(source), include_udp=False))
+    filtered, stats = _collect_native_flows(module.FlowReader(str(source)))
     assert len(filtered) == 1 and stats[:2] == (6, 4)
     reader = module.FrameReader(str(source))
     assert [r[0] for r in reader.read_selected([0, 2])] == [0, 2]
@@ -346,7 +346,7 @@ def test_native_flow_reader_includes_icmpv4_and_icmpv6(tmp_path):
             (3_000, _icmp6(reverse=True)),
         ],
     )
-    reader = module.FlowReader(str(source))
+    reader = module.FlowReader(str(source), include_udp=True)
     flows, stats = _collect_native_flows(reader)
     assert [(flow[0], flow[1], flow[2]) for flow in flows] == [
         (0, 1, 2), (2, 58, 2)
@@ -368,7 +368,7 @@ def test_real_native_flow_splits_and_signed_time(tmp_path):
               (20_000, _tcp(flags=4)), (30_000, _tcp(flags=2)),
               (3_000_000_000, _tcp(flags=0x10)), (4_000_000_000, _udp())]
     path = _pcap(tmp_path / "splits.pcap", frames)
-    flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=1, expiration_check_interval=1, packet_limit=2))
+    flows, stats = _collect_native_flows(module.FlowReader(str(path), idle_timeout=1, expiration_check_interval=1, packet_limit=2, include_udp=True))
     assert sorted(f[:3] for f in flows) == [(0, 6, 3), (3, 6, 1), (4, 6, 1), (5, 17, 1)]
     assert {f[0]: f[5] for f in flows} == {0: "TCP Reset", 3: "Idle Timeout", 4: "Exporter Shutdown", 5: "Exporter Shutdown"}
     np.testing.assert_array_equal(_flow_matrix(flows[0])[[0, 2]], [[-1, 1], [0, -5]])
@@ -394,7 +394,7 @@ def test_real_native_flow_matches_cli(tmp_path):
         rows = csv.DictReader(stream)
         assert tuple(rows.fieldnames) == pc.FEATURE_NAMES
         expected = sorted(np.asarray([ast.literal_eval(row[name]) for name in pc.FEATURE_NAMES], dtype="<f8").tobytes() for row in rows)
-    flows, _ = _collect_native_flows(module.FlowReader(str(source), active_timeout=3600, idle_timeout=120, expiration_check_interval=60))
+    flows, _ = _collect_native_flows(module.FlowReader(str(source), active_timeout=3600, idle_timeout=120, expiration_check_interval=60, include_udp=True))
     assert sorted(f[6] for f in flows) == expected
 
 
@@ -562,8 +562,8 @@ def test_real_native_flow_truncated_pcap_keeps_complete_prefix(tmp_path, cut):
     source = _pcap(tmp_path / "tail.pcap", [*frames, (1400, _udp())])
     offset = clean.stat().st_size
     source.write_bytes(source.read_bytes()[:-cut])  # incomplete UDP payload or record header
-    expected, expected_stats = _collect_native_flows(module.FlowReader(str(clean)))
-    reader = module.FlowReader(str(source))
+    expected, expected_stats = _collect_native_flows(module.FlowReader(str(clean), include_udp=True))
+    reader = module.FlowReader(str(source), include_udp=True)
     actual, stats = _collect_native_flows(reader)
     assert actual == expected and stats == expected_stats
     assert stats[:2] == (3, 3)
@@ -601,8 +601,8 @@ def test_real_native_flow_truncated_pcapng(tmp_path):
     clean = tmp_path / "clean.pcapng"
     clean.write_bytes(data[:offset])
     source.write_bytes(data[:-3])
-    expected, expected_stats = _collect_native_flows(module.FlowReader(str(clean)))
-    reader = module.FlowReader(str(source))
+    expected, expected_stats = _collect_native_flows(module.FlowReader(str(clean), include_udp=True))
+    reader = module.FlowReader(str(source), include_udp=True)
     actual, stats = _collect_native_flows(reader)
     assert actual == expected and stats == expected_stats
     assert reader.truncated_tail_offset == offset
@@ -1019,6 +1019,41 @@ def test_native_scapy_whole_second_boundary_and_nontransport_sweep(tmp_path):
             assert db.execute("SELECT * FROM flow_stats ORDER BY id").fetchall() == expected
         for flow in native_flows:
             np.testing.assert_array_equal(pc._load_sequence(output, flow[0]), _flow_matrix(flow))
+
+
+def test_native_scapy_active_timeout_boundary_matches(tmp_path):
+    _native_module()
+    pytest.importorskip("scapy.all")
+    ns = 10**9
+    frames = [
+        (0, _tcp(flags=2, seq=100)),
+        (120 * ns, _tcp(flags=16, seq=101)),  # strict >: still same flow
+        (121 * ns, _tcp(flags=16, seq=102)),  # 121s: active timeout expires
+    ]
+    source = _pcap(tmp_path / "active-timeout.pcap", frames)
+    native_flows, _ = _collect_native_flows(
+        pc._native_flow_reader(
+            source, pc.PcapOptions(active_timeout=120, idle_timeout=1000)
+        )
+    )
+    assert [(flow[0], flow[1], flow[2]) for flow in native_flows] == [
+        (0, 2, 6), (2, 1, 6)
+    ]
+
+    for backend in ("scapy", "darkflow"):
+        options = pc.PcapOptions(
+            parser_backend=backend, active_timeout=120, idle_timeout=1000
+        )
+        output = tmp_path / f"active-{backend}.sqlite3"
+        pc._extract_to_sqlite(source, output, options, _identity(source, options))
+        with pc._read_db(output) as db:
+            assert db.execute(
+                "SELECT id,packet_count,protocol FROM flow_stats ORDER BY id"
+            ).fetchall() == [(0, 2, 6), (2, 1, 6)]
+        for flow in native_flows:
+            np.testing.assert_array_equal(
+                pc._load_sequence(output, flow[0]), _flow_matrix(flow)
+            )
         def encode(flow, raw, prefix, lengths, times):
             return [bytes(packet) for packet in prefix]
         assert pc._replay_selected_flows(source, output, {0, 3, 5, 7}, encode) == {
@@ -1065,7 +1100,7 @@ def test_native_sequence_time_matches_original_frame_timestamps(tmp_path):
     # Include a non-monotonic timestamp and nonzero sub-microsecond fractions.
     offsets = [10_900, 30_100, 20_800, 70_900]
     path = _pcap(tmp_path / 'raw-time.pcap', [(t, _tcp(flags=16)) for t in offsets])
-    flows, _ = _collect_native_flows(module.FlowReader(str(path)))
+    flows, _ = _collect_native_flows(module.FlowReader(str(path), include_udp=True))
     assert len(flows) == 1
     flow = flows[0]
     frames = module.FrameReader(str(path)).read_selected(list(range(4)))

@@ -35,11 +35,14 @@ Sequence extraction defaults to DarkFlow's native Rust FlowTable via the
 shared HyperTor raw SQLite cache. `PCAP_BACKEND=scapy` selects Scapy for
 sequences. NetMamba bytes always use Scapy; NetMamba+ bytes are replayed
 with Scapy using the sequence flow's packet ordinals. Both backends use the
-same capture-local DarkFlow lifecycle. `ACTIVE_TIMEOUT=120` and
-`IDLE_TIMEOUT=30` apply to both TCP and UDP using strict whole-second expiry.
+same capture-local DarkFlow lifecycle. The default protocol policy is TCP-only;
+`INCLUDE_UDP=1` opts into UDP and ICMPv4/v6. `ACTIVE_TIMEOUT=120` and
+`IDLE_TIMEOUT=30` use the same strict whole-second expiry in both backends.
 TCP reset or acknowledged FINs close a flow. A new SYN does not split a live
-flow; after any export, any next transport packet can create a new instance.
-The 5-second expiration sweep interval does not itself define a new flow.
+flow; after any export, the next packet in the selected protocol set can create
+a new instance. The 5-second expiration sweep interval does not itself define
+a new flow. Both backends preserve the capture clock without timestamp-era
+normalization or outlier dropping.
 Rebuild any data or checkpoints produced under the old `cicflowmeter` policy.
 Validation is used for checkpoint selection.
 Test metrics are computed only after loading the best Validation checkpoint.
@@ -64,6 +67,13 @@ epoch 60 through 99. By default there is no per-class prototype cap
 (`LEXNET_MAX_PROTOTYPES=0`). The signed packet-size input is not clipped at
 1500 bytes; magnitude and direction are scaled separately as in the official
 loader.
+
+LEXNet accepts `--seqlen` from 16 through 1024 packets. `--packet-limit` must
+be at least `--seqlen` (and no more than 1024); it defaults to the sequence
+length in direct runs. LEXNet's `--min-flow-packets` defaults to 16 and must be between
+16 and `--seqlen`, so the model does not train on flows with only two-to-five
+real packets followed by mostly zero padding. For batch runs use
+`LEXNET_SEQLEN`, `LEXNET_PACKET_LIMIT`, and `LEXNET_MIN_FLOW_PACKETS`.
 
 Validation runs every epoch by default (`LEXNET_VAL_EVERY=1`) and selects the
 best checkpoint by Validation accuracy, then weighted F1. Early stopping is
@@ -189,10 +199,13 @@ using the native backend.
 | `VAL_FRACTION` | `0.1` | Validation fraction of the complete selected pool |
 | `SPLIT_SEED` | `2026` | Deterministic data split seed |
 | `SAMPLES_PER_LABEL` | `0` | `0` keeps all eligible flows |
-| `MIN_FLOW_PACKETS` | `5` | Minimum packets per selected flow |
+| `MIN_FLOW_PACKETS` | `5` | Minimum packets per selected flow for non-LEXNet baselines |
 | `PCAP_BACKEND` | `darkflow` | DarkFlow native flows or Scapy flows for all models |
-| `INCLUDE_UDP` | `1` | Include UDP flows |
+| `INCLUDE_UDP` | `0` | Opt in to UDP and ICMPv4/v6; default is TCP-only |
 | `PCAP_DEDUPLICATE` | `0` | Opt-in source PCAP deduplication |
+| `LEXNET_SEQLEN` | `20` | LEXNet input length, 16..1024 packets |
+| `LEXNET_PACKET_LIMIT` | `PACKET_LIMIT` (at least `LEXNET_SEQLEN`) | Maximum raw packet prefix retained per LEXNet flow |
+| `LEXNET_MIN_FLOW_PACKETS` | `16` | Minimum real packets per LEXNet flow, at most `LEXNET_SEQLEN` |
 | `LEXNET_EPOCHS` | `1000` | LEXNet main training epochs |
 | `LEXNET_BATCH_SIZE` | `1024` | LEXNet batch size |
 | `LEXNET_WARM_EPOCHS` | `5` | LEXNet warm-up epochs |

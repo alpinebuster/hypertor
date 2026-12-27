@@ -102,7 +102,7 @@ if __name__ == "__main__":
         --pcap_backend=darkflow \
         --pcap_idle_timeout=30 \
         --pcap_deduplicate=true \
-        --include_udp=true \
+        --include_udp=false \
         --pcap_label_map=./label_map.json \
         --samples_per_label=0 \
         --newold_flows=1 \

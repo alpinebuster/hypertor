@@ -44,7 +44,10 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
 fi
 : "${SAMPLES_PER_LABEL:=0}"
 : "${SPLIT_SEED:=2026}"
-: "${INCLUDE_UDP:=1}"
+: "${SEQLEN:=20}"
+: "${MIN_FLOW_PACKETS:=16}"
+: "${PACKET_LIMIT:=$SEQLEN}"
+: "${INCLUDE_UDP:=0}"
 : "${PCAP_BACKEND:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
 : "${IDLE_TIMEOUT:=30}"
@@ -69,6 +72,15 @@ if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then
   echo "INCLUDE_UDP must be 0 or 1" >&2
   exit 2
 fi
+if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
+  echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
+fi
+if [[ ! "$MIN_FLOW_PACKETS" =~ ^[0-9]+$ || "$MIN_FLOW_PACKETS" -lt 16 || "$MIN_FLOW_PACKETS" -gt "$SEQLEN" ]]; then
+  echo "MIN_FLOW_PACKETS must be between 16 and SEQLEN" >&2; exit 2
+fi
+if [[ ! "$PACKET_LIMIT" =~ ^[0-9]+$ || "$PACKET_LIMIT" -lt "$SEQLEN" || "$PACKET_LIMIT" -gt 1024 ]]; then
+  echo "PACKET_LIMIT must be between SEQLEN and 1024" >&2; exit 2
+fi
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
 case "$PCAP_BACKEND" in darkflow|scapy) ;; *) echo "Invalid PCAP_BACKEND" >&2; exit 2;; esac
@@ -79,7 +91,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v8_epoch_source"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_seqlen${SEQLEN}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_clean_support_query_val_v8_epoch_source"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -139,6 +151,7 @@ for dataset in $DATASETS; do
           --cache-dir "$CACHE_ROOT/$dataset/cache" \
           --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
           --k-shot "$shot" --q-query "$Q_QUERY" --samples-per-label "$SAMPLES_PER_LABEL" \
+          --seqlen "$SEQLEN" --packet-limit "$PACKET_LIMIT" --min-flow-packets "$MIN_FLOW_PACKETS" \
           --source-epochs 1000 --source-warm-epochs 5 \
           --source-push-freq 20 --source-push-start 10 \
           --source-push-last-epochs 20 --source-batch-size 1024 \

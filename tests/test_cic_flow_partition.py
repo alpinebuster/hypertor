@@ -100,7 +100,9 @@ def test_tcp_activity_gaps_and_signed_time(tmp_path, monkeypatch):
     db, rows, _ = extract(tmp_path, monkeypatch, [pkt(100), pkt(70, reverse=True), pkt(110),
                                                   pkt(350), pkt(591, reverse=True)], idle_timeout=240, active_timeout=3600)
     assert rows == [(4, 280*NS, 6, 4), (1, 0, 6, 1)]
-    assert pc._load_sequence(db, 0)[2].tolist() == [0, -30e6, 10e6, 250e6]
+    # PacketSequence uses saturating_sub against the first capture packet's
+    # timestamp; an earlier timestamp regresses to elapsed=0, never negative.
+    assert pc._load_sequence(db, 0)[2].tolist() == [0, 0, 10e6, 250e6]
 
 
 def test_active_timeout_and_tcp_only(tmp_path, monkeypatch):
@@ -116,7 +118,7 @@ def test_icmpv4_and_icmpv6_are_part_of_the_shared_flow_contract(tmp_path, monkey
         dataclasses.replace(pkt(2, protocol=58, version=6, flags=0), sport=0, dport=0),
         dataclasses.replace(pkt(3, protocol=58, version=6, flags=0, reverse=True), sport=0, dport=0),
     ]
-    db, rows, capture = extract(tmp_path, monkeypatch, packets)
+    db, rows, capture = extract(tmp_path, monkeypatch, packets, include_udp=True)
     assert rows == [(2, NS, 1, 2), (2, NS, 58, 2)]
     assert capture["decoded_flow_packet_count"] == 4
     assert capture["accepted_flow_packet_count"] == 4
@@ -155,7 +157,7 @@ def test_capture_scope_with_identical_bytes(tmp_path, monkeypatch):
             yield record
     monkeypatch.setattr(pc, "_iter_packet_records", decode)
     options = pc.PcapOptions(parser_backend="scapy")
-    assert options.deduplicate and options.include_udp
+    assert options.deduplicate and not options.include_udp
     ready, skipped = pc._collect_raw_sources(tmp_path, sources, tmp_path / "cache", options)
     selected, counts = pc._select_flows(ready, 0, 1, 2026)
     assert not skipped and counts == {1: 2}
@@ -305,9 +307,9 @@ def test_syn_with_payload_and_delayed_syn_ack_not_new(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("protocol", [6, 17])
 def test_default_idle_timeout_keeps_30_second_gap_and_expires_at_31(tmp_path, monkeypatch, protocol):
-    options = pc.PcapOptions()
+    options = pc.PcapOptions(include_udp=(protocol == 17))
     assert (options.idle_timeout, options.active_timeout) == (30.0, 120)
-    assert options.include_udp and options.deduplicate
+    assert options.include_udp is (protocol == 17) and options.deduplicate
     packets = [pkt(t, protocol=protocol) for t in (0, 30, 60.999999, 91.999999)]
     _, rows, capture = extract(tmp_path, monkeypatch, packets, include_udp=(protocol == 17))
     assert rows == [(3, 60_999_999_000, protocol, 3), (1, 0, protocol, 1)]

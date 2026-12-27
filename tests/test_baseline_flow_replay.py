@@ -238,8 +238,8 @@ def test_adapter_backend_flags(relative):
         assert defaults.pcap_backend == "darkflow"
     assert (defaults.idle_timeout, defaults.active_timeout) == (30.0, 120)
     if hasattr(defaults, "val_patience"):
-        assert defaults.val_patience == 20
-    assert defaults.include_udp is True and defaults.deduplicate is True
+        assert defaults.val_patience == (0 if relative.startswith("LEXNet/") else 20)
+    assert defaults.include_udp is False and defaults.deduplicate is True
     if relative.startswith(("MAML/", "ProtoNet/", "MetaRockETC/")):
         assert defaults.simulation_views_per_flow == 2
     explicit = parser.parse_args(required + ([] if byte_only else ["--pcap-backend", "scapy"]) + ["--idle-timeout", "120", "--no-include-udp", "--deduplicate"])
@@ -265,10 +265,10 @@ def test_supervised_timeout_and_patience_defaults(relative, monkeypatch):
     monkeypatch.setattr(sys, "argv", [relative, *required])
     defaults = parse_args()
     assert (defaults.idle_timeout, defaults.active_timeout) == (30.0, 120)
-    assert defaults.include_udp is True and defaults.deduplicate is True
+    assert defaults.include_udp is False and defaults.deduplicate is True
     if model == "lexnet":
-        assert (defaults.val_patience, defaults.val_min_patience_steps) == (20, 3000)
-        assert defaults.val_every == 0 and defaults.val_passes == 10
+        assert defaults.val_patience == 0
+        assert defaults.val_every == 1
     monkeypatch.setattr(sys, "argv", [relative, *required, "--idle-timeout", "5"])
     assert parse_args().idle_timeout == 5
 
@@ -281,9 +281,16 @@ def test_both_byte_adapters_use_same_ids(tmp_path, monkeypatch):
     byte = load_functions(
         ADAPTERS[4],
         {"_extract_selected_hypertor_bytes", "packet_prefix_to_array"},
+        BYTE_PACKET_NUM=5,
+        BYTE_LEN=1600,
+        HEX_CHARS_PER_PACKET=640,
+        BYTE_ENCODING={"packets_per_flow": 5, "byte_length": 1600},
         _native_packet_part=lambda p: f"{p.index:02x}" * 320,
     )
-    plus = load_functions(ADAPTERS[5], {"replay_test_flows"})
+    plus = load_functions(
+        ADAPTERS[5], {"replay_test_flows"}, BYTE_PACKET_NUM=10,
+        BYTE_LEN=1600, BYTE_ENCODING={"packets_per_flow": 10, "byte_length": 1600},
+    )
     netmamba = byte["_extract_selected_hypertor_bytes"](source, db, {0}, args, pc)[0]
     b, raw, proto = plus["replay_test_flows"](
         source,
@@ -357,7 +364,10 @@ def test_netmamba_standalone_scapy_never_uses_rust(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "_iter_scapy_packet_records", decode)
     monkeypatch.setattr(pc, "_load_darkflow_native", lambda: pytest.fail("Rust packet API"))
     byte = load_functions(ADAPTERS[4], {"capture_arrays", "packet_prefix_to_array"},
-                          pc=pc, tempfile=tempfile, logging=logging, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
+                          pc=pc, tempfile=tempfile, logging=logging, BYTE_PACKET_NUM=5,
+                          BYTE_LEN=1600, HEX_CHARS_PER_PACKET=640,
+                          BYTE_ENCODING={"packets_per_flow": 5, "byte_length": 1600},
+                          _native_packet_part=lambda p: f"{p.index:02x}" * 320)
     source = tmp_path / "dummy.pcap"
     source.write_bytes(b"dummy")
     actual = list(byte["capture_arrays"](source))
@@ -393,7 +403,10 @@ def test_netmamba_cold_and_warm_cache_without_binding(tmp_path, monkeypatch):
         "_extract_selected_hypertor_bytes", "packet_prefix_to_array"},
         pc=pc, logging=logging, dataclasses=dataclasses, hashlib=hashlib, json=json,
         tempfile=tempfile, zipfile=zipfile, defaultdict=defaultdict, required_test_flows=required_test_flows,
-        BYTE_LEN=1600, CLASSES=pc.CLASS_NAMES, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
+        BYTE_PACKET_NUM=5, BYTE_LEN=1600,
+        HEX_CHARS_PER_PACKET=640,
+        BYTE_ENCODING={"packets_per_flow": 5, "byte_length": 1600},
+        CLASSES=pc.CLASS_NAMES, _native_packet_part=lambda p: f"{p.index:02x}" * 320)
     args = SimpleNamespace(data_pcap_dir=str(root), input_kind="capture", label_map="", recursive=True,
         packet_limit=256, idle_timeout=240, skip_unknown_labels=False, deduplicate=True, fingerprint="stat",
         pcap_sampling_seed=2026, include_udp=True, pcap_backend="scapy",

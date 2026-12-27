@@ -29,20 +29,20 @@ replay uses Scapy directly; its model environment needs no binding.
 ## Shared flow lifecycle
 
 - One capture owns one independent flow table. A bidirectional key includes
-  IP version, protocol and both IP/port endpoints. The binding admits TCP,
-  UDP, ICMPv4 and ICMPv6, matching the protocols decoded by RustiFlow's
-  shared `PacketFeatures`/`FlowTable`. UDP is enabled by default; disable it
-  explicitly with `--include_udp=false` (HyperTor) or `--no-include-udp`
-  (experiment adapters). ICMP has zero transport ports and remains isolated
-  by IP version, protocol and endpoint pair. Different protocols cannot merge.
+  IP version, protocol and both IP/port endpoints. TCP is the default and is
+  the required policy for Tor/LEXNet. `include_udp=True` / `--include-udp`
+  explicitly opts into UDP, ICMPv4 and ICMPv6 for non-Tor experiments. ICMP has
+  zero transport ports and remains isolated by IP version, protocol and
+  endpoint pair. Different protocols cannot merge.
 - Identity is the first capture record ordinal, local to its source-specific
   raw SQLite file. The same endpoint tuple can produce several independent flows.
   A SYN or SYN-ACK, even with a different sequence number, does not split a
   live tuple. RST or both FINs acknowledged closes the flow. After any export,
   the next packet of that tuple starts a new flow (including ACK/DATA/FIN/RST).
   No retired-tuple history or handshake admission gate is used.
-- HyperTor defaults to idle=30 and active=120 seconds for **TCP, UDP and ICMP flows**;
-  these are HyperTor experiment settings, not the standalone Rust defaults.
+- HyperTor defaults to idle=30 and active=120 seconds for the selected
+  protocol set (TCP-only by default). The Python `FlowReader` uses the same
+  defaults and a five-second expiration sweep.
   DarkFlow compares elapsed whole seconds using integer truncation and strict
   `>` (idle=30 expires at 31 seconds, not at 30 seconds plus one microsecond).
   Zero is not disabled. Active expiry takes precedence over idle expiry.
@@ -53,21 +53,19 @@ replay uses Scapy directly; its model environment needs no binding.
   immediately before each update. End of capture exports remaining flows.
   Feature prefix truncation does not change membership, full packet count or
   observed flow duration.
-- Native flow ABI 3 uses raw capture timestamps; no timestamp-era filtering
-  is added to DarkFlow. Scapy excludes only extreme-time records before flow
-  membership and timeout processing. The existing reference is the median UTC
-  day of the first 4096 records (valid timestamps only), with a ±180-day window
-  and a majority/EOF consistency check. A complete classic-PCAP record with an
-  invalid microsecond/nanosecond fraction is skipped at its verified record
-  boundary. Truncated/structurally invalid records still use the safe prefix
-  policy. Ambiguous or unstable reference dates fail without publishing a cache.
-  The backend-specific policy is part of raw-cache identity; the backends need
-  not produce identical flows for timestamp-corrupt captures.
+- Native flow ABI 4 and Scapy both use the original capture clock at integer
+  microsecond precision. Scapy does not normalize timestamps to a median day
+  or drop extreme-time records. A record with an invalid timestamp or corrupt
+  framing follows the same safe-prefix rule as DarkFlow: complete records
+  before the corrupt tail are retained, and the parser stops at the invalid
+  record. This keeps timeout sweeps, flow boundaries and packet sequence times
+  aligned across backends.
 - Direction follows the first observed endpoint, except that a first SYN-ACK identifies the responder and reverses orientation. The raw 15-plane matrix
   keeps IP packet length, signed relative integer microseconds, flags, TTL
-  and fragment indicators. `pkt_usec_seq[i]` is `floor(t_i_ns / 1000) -
-  floor(t_first_ns / 1000)`, not IAT. DarkFlow's native CSV and flow binding
-  export signed integer relative microseconds, even if capture order regresses.
+  and fragment indicators. `pkt_usec_seq[i]` is `max(0, floor(t_i_ns / 1000) -
+  floor(t_first_ns / 1000))`, not IAT. This is Rust's `saturating_sub` behavior:
+  if capture order regresses before the first packet timestamp, elapsed time
+  is zero rather than negative.
   Nanosecond fractions below a microsecond are not retained by this feature.
   Raw SQLite and NetMamba+ FT caches preserve the source order/time. For derived
   sequences only, stable chronological sorting moves all packet fields and TCP
@@ -91,7 +89,7 @@ in HyperTor. A native tail-only truncation can preserve complete records.
 Raw cache publishing is atomic. Per-capture effective backend and failure
 reason are recorded in statistics and paired-view metadata.
 
-Raw schema version 19, view version 22 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
+Raw schema version 20, view version 22 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
 choices and their effective per-capture provenance enter cache identity.
 Byte and paired feature cache identities include the raw version and flow mode.
 Experiment directory names also include the new `flowdarkflow` tag. Re-extract and
@@ -110,12 +108,9 @@ splits by PCAP. Compare raw, eligible and retained counts, packet counts,
 durations and per-capture fallback before attributing accuracy changes to
 flow extraction. The native cause histogram separates idle, active, reset/FIN and EOF;
 raw logs report total/accepted/rejected records. The legacy continuation-discard
-counter stays zero for the new contract. Scapy reports
-`timestamp_outlier_packet_count` (all flagged records),
-`timestamp_excluded_transport_packet_count` (decoded TCP/UDP/ICMP records dropped
-before membership), and `timestamp_invalid_packet_count` (records with missing
-or invalid time that were never decoded/admitted). Legacy whole-flow quarantine
-counters are zero for Scapy. Healthy records of a flow remain eligible.
+counter stays zero for the new contract. Timestamp outlier/exclusion counters
+are zero because neither backend drops records based on timestamp era. Healthy
+complete records before a corrupt tail remain eligible.
 Do not infer parser packet loss from a smaller flow count alone. A matching lifecycle does not imply identical decoder
 coverage for malformed captures or uncommon linktypes.
 
@@ -147,7 +142,7 @@ baseline-specific feature builders.
 PYTHONPATH=. pytest -q tests/test_cic_flow_partition.py tests/test_darkflow_native.py \
   tests/test_pcap_fallback_policy.py tests/test_pcap_cache.py \
   tests/test_baseline_flow_replay.py tests/test_adaptive_query_commands.py \
-  tests/test_timestamp_quarantine.py tests/test_feature_extraction_integrity.py \
+  tests/test_timestamp_policy_parity.py tests/test_feature_extraction_integrity.py \
   tests/test_netmambaplus_ft_augmentation.py
 ```
 
@@ -158,4 +153,4 @@ without the native compiler or GPU.
 
 ### Diagnosing low flow counts
 
-`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, or EOF. Each timeout exports one prefix-bearing flow instance; the next packet of that tuple can start another instance. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, per-protocol TCP/UDP/ICMP counts, stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.
+`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, or EOF. Each timeout exports one prefix-bearing flow instance; the next packet of that tuple can start another instance. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, per-protocol counts (TCP-only by default), stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.

@@ -454,6 +454,10 @@ def comparison_commands(args, cfg):
                 if args.gpu == "-1":
                     flags += ["--device", "cpu"]
 
+                min_flow_packets = (
+                    args.lexnet_min_flow_packets if model == "LEXNet"
+                    else args.drop_seq_len
+                )
                 if model in ("NetMamba", "NetMambaPlus"):
                     # Keep the adapter's default model root unless the caller
                     # already supplied one. Python and checkpoint paths are
@@ -461,7 +465,6 @@ def comparison_commands(args, cfg):
                     env["NETMAMBA_ROOT"] = os.environ.get(
                         "NETMAMBA_ROOT", str(model_root)
                     )
-                    env["MIN_FLOW_PACKETS"] = str(args.drop_seq_len)
                     env["PCAP_SAMPLING_SEED"] = str(args.sampling_seed)
                     checkpoint_names = (
                         ("NETMAMBA_CHECKPOINT", "CHECKPOINT")
@@ -510,10 +513,15 @@ def comparison_commands(args, cfg):
                         "--val-episodes",
                         str(args.val_episodes),
                         "--drop-seq-len",
-                        str(args.drop_seq_len),
+                        str(min_flow_packets),
                     ]
                     if model == "LEXNet":
                         env["LEXNET_ROOT"] = str(model_root)
+                        env["MIN_FLOW_PACKETS"] = str(args.lexnet_min_flow_packets)
+                        env["SEQLEN"] = str(args.lexnet_seqlen)
+                        env["PACKET_LIMIT"] = str(
+                            args.lexnet_packet_limit or args.lexnet_seqlen
+                        )
                         flags += ["--data-seed", str(args.sampling_seed)]
                     else:
                         baseline_height = 2 if model == "MetaRockETC" else 3
@@ -591,6 +599,11 @@ def supervised_commands(args, cfg, dataset):
             "PCAP_SAMPLING_SEED": str(args.sampling_seed),
             "MIN_FLOW_PACKETS": str(args.drop_seq_len),
             "PACKET_LIMIT": "256",
+            "LEXNET_MIN_FLOW_PACKETS": str(args.lexnet_min_flow_packets),
+            "LEXNET_SEQLEN": str(args.lexnet_seqlen),
+            "LEXNET_PACKET_LIMIT": str(
+                args.lexnet_packet_limit or args.lexnet_seqlen
+            ),
             "IDLE_TIMEOUT": str(args.idle_timeout),
             "ACTIVE_TIMEOUT": str(args.active_timeout),
             "INCLUDE_UDP": str(int(args.include_udp)),
@@ -2246,6 +2259,18 @@ def parser():
         help="Maximum eligible original flows per class; 0 uses every eligible flow.",
     )
     p.add_argument("--drop-seq-len", type=int, default=5)
+    p.add_argument(
+        "--lexnet-min-flow-packets", type=int, default=16,
+        help="Minimum real packets per LEXNet flow (16..--lexnet-seqlen)",
+    )
+    p.add_argument(
+        "--lexnet-seqlen", type=int, default=20,
+        help="LEXNet packet sequence length (16..1024); independent of other baselines' --seq-len",
+    )
+    p.add_argument(
+        "--lexnet-packet-limit", type=int, default=None,
+        help="Raw packets retained per LEXNet flow; defaults to --lexnet-seqlen",
+    )
     p.add_argument("--simulation-seeds", default="2026,2026")
     p.add_argument(
         "--simulation-samples",
@@ -2282,7 +2307,7 @@ def parser():
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
-        "--include-udp", action=argparse.BooleanOptionalAction, default=True
+        "--include-udp", action=argparse.BooleanOptionalAction, default=False
     )
     p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
     p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=True)
@@ -2330,6 +2355,9 @@ def main():
         or not 0 <= args.val_fraction < 1
         or not 2 <= args.seq_len <= 256
         or not 2 <= args.drop_seq_len <= 256
+        or not 16 <= args.lexnet_min_flow_packets <= args.lexnet_seqlen
+        or not 16 <= args.lexnet_seqlen <= 1024
+        or not args.lexnet_seqlen <= (args.lexnet_packet_limit or args.lexnet_seqlen) <= 1024
         or (args.n_way is not None and args.n_way < 2)
         or args.samples_per_label < 0
         or args.simulation_samples < 0

@@ -16,7 +16,7 @@ flags.DEFINE_bool(
 flags.DEFINE_integer(
     "pcap_packet_limit",
     256,
-    "Cache at most this many original packets per IP flow (TCP/UDP/ICMP); >= target_seq_len.",
+    "Cache at most this many original packets per flow; >= target_seq_len.",
 )
 flags.DEFINE_enum(
     "pcap_backend",
@@ -38,8 +38,8 @@ flags.DEFINE_float(
 flags.DEFINE_integer("pcap_active_timeout", 120, "Maximum flow age in seconds (strict expiry).")
 flags.DEFINE_bool(
     "include_udp",
-    True,
-    "Include UDP flows alongside TCP; ICMPv4/v6 are always included (default: true).",
+    False,
+    "Opt in to UDP and ICMPv4/v6 flows; default is TCP-only (suitable for Tor).",
 )
 flags.DEFINE_string(
     "pcap_label_map",
