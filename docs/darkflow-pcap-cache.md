@@ -43,10 +43,11 @@ dataset admission policy; it does not change flow keying or lifecycle.
   identifies the responder and reverses orientation. The binding returns the
   oriented `BasicFlow` endpoints so HyperTor's tuple inventory uses the same
   identity as the Rust flow table.
-- HyperTor defaults to idle=30 and active=120 seconds. The FlowReader uses the
-  same integer-microsecond capture clock and five-second expiration sweep as
-  the offline CLI. Elapsed whole seconds are compared with strict `>`; idle=30
-  expires at 31 seconds, not at 30 seconds plus one microsecond. Zero is not
+- HyperTor's shared adapter defaults are idle=30 and active=120 seconds. The
+  FlowReader uses the same integer-microsecond capture clock and 60-second
+  expiration sweep as the offline CLI. Elapsed whole seconds are compared
+  with strict `>`; idle=30 expires at 31 seconds, not at 30 seconds plus one
+  microsecond. Zero is not
   disabled. Active expiry takes precedence over idle expiry. Sweeps run on the
   current capture timestamp, including nontransport records, and a matching
   tuple is checked immediately before each update. End of capture exports
@@ -91,8 +92,11 @@ arrays always come from the native DarkFlow flow inventory.
 
 Raw cache publishing is atomic. Per-capture metadata records the fixed
 `darkflow` parser/flow contract; no fallback backend or fallback reason exists.
-A missing or incompatible extension is a setup error. A damaged tail can be
-recovered by the native reader while preserving complete records before it.
+A missing or incompatible extension is a setup error. A malformed or
+truncated capture (including an `incomplete record at offset ...` parser error)
+is skipped as a whole source PCAP; its error type, message and byte offset are
+written to the `pcap_errors` report. Other valid PCAPs continue to load. The
+reader does not silently keep a prefix from a damaged capture.
 
 This patch bumps the raw cache to version 21, keeps the model-view cache at
 version 22, bumps the NetMamba byte cache to schema 6 and the NetMamba+ paired

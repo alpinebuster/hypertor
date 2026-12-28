@@ -462,10 +462,7 @@ def comparison_commands(args, cfg):
                 if args.gpu == "-1":
                     flags += ["--device", "cpu"]
 
-                min_flow_packets = (
-                    args.lexnet_min_flow_packets if model == "LEXNet"
-                    else effective_min_flow_packets(args)
-                )
+                min_flow_packets = effective_min_flow_packets(args, model)
                 if model in ("NetMamba", "NetMambaPlus"):
                     # Keep the adapter's default model root unless the caller
                     # already supplied one. Python and checkpoint paths are
@@ -527,8 +524,10 @@ def comparison_commands(args, cfg):
                         flags += ["--drop-seq-len", str(min_flow_packets)]
                     if model == "LEXNet":
                         env["LEXNET_ROOT"] = str(model_root)
-                        env["MIN_FLOW_PACKETS"] = str(args.lexnet_min_flow_packets)
+                        env["MIN_FLOW_PACKETS"] = str(min_flow_packets)
                         env["SEQLEN"] = str(effective_lexnet_seqlen(args))
+                        env["IDLE_TIMEOUT"] = str(args.lexnet_idle_timeout)
+                        env["ACTIVE_TIMEOUT"] = str(args.lexnet_active_timeout)
                         env["PACKET_LIMIT"] = str(
                             args.lexnet_packet_limit or effective_lexnet_seqlen(args)
                         )
@@ -606,17 +605,20 @@ def supervised_commands(args, cfg, dataset):
             "SPLIT_SEED": str(args.split_seed),
             "SAMPLES_PER_LABEL": str(args.samples_per_label),
             "PCAP_SAMPLING_SEED": str(args.sampling_seed),
-            "MIN_FLOW_PACKETS": str(effective_min_flow_packets(args)),
+            "MIN_FLOW_PACKETS": str(effective_min_flow_packets(args, method)),
             "SEQLEN": str(args.seq_len),
             "PACKET_LIMIT": "256" if method == "netmamba" else str(effective_packet_limit(args)),
             "NETMAMBAPLUS_SEQLEN": str(args.seq_len),
-            "LEXNET_MIN_FLOW_PACKETS": str(args.lexnet_min_flow_packets),
             "LEXNET_SEQLEN": str(effective_lexnet_seqlen(args)),
             "LEXNET_PACKET_LIMIT": str(
                 args.lexnet_packet_limit or effective_lexnet_seqlen(args)
             ),
-            "IDLE_TIMEOUT": str(args.idle_timeout),
-            "ACTIVE_TIMEOUT": str(args.active_timeout),
+            "IDLE_TIMEOUT": str(
+                args.lexnet_idle_timeout if method == "lexnet" else args.idle_timeout
+            ),
+            "ACTIVE_TIMEOUT": str(
+                args.lexnet_active_timeout if method == "lexnet" else args.active_timeout
+            ),
             "INCLUDE_UDP": str(int(args.include_udp)),
             "PCAP_BACKEND": args.pcap_backend,
             "PCAP_DEDUPLICATE": str(int(args.pcap_deduplicate)),
@@ -686,6 +688,14 @@ def effective_packet_limit(args):
     return value
 
 
+def effective_min_flow_packets(args, model=None):
+    """Resolve the one shared minimum-flow setting, enforcing LEXNet's 16 floor."""
+    requested = int(getattr(args, "min_flow_packets", 5))
+    if model is not None and str(model).lower() == "lexnet":
+        requested = max(requested, int(getattr(args, "lexnet_min_flow_packets", 16)))
+    return requested
+
+
 def effective_lexnet_seqlen(args):
     """LEXNet keeps its paper default (20) unless a shared or local length is set."""
     value = getattr(args, "lexnet_seqlen", None)
@@ -700,7 +710,9 @@ def _launcher_setting(name, default):
 def comparison_split_tag(args, model):
     """Reconstruct the exact split tag emitted by each comparison launcher."""
     train = _tag_decimal(args.train_fraction)
-    idle = _tag_decimal(args.idle_timeout)
+    idle_timeout = args.lexnet_idle_timeout if model == "LEXNet" else args.idle_timeout
+    active_timeout = args.lexnet_active_timeout if model == "LEXNet" else args.active_timeout
+    idle = _tag_decimal(idle_timeout)
     backend = "scapy" if model == "NetMamba" else args.pcap_backend
     if model == "MetaRockETC":
         prefix = (
@@ -712,11 +724,12 @@ def comparison_split_tag(args, model):
     if model == "LEXNet":
         lex_packet_limit = args.lexnet_packet_limit or effective_lexnet_seqlen(args)
         prefix += (
-            f"_seqlen{effective_lexnet_seqlen(args)}_minflow{args.lexnet_min_flow_packets}"
+            f"_seqlen{effective_lexnet_seqlen(args)}_minflow{effective_min_flow_packets(args, model)}"
             f"_packet{lex_packet_limit}"
         )
+    sweep_tag = "_sweep60" if model == "LEXNet" else ""
     prefix += (
-        f"_backend{backend}_flowdarkflow_idle{idle}_active{args.active_timeout}"
+        f"_backend{backend}_flowdarkflow_idle{idle}_active{active_timeout}{sweep_tag}"
         f"_udp{int(args.include_udp)}_dedup{int(args.pcap_deduplicate)}_"
     )
 
@@ -2312,6 +2325,15 @@ def parser():
         help="Maximum eligible original flows per class; 0 uses every eligible flow.",
     )
     p.add_argument(
+        "--min-flow-packets",
+        type=int,
+        default=5,
+        help=(
+            "Minimum packets per flow for the shared baselines; LEXNet applies "
+            "its separate minimum of at least 16 using this same setting."
+        ),
+    )
+    p.add_argument(
         "--lexnet-min-flow-packets", type=int, default=16,
         help="Minimum real packets per LEXNet flow (16..--lexnet-seqlen)",
     )
@@ -2365,6 +2387,8 @@ def parser():
     p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
+    p.add_argument("--lexnet-idle-timeout", type=float, default=120.0)
+    p.add_argument("--lexnet-active-timeout", type=int, default=3600)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--collect-only", action="store_true")
@@ -2423,7 +2447,7 @@ def main():
         or not 16 <= args.seq_len <= 1024
         or not 2 <= effective_min_flow_packets(args) <= args.seq_len
         or not args.seq_len <= args.packet_limit <= 1024
-        or not 16 <= args.lexnet_min_flow_packets <= effective_lexnet_seqlen(args)
+        or not 16 <= effective_min_flow_packets(args, "LEXNet") <= effective_lexnet_seqlen(args)
         or not 16 <= effective_lexnet_seqlen(args) <= 1024
         or not effective_lexnet_seqlen(args) <= (args.lexnet_packet_limit or effective_lexnet_seqlen(args)) <= 1024
         or (args.n_way is not None and args.n_way < 2)

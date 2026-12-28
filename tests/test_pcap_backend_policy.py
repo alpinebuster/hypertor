@@ -54,6 +54,16 @@ def test_collect_raw_sources_skips_bad_capture_without_fallback(tmp_path, monkey
     assert "fallback_pcaps" not in payload
 
 
+def test_native_incomplete_record_error_is_a_skippable_bad_capture(tmp_path):
+    path = tmp_path / "truncated.pcap"
+
+    def read(*_args, **_kwargs):
+        raise RuntimeError("incomplete record at offset 34402261")
+
+    with pytest.raises(pc.PcapReadError, match="incomplete record at offset 34402261"):
+        pc._read_native_capture(path, read)
+
+
 def test_sequence_manifest_accepts_only_native_darkflow():
     native = [{
         "flow_mode": "darkflow",

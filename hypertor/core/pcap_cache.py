@@ -44,14 +44,14 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 21
+RAW_CACHE_VERSION = 22
 VIEW_CACHE_VERSION = 22  # Signed length/elapsed-time/IAT model view.
 # Single flow contract: native DarkFlow bidirectional IP-flow lifecycle.
 DARKFLOW_IDLE_TIMEOUT = 30.0
 FLOW_MODE = "darkflow"
 DARKFLOW_FLOW_API_VERSION = 5
 DARKFLOW_ACTIVE_TIMEOUT = 120
-DARKFLOW_EXPIRATION_CHECK_INTERVAL = 5
+DARKFLOW_EXPIRATION_CHECK_INTERVAL = 60
 PARSER_BACKENDS = ("darkflow",)
 DARKFLOW_API_VERSION = 3
 UNLABELED_ID = -1
@@ -189,6 +189,7 @@ class PcapOptions:
     packet_limit: int = 256
     idle_timeout: float = DARKFLOW_IDLE_TIMEOUT
     active_timeout: int = DARKFLOW_ACTIVE_TIMEOUT
+    expiration_check_interval: int = DARKFLOW_EXPIRATION_CHECK_INTERVAL
     label_map: str = ""
     strict_labels: bool = True
     deduplicate: bool = True
@@ -238,11 +239,11 @@ def _raw_parse_options(options: PcapOptions) -> dict[str, Any]:
         "packet_limit": int(options.packet_limit),
         "idle_timeout": float(options.idle_timeout),
         "active_timeout": int(options.active_timeout),
+        "expiration_check_interval": int(options.expiration_check_interval),
         "include_udp": bool(options.include_udp),
         "protocol_policy": "tcp-udp-icmp-v2" if options.include_udp else "tcp-only-v1",
         "flow_mode": options.flow_mode,
         "parser_backend": options.parser_backend,
-        "expiration_check_interval": DARKFLOW_EXPIRATION_CHECK_INTERVAL,
         "reopen_policy": "any-ip-flow-after-export-v2",
         "timeout_policy": "darkflow-flowtable-strict-whole-seconds-v3",
         # The shared RustiFlow/DarkFlow reader owns the capture clock and
@@ -562,7 +563,8 @@ def _read_native_capture(path, read, *args, **kwargs):
         if (
             re.match(
                 r"^(?:corrupt (?:record|interface|packet) at offset \d+:|"
-                r"corrupt file:|capture ends inside record at offset \d+|"
+                r"corrupt file:|incomplete record at offset \d+|"
+                r"capture ends inside record at offset \d+|"
                 r"unsupported obsolete pcapng Packet Block at offset \d+|"
                 r"unsupported PCAP linktype \d+)", message
             )
@@ -625,6 +627,16 @@ def _validate_pcap_options(options):
     idle = options.idle_timeout
     if not math.isfinite(idle) or idle < 0 or idle != int(idle) or idle >= 2**64:
         raise ValueError("PCAP idle_timeout must be whole nonnegative seconds")
+    sweep = options.expiration_check_interval
+    if (
+        isinstance(sweep, bool)
+        or not isinstance(sweep, (int, np.integer))
+        or int(sweep) <= 0
+        or int(sweep) > 2**63 // 1_000_000
+    ):
+        raise ValueError(
+            "PCAP expiration_check_interval must be a positive whole number of seconds"
+        )
     if options.packet_limit < 1:
         raise ValueError("PCAP packet_limit must be positive")
 
@@ -649,7 +661,7 @@ def _native_flow_reader(path, options):
         str(path),
         active_timeout=int(options.active_timeout),
         idle_timeout=int(options.idle_timeout),
-        expiration_check_interval=DARKFLOW_EXPIRATION_CHECK_INTERVAL,
+        expiration_check_interval=int(options.expiration_check_interval),
         include_udp=options.include_udp,
         packet_limit=options.packet_limit,
     )
@@ -856,7 +868,7 @@ def _extract_to_sqlite(
         options.parser_backend,
         options.include_udp,
         options.packet_limit,
-        options.idle_timeout, options.active_timeout, DARKFLOW_EXPIRATION_CHECK_INTERVAL,
+        options.idle_timeout, options.active_timeout, options.expiration_check_interval,
     )
 
     try:
@@ -1074,6 +1086,20 @@ def _replay_darkflow_selected(path, database, wanted, encode, options, identity,
     return result
 
 
+def _apply_min_flow_packets_environment(augmentation):
+    """Apply the single shared MIN_FLOW_PACKETS override, if supplied."""
+    raw = os.environ.get("MIN_FLOW_PACKETS")
+    if raw is None or raw == "":
+        return augmentation
+    try:
+        minimum = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("MIN_FLOW_PACKETS must be a positive integer") from exc
+    if minimum < 1:
+        raise ValueError("MIN_FLOW_PACKETS must be a positive integer")
+    return dataclasses.replace(augmentation, drop_seq_len=minimum)
+
+
 def _replay_selected_flows(
     path, database, wanted_ids, encode, *, progress_interval: float = 5.0
 ):
@@ -1114,7 +1140,13 @@ def _replay_selected_flows(
     options = PcapOptions(
         **{
             key: parser_options[key]
-            for key in ("packet_limit", "idle_timeout", "active_timeout", "include_udp")
+            for key in (
+                "packet_limit",
+                "idle_timeout",
+                "active_timeout",
+                "expiration_check_interval",
+                "include_udp",
+            )
         },
         parser_backend=parser_options.get("parser_backend", "darkflow"),
     )
@@ -1994,11 +2026,16 @@ def load_pcap_dataset(
     fraction = getattr(data_config, "pcap_train_fraction", 0.0)
     split_seed = getattr(data_config, "pcap_split_seed", 2026)
     split = data_config.ds_split if fraction else "all"
+    val_fraction = float(getattr(data_config, "val_fraction", 0.0))
     if fraction and (
-        not 0 < fraction < 1 or split not in {"train", "test"} or split_seed < 0
+        not 0 < fraction < 1
+        or split not in {"train", "val", "test"}
+        or split_seed < 0
+        or not 0 <= val_fraction < 1
+        or (split == "val" and val_fraction <= 0)
     ):
         raise ValueError("Invalid PCAP train/test split configuration")
-    if augmentation is not None and split == "test":
+    if augmentation is not None and split in {"val", "test"}:
         augmentation = dataclasses.replace(
             augmentation,
             simulate_nagle=False,
@@ -2022,6 +2059,8 @@ def load_pcap_dataset(
         )
     ):
         raise ValueError("Use `load_unlabeled_pcap_dataset` for auxiliary traffic")
+    if augmentation is not None:
+        augmentation = _apply_min_flow_packets_environment(augmentation)
     if augmentation.num_newold_flows != 1:
         raise ValueError("Direct PCAP adapter currently requires --newold_flows=1")
 
@@ -2123,6 +2162,7 @@ def load_pcap_dataset(
         "num_samples_per_label": int(data_config.num_samples_per_label),
         "split": split,
         "train_fraction": fraction,
+        "val_fraction": val_fraction if fraction else 0.0,
         "split_seed": split_seed,
         "minimum_test_flows": int(getattr(data_config, "pcap_min_test_flows", 0)),
     }
@@ -2187,13 +2227,36 @@ def load_pcap_dataset(
                     train_refs, test_refs, split_details = split_flow_references(
                         selected, fraction, split_seed, min_test_flows
                     )
-                    split_selected = train_refs if split == "train" else test_refs
+                    fit_refs, val_refs = train_refs, {}
+                    if split in {"train", "val"} and val_fraction > 0:
+                        fit_refs, val_refs, _val_details = split_flow_references(
+                            train_refs,
+                            1.0 - val_fraction,
+                            split_seed + 1,
+                            min_test_flows=1,
+                        )
+                    if split == "train":
+                        split_selected = fit_refs
+                    elif split == "val":
+                        split_selected = val_refs
+                    else:
+                        split_selected = test_refs
                     statistics["split_statistics"] = {
                         "split": split,
                         "train_fraction": fraction,
+                        "validation_fraction": val_fraction,
                         "split_seed": split_seed,
+                        "validation_split_seed": split_seed + 1,
                         "minimum_test_flows": min_test_flows,
-                        "per_class": split_details,
+                        "per_class": {
+                            label: {
+                                **details,
+                                "fit_flows": int(len(fit_refs.get(int(label), ()))),
+                                "validation_flows": int(len(val_refs.get(int(label), ()))),
+                                "test_flows": int(len(test_refs.get(int(label), ()))),
+                            }
+                            for label, details in split_details.items()
+                        },
                         "class_counts": {
                             str(label): len(refs)
                             for label, refs in split_selected.items()

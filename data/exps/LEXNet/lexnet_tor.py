@@ -45,6 +45,76 @@ C = 32
 SOURCE_SCHEDULE_VERSION = "lexnet-official-epoch-schedule-v1"
 LEXNET_SOURCE_FEATURES = ("pkt_dir_seq", "pkt_len_seq")
 COEFS = dict(crs_ent=1.0, clst=0.8, sep=-0.08, reg_protos=1e-3, reg_last=1e-4)
+BATCH_LOG_EVERY = 1
+_BATCH_LOG_COUNT = 0
+_BATCH_LOG_CONTEXT = "LEXNet"
+
+
+def configure_batch_logging(every=1):
+    """Log compact input/output diagnostics every N train/eval batches; 0 disables."""
+    global BATCH_LOG_EVERY, _BATCH_LOG_COUNT
+    value = int(every)
+    if value < 0:
+        raise ValueError("batch_log_every must be nonnegative (0 disables batch logs)")
+    BATCH_LOG_EVERY = value
+    _BATCH_LOG_COUNT = 0
+
+
+def _tensor_summary(value):
+    value = torch.as_tensor(value).detach()
+    flat = value.reshape(-1)
+    finite = flat[torch.isfinite(flat)] if flat.is_floating_point() else flat
+    if finite.numel():
+        stats = {
+            "min": float(finite.min().cpu()),
+            "max": float(finite.max().cpu()),
+            "mean": float(finite.float().mean().cpu()),
+            "std": float(finite.float().std(unbiased=False).cpu()),
+        }
+    else:
+        stats = {"min": None, "max": None, "mean": None, "std": None}
+    stats.update(
+        shape=list(value.shape),
+        dtype=str(value.dtype),
+        device=str(value.device),
+        nonfinite=int(flat.numel() - finite.numel()),
+        head=[float(v) for v in flat[:8].float().cpu().tolist()],
+    )
+    return stats
+
+
+def log_batch_io(context, x, y, logits, loss=None, distances=None):
+    """Print compact per-batch input, target and model-output diagnostics."""
+    global _BATCH_LOG_COUNT
+    _BATCH_LOG_COUNT += 1
+    if BATCH_LOG_EVERY <= 0 or (_BATCH_LOG_COUNT - 1) % BATCH_LOG_EVERY:
+        return
+
+    target = torch.as_tensor(y).detach().reshape(-1).long().cpu()
+    prediction = torch.as_tensor(logits).detach().argmax(dim=1).reshape(-1).cpu()
+    labels, counts = torch.unique(target, return_counts=True)
+    predicted, predicted_counts = torch.unique(prediction, return_counts=True)
+    output = {
+        "logits": _tensor_summary(logits),
+        "label_hist": {
+            str(int(k)): int(v) for k, v in zip(labels.tolist(), counts.tolist())
+        },
+        "pred_hist": {
+            str(int(k)): int(v)
+            for k, v in zip(predicted.tolist(), predicted_counts.tolist())
+        },
+        "accuracy_pct": (
+            float((prediction == target).float().mean()) * 100.0
+            if len(target)
+            else None
+        ),
+    }
+    if loss is not None:
+        output["loss"] = float(torch.as_tensor(loss).detach().cpu())
+    if distances is not None:
+        output["prototype_distances"] = _tensor_summary(distances)
+    record = {"context": context, "input": _tensor_summary(x), "output": output}
+    print("[LEXNet batch] " + json.dumps(record, sort_keys=True), flush=True)
 
 
 def configure_sequence_length(seqlen):
@@ -123,7 +193,7 @@ def load_pool(args, augment):
         recursive=args.recursive,
         packet_limit=args.packet_limit,
         idle_timeout=args.idle_timeout,
-        active_timeout=getattr(args, "active_timeout", 120),
+        active_timeout=getattr(args, "active_timeout", 3600),
         label_map=args.label_map,
         strict_labels=True,
         deduplicate=args.deduplicate,
@@ -326,11 +396,15 @@ def transform(x, scalers):
 def normalized_pool(data, scalers):
     result = {}
     for k, (b, a) in data.items():
-        b = transform(b, scalers)
+        b = (
+            transform(b, scalers)
+            if len(b)
+            else np.empty((0, 1, T, 2), dtype=np.float32)
+        )
         a = (
             transform(a.reshape(-1, T), scalers).reshape(len(b), a.shape[1], 1, T, 2)
-            if a.shape[1]
-            else np.empty((len(b), 0, 1, T, 2), np.float32)
+            if a.shape[1] and len(b)
+            else np.empty((len(b), a.shape[1], 1, T, 2), np.float32)
         )
         result[k] = b, a
     return result
@@ -403,8 +477,8 @@ def proto_owners(model):
     return model.prototype_class_identity.argmax(1).tolist()
 
 
-def loss_fn(model, x, y):
-    logits, distances = model(x)
+def loss_fn(model, x, y, outputs=None):
+    logits, distances = model(x) if outputs is None else outputs
     mask = model.prototype_class_identity.to(y.device)[..., y].T
     max_dist = math.prod(model.prototype_shape[1:])
     # Official objective including masks and L2 norm regularizers.
@@ -474,16 +548,26 @@ def is_source_push_epoch(epoch, args):
         and epoch % args.source_push_freq == 0
     )
 
-def source_epoch(model, opt, base, augmented, labels, args, device, rng):
+def source_epoch(
+    model, opt, base, augmented, labels, args, device, rng, *, epoch=None, phase="source"
+):
     """One complete shuffled pass over original source Flows."""
+    global _BATCH_LOG_CONTEXT
     order = rng.permutation(len(labels))
     losses = []
-    for start in range(0, len(order), args.source_batch_size):
+    total_batches = math.ceil(len(order) / args.source_batch_size)
+    for batch_index, start in enumerate(range(0, len(order), args.source_batch_size), 1):
         ids = order[start : start + args.source_batch_size]
         x = draw_views(base[ids], augmented[ids], args.aug_probability, rng)
-        losses.append(
-            update(model, opt, tensor(x, device), tensor(labels[ids], device))
+        previous_context = _BATCH_LOG_CONTEXT
+        _BATCH_LOG_CONTEXT = (
+            f"source epoch={epoch if epoch is not None else '?'} phase={phase} "
+            f"batch={batch_index}/{total_batches}"
         )
+        try:
+            losses.append(update(model, opt, tensor(x, device), tensor(labels[ids], device)))
+        finally:
+            _BATCH_LOG_CONTEXT = previous_context
     if not losses:
         raise ValueError("LEXNet source epoch received no training Flows")
     return float(np.mean(losses))
@@ -504,9 +588,11 @@ def stage(model, mode):
 
 def update(model, opt, x, y):
     opt.zero_grad(set_to_none=True)
-    loss = loss_fn(model, x, y)
+    logits, distances = model(x)
+    loss = loss_fn(model, x, y, outputs=(logits, distances))
     loss.backward()
     opt.step()
+    log_batch_io(_BATCH_LOG_CONTEXT, x, y, logits, loss, distances)
     return float(loss.detach())
 
 
@@ -772,7 +858,18 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
         phase = "warm" if segment_epoch < args.source_warm_epochs else "joint"
         stage(model, phase)
         active_opt = warm_opt if phase == "warm" else joint_opt
-        loss = source_epoch(model, active_opt, b, a, y, args, device, rng)
+        loss = source_epoch(
+            model,
+            active_opt,
+            b,
+            a,
+            y,
+            args,
+            device,
+            rng,
+            epoch=epoch,
+            phase=phase,
+        )
         if phase == "joint":
             scheduler.step()
 
@@ -802,9 +899,18 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
                 segment_epoch = 0
             elif args.source_push_last_epochs:
                 stage(model, "head")
-                for _ in range(args.source_push_last_epochs):
+                for head_epoch in range(1, args.source_push_last_epochs + 1):
                     source_epoch(
-                        model, head_opt, b, a, y, args, device, rng
+                        model,
+                        head_opt,
+                        b,
+                        a,
+                        y,
+                        args,
+                        device,
+                        rng,
+                        epoch=epoch,
+                        phase=f"push-head-{head_epoch}",
                     )
                     head_epochs += 1
 
@@ -999,6 +1105,7 @@ def initialize_target_from_source(args, source_state, chosen_labels, n, device):
 
 
 def adapt(args, source_state, chosen_labels, n, sb, sy, device):
+    global _BATCH_LOG_CONTEXT
     model, transfer_info = initialize_target_from_source(
         args, source_state, chosen_labels, n, device
     )
@@ -1010,7 +1117,12 @@ def adapt(args, source_state, chosen_labels, n, sb, sy, device):
 
     for step in range(1, args.ft_steps + 1):
         stage(model, "joint")
-        update(model, opt, sb, y)
+        previous_context = _BATCH_LOG_CONTEXT
+        _BATCH_LOG_CONTEXT = f"fewshot support joint_step={step}/{args.ft_steps}"
+        try:
+            update(model, opt, sb, y)
+        finally:
+            _BATCH_LOG_CONTEXT = previous_context
         if step == args.ft_steps or (
             args.ft_push_every and step % args.ft_push_every == 0
         ):
@@ -1027,8 +1139,13 @@ def adapt(args, source_state, chosen_labels, n, sb, sy, device):
                 opt = optimizer(model, args.ft_lr, args.ft_proto_lr, args.ft_head_lr)
 
     stage(model, "head")
-    for _ in range(args.ft_head_steps):
-        update(model, opt, sb, y)
+    for step in range(1, args.ft_head_steps + 1):
+        previous_context = _BATCH_LOG_CONTEXT
+        _BATCH_LOG_CONTEXT = f"fewshot support head_step={step}/{args.ft_head_steps}"
+        try:
+            update(model, opt, sb, y)
+        finally:
+            _BATCH_LOG_CONTEXT = previous_context
 
     # Remove stale gradients and optimizer state before query. Training peak includes them
     opt.zero_grad(set_to_none=True)
@@ -1080,9 +1197,19 @@ def evaluate(args, state, data, labels, n, device):
 
         with torch.no_grad():
             bs = args.query_batch_size or len(xq)
-            logits = torch.cat(
-                [model(xq[j : j + bs])[0] for j in range(0, len(xq), bs)]
-            )
+            query_logits = []
+            total_query_batches = math.ceil(len(xq) / bs)
+            for batch_index, start in enumerate(range(0, len(xq), bs), 1):
+                query_x = xq[start : start + bs]
+                batch_logits = model(query_x)[0]
+                query_logits.append(batch_logits)
+                log_batch_io(
+                    f"fewshot query episode={i} batch={batch_index}/{total_query_batches}",
+                    query_x,
+                    yq[start : start + bs],
+                    batch_logits,
+                )
+            logits = torch.cat(query_logits)
 
         sync(device)
         qt = (time.perf_counter() - start) * 1000
@@ -1139,6 +1266,7 @@ def signature(args, data, labels):
         "source_push_start",
         "source_push_last_epochs",
         "source_batch_size",
+        "batch_log_every",
         "joint_lr_step_size",
         "gamma_lr",
         "val_fraction",
@@ -1171,6 +1299,7 @@ def signature(args, data, labels):
         adaptive_query=bool(getattr(args, "adaptive_query", False)),
         k_shot_by_class=getattr(args, "k_shot_by_class", None),
         q_query_by_class=getattr(args, "q_query_by_class", None),
+        expiration_check_interval=pc.DARKFLOW_EXPIRATION_CHECK_INTERVAL,
         source_schedule=SOURCE_SCHEDULE_VERSION,
     )
     h = hashlib.sha256(
@@ -1361,7 +1490,7 @@ def parser():
         k_shot=10,
         q_query=15,
         samples_per_label=0,
-        drop_seq_len=16,
+        drop_seq_len=int(os.environ.get("MIN_FLOW_PACKETS", "16")),
         data_seed=2026,
         split_seed=2026,
         seed=2026,
@@ -1377,6 +1506,7 @@ def parser():
         source_push_last_epochs=20,
         source_batch_size=1024,
         batch_size=64,
+        batch_log_every=1,
         ft_steps=20,
         ft_push_every=0,
         ft_head_steps=5,
@@ -1400,9 +1530,9 @@ def parser():
         help="Maximum raw packets stored per flow; defaults to --seqlen and must be >= it",
     )
 
-    p.add_argument("--active-timeout", type=int, default=120)
+    p.add_argument("--active-timeout", type=int, default=3600)
     for k, v in dict(
-        idle_timeout=30.0,
+        idle_timeout=120.0,
         train_fraction=0.8,
         aug_probability=0.5,
         source_lr=0.001,
@@ -1598,6 +1728,7 @@ def smoke(args, reference=False):
 
 def main():
     args = parser().parse_args()
+    configure_batch_logging(args.batch_log_every)
     configure_sequence_length(args.seqlen)
     if args.packet_limit is None:
         args.packet_limit = T

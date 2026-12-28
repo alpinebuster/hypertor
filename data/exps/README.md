@@ -10,9 +10,12 @@ contract (native DarkFlow FlowTable lifecycle). Within this shared flow-cache
 pipeline, Scapy is reserved for the NetMamba/NetMamba+ byte modality. See
 [the PCAP cache contract](../../docs/darkflow-pcap-cache.md). Re-extract old
 `cicflowmeter` data and retrain; launcher output tags now use `flowdarkflow`.
-All adapters and HyperTor default to `IDLE_TIMEOUT=30`, `ACTIVE_TIMEOUT=120`
-(seconds). Cache identities include both timeouts, so old 5-second caches
-are not reused for the new configuration.
+The shared HyperTor/MAML/ProtoNet/MeTaRockETC adapters default to
+`IDLE_TIMEOUT=30`, `ACTIVE_TIMEOUT=120` seconds. LEXNet uses the native
+DarkFlow/RustiFlow CLI defaults `IDLE_TIMEOUT=120`, `ACTIVE_TIMEOUT=3600`.
+The native FlowReader expiration sweep is 60 seconds (matching DarkFlow's
+offline CLI); cache identities include the timeouts and sweep interval, so
+the older five-second-sweep raw caches are not reused.
 
 MAML, ProtoNet, MetaRockETC and few-shot LEXNet now wait 20 validation
 checks without improvement (default interval: 250 optimizer steps), rather

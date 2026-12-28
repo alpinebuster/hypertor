@@ -36,6 +36,33 @@ def test_fewshot_source_defaults_follow_official_lexnet_epoch_schedule(monkeypat
     assert args.val_patience == 0
 
 
+def test_lexnet_flow_reader_defaults_match_darkflow_rustiflow_contract(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["lexnet_tor.py"])
+    args = lexnet_tor.parser().parse_args()
+
+    assert args.idle_timeout == 120.0
+    assert args.active_timeout == 3600
+    assert args.batch_log_every == 1
+    assert lexnet_tor.pc.DARKFLOW_EXPIRATION_CHECK_INTERVAL == 60
+
+
+def test_batch_diagnostics_report_input_and_model_output(capsys):
+    lexnet_tor.configure_batch_logging(1)
+    lexnet_tor.log_batch_io(
+        "unit-test",
+        torch.tensor([[[[1.0, -1.0]]], [[[2.0, -2.0]]]]),
+        torch.tensor([0, 1]),
+        torch.tensor([[2.0, 0.0], [0.0, 2.0]]),
+        loss=torch.tensor(0.25),
+    )
+    output = capsys.readouterr().out
+    assert "[LEXNet batch]" in output
+    assert '"input"' in output
+    assert '"logits"' in output
+    assert '"label_hist"' in output
+    assert '"pred_hist"' in output
+
+
 def test_fewshot_source_uses_three_independent_upstream_optimizers():
     model = lexnet_tor.build_model(2, [0, 1], torch.device("cpu"))
     args = SimpleNamespace(

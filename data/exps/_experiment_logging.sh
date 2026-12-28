@@ -11,6 +11,8 @@ _EXPERIMENT_LOG_ENV_VARS=(
   HYPERTOR_PYTHON LEXNET_PYTHON NETMAMBA_PYTHON NETMAMBAPLUS_PYTHON CUDA_VISIBLE_DEVICES NUMBA_THREADS
   METHODS TRAIN_FRACTION VAL_FRACTION SPLIT_SEED INCLUDE_UDP PCAP_BACKEND PCAP_DEDUPLICATE
   LEXNET_DEVICE LEXNET_TRAIN_STEPS LEXNET_BATCH_SIZE LEXNET_VAL_EVERY LEXNET_VAL_PASSES LEXNET_VAL_PATIENCE LEXNET_VAL_MIN_PATIENCE_STEPS
+  BATCH_LOG_EVERY LEXNET_BATCH_LOG_EVERY
+  RUN_ID
   NETMAMBA_EPOCHS NETMAMBA_BATCH_SIZE NETMAMBA_BLR
   NETMAMBAPLUS_EPOCHS NETMAMBAPLUS_BATCH_SIZE NETMAMBAPLUS_BLR
   Q_QUERY ADAPTIVE_QUERY DATA_PCAP_DIR CLASS_LABELS LABEL_MAP
@@ -48,6 +50,21 @@ _experiment_log_finish() {
   trap - EXIT
   printf '\n[%s] FINISH exit_code=%d\n' "$(date -Is)" "$status"
   exit "$status"
+}
+
+# Standalone comparison launchers get an isolated result namespace. The
+# central experiment runner already passes a path under runs/<run-id>, so do
+# not create a second nested run directory in that case.
+ensure_timestamped_result_root() {
+  local root="${RESULT_ROOT:-./results}"
+  if [[ "$root" == */runs/* ]]; then
+    RESULT_ROOT="$root"
+    export RESULT_ROOT
+    return 0
+  fi
+  local run_id="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_$$}"
+  RESULT_ROOT="${root%/}/runs/$run_id"
+  export RESULT_ROOT
 }
 
 init_experiment_logging() {
