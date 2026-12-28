@@ -300,11 +300,11 @@ not the model environment:
 poetry run bash scripts/install_darkflow_binding.sh
 ```
 
-`PCAP_BACKEND=darkflow` selects native sequence flow membership and features;
-`PCAP_BACKEND=scapy` selects the Scapy sequence path. In both cases Scapy
-reads the original PCAP and encodes byte features for exactly the same flow
-members. DarkFlow's FrameReader is not used for byte extraction. No independent
-byte partition is performed for the paired model. Rebuild raw and paired caches.
+All flow membership and sequence features come from native DarkFlow; there is
+no Scapy sequence backend or fallback. DarkFlow stores the original capture
+ordinals and `FrameReader` retrieves those exact frames. Scapy is used only to
+decode those selected raw bytes for NetMamba+ byte encoding. Rebuild raw and
+paired caches after updating the native flow ABI.
 
 The size/IAT sequence length is configurable with `SEQLEN` (or `--seqlen` in
 the preparation and evaluation adapters), from 16 through 1024 packets. The

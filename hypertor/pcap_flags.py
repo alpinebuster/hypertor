@@ -23,14 +23,8 @@ flags.DEFINE_integer(
 flags.DEFINE_enum(
     "pcap_backend",
     "darkflow",
-    ["darkflow", "scapy"],
-    "DarkFlow Rust extraction (default), or explicit Scapy extraction.",
-)
-flags.DEFINE_enum(
-    "pcap_fallback_backend",
-    "scapy",
-    ["none", "scapy"],
-    "Fallback for per-capture DarkFlow format failures. DarkFlow requires a compatible binding.",
+    ["darkflow"],
+    "Use the native DarkFlow/RustiFlow-compatible flow extractor.",
 )
 flags.DEFINE_float(
     "pcap_idle_timeout",
@@ -103,7 +97,6 @@ def options() -> dict:
         "idle_timeout": FLAGS.pcap_idle_timeout,
         "active_timeout": FLAGS.pcap_active_timeout,
         "parser_backend": FLAGS.pcap_backend,
-        "fallback_backend": FLAGS.pcap_fallback_backend,
         "include_udp": FLAGS.include_udp,
         "label_map": FLAGS.pcap_label_map,
         "strict_labels": FLAGS.pcap_strict_labels,

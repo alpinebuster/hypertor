@@ -249,7 +249,7 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     assert matrix["protocol"]["pcap_active_timeout"] == 120
     assert matrix["protocol"]["comparison_val_patience"] == 20
     assert matrix["protocol"]["comparison_pcap_policies"]["NetMamba"] == {
-        "pcap_backend": "scapy", "pcap_flow_mode": "darkflow"
+        "pcap_backend": "darkflow", "pcap_flow_mode": "darkflow"
     }
     assert matrix["protocol"]["comparison_pcap_policies"]["NetMambaPlus"] == {
         "pcap_backend": "darkflow", "pcap_flow_mode": "darkflow"
@@ -429,7 +429,7 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     assert fixed.adaptive_query is False
 
 
-@pytest.mark.parametrize("backend", ["darkflow", "scapy"])
+@pytest.mark.parametrize("backend", ["darkflow"])
 def test_experiment_pcap_backend_forwarded_and_isolated(backend):
     args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run", "--pcap-backend", backend])
     run = launcher.Run("sc", 5, 32)

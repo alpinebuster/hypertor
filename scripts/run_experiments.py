@@ -437,7 +437,7 @@ def comparison_commands(args, cfg):
                     "TRAIN_FRACTION": str(args.train_fraction),
                     "SPLIT_SEED": str(args.split_seed),
                     "INCLUDE_UDP": str(int(args.include_udp)),
-                    "PCAP_BACKEND": "scapy" if model == "NetMamba" else args.pcap_backend,
+                    "PCAP_BACKEND": args.pcap_backend,
                     "PCAP_DEDUPLICATE": str(int(args.pcap_deduplicate)),
                     "IDLE_TIMEOUT": str(args.idle_timeout),
                     "ACTIVE_TIMEOUT": str(args.active_timeout),
@@ -698,7 +698,7 @@ def comparison_split_tag(args, model):
     """Reconstruct the exact split tag emitted by each comparison launcher."""
     train = _tag_decimal(args.train_fraction)
     idle = _tag_decimal(args.idle_timeout)
-    backend = "scapy" if model == "NetMamba" else args.pcap_backend
+    backend = args.pcap_backend
     if model == "MetaRockETC":
         prefix = (
             f"samples{args.samples_per_label}_train{train}"
@@ -746,7 +746,7 @@ def comparison_split_tag(args, model):
     elif model == "NetMamba":
         suffix = "heldout_val_v8"
     elif model == "NetMambaPlus":
-        sequence_tag = "seqdarkflow_v4_" if args.pcap_backend == "darkflow" else ""
+        sequence_tag = "seqdarkflow_v5_" if args.pcap_backend == "darkflow" else ""
         suffix = (
             f"size{_launcher_setting('SIZE_KEY', 'signed_sizes')}"
             f"_debias{_launcher_setting('DEBIAS', 'zero_ip_port')}_"
@@ -1236,7 +1236,6 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
     metadata = {
         "protocol": {
             "pcap_backend": args.pcap_backend,
-            "pcap_fallback_backend": "scapy",
             "pcap_flow_mode": "darkflow",
             "pcap_idle_timeout": args.idle_timeout,
             "pcap_active_timeout": args.active_timeout,
@@ -1254,7 +1253,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
             "main_augs": args.main_augs,
             "comparison_pcap_policies": {
                 model: {
-                    "pcap_backend": "scapy" if model == "NetMamba" else args.pcap_backend,
+                    "pcap_backend": args.pcap_backend,
                     "pcap_flow_mode": "darkflow",
                 }
                 for model in comparison_models_for_tables(args)
@@ -1702,7 +1701,6 @@ def base_flags(args, config, run):
         "--newold_flows=1",
         "--num_flows=1",
         f"--pcap_backend={args.pcap_backend}",
-        "--pcap_fallback_backend=scapy",
         f"--pcap_idle_timeout={args.idle_timeout}",
         f"--pcap_active_timeout={args.active_timeout}",
         f"--pcap_packet_limit={raw_packet_limit}",
@@ -2354,7 +2352,7 @@ def parser():
     p.add_argument(
         "--include-udp", action=argparse.BooleanOptionalAction, default=False
     )
-    p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
+    p.add_argument("--pcap-backend", choices=("darkflow",), default="darkflow")
     p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)

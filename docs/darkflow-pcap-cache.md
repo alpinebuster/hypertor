@@ -1,99 +1,104 @@
-# PCAP backends and flow identity
+# DarkFlow native PCAP extraction and raw-byte replay
 
-Only two backend choices are supported: `darkflow` (default) and `scapy`.
-The single flow contract is recorded as `darkflow` in metadata; it is
-not a selectable mode.
-DarkFlow's native flow lifecycle is the reference for this contract.
+HyperTor uses **one flow extractor: DarkFlow's native Rust binding**. There is
+no Scapy flow parser, alternate partitioner, or fallback. `--pcap-backend`
+accepts only `darkflow`; the shell launchers use the fixed `PCAP_BACKEND=darkflow`
+setting.
 
-## Usage
+The original `darkflow` binary and the Python binding share the same
+RustiFlow-derived packet decoder, `FlowTable`, `BasicFlow`, TCP lifecycle,
+timeout sweeps, direction handling, and `Darkflow` sequence feature update.
+The Python binding does not select a CICFlowMeter/legacy mode.
 
-HyperTor ABSl flags: `--pcap_backend=darkflow` or `--pcap_backend=scapy`.
-Experiment runner: `python scripts/run_experiments.py --datasets sc
---pcap-backend darkflow --dry-run` (use one line). Comparison and supervised
-shell launchers accept `PCAP_BACKEND=darkflow` or `PCAP_BACKEND=scapy`.
-All sequence models, including NetMamba+, honor this choice. Byte-only
-NetMamba always uses Scapy and has no backend flag.
-There is no independent flow-mode flag.
+## Usage and installation
 
-For DarkFlow, install the native FlowReader binding into the CPython 3.11+
-environment used to prepare sequence features:
+Install the native binding in the environment that performs PCAP preparation:
 
 ```sh
 ./scripts/install_darkflow_binding.sh
-PYTHON=/absolute/path/to/model/python ./scripts/install_darkflow_binding.sh
+PYTHON=/absolute/path/to/python ./scripts/install_darkflow_binding.sh
 ```
 
-NetMamba keeps Python 3.10.13 and does not use the binding. NetMamba+ byte
-replay uses Scapy directly; its model environment needs no binding.
+The binding requires CPython 3.11+. NetMamba's adapter process uses both
+DarkFlow extraction and the upstream model code, so that environment also
+needs the binding. NetMamba+ preparation needs it in the HyperTor preparation
+environment; its model-only environment does not.
 
-## Shared flow lifecycle
+Protocol policy is TCP-only by default (appropriate for Tor). `include_udp=True`,
+`--include-udp`, or `INCLUDE_UDP=1` opts into UDP and ICMPv4/v6. This is a
+dataset admission policy; it does not change flow keying or lifecycle.
 
-- One capture owns one independent flow table. A bidirectional key includes
-  IP version, protocol and both IP/port endpoints. TCP is the default and is
-  the required policy for Tor/LEXNet. `include_udp=True` / `--include-udp`
-  explicitly opts into UDP, ICMPv4 and ICMPv6 for non-Tor experiments. ICMP has
-  zero transport ports and remains isolated by IP version, protocol and
-  endpoint pair. Different protocols cannot merge.
-- Identity is the first capture record ordinal, local to its source-specific
-  raw SQLite file. The same endpoint tuple can produce several independent flows.
-  A SYN or SYN-ACK, even with a different sequence number, does not split a
-  live tuple. RST or both FINs acknowledged closes the flow. After any export,
-  the next packet of that tuple starts a new flow (including ACK/DATA/FIN/RST).
-  No retired-tuple history or handshake admission gate is used.
-- HyperTor defaults to idle=30 and active=120 seconds for the selected
-  protocol set (TCP-only by default). The Python `FlowReader` uses the same
-  defaults and a five-second expiration sweep.
-  DarkFlow compares elapsed whole seconds using integer truncation and strict
-  `>` (idle=30 expires at 31 seconds, not at 30 seconds plus one microsecond).
-  Zero is not disabled. Active expiry takes precedence over idle expiry.
-  Configure both with `--pcap_idle_timeout` and `--pcap_active_timeout` (ABSl),
-  `--idle-timeout` and `--active-timeout` (runner), or `IDLE_TIMEOUT` and
-  `ACTIVE_TIMEOUT` (shell). Sweeps run on the current capture timestamp every
-  5 seconds, including nontransport records; a matching tuple is also checked
-  immediately before each update. End of capture exports remaining flows.
-  Feature prefix truncation does not change membership, full packet count or
-  observed flow duration.
-- Native flow ABI 4 and Scapy both use the original capture clock at integer
-  microsecond precision. Scapy does not normalize timestamps to a median day
-  or drop extreme-time records. A record with an invalid timestamp or corrupt
-  framing follows the same safe-prefix rule as DarkFlow: complete records
-  before the corrupt tail are retained, and the parser stops at the invalid
-  record. This keeps timeout sweeps, flow boundaries and packet sequence times
-  aligned across backends.
-- Direction follows the first observed endpoint, except that a first SYN-ACK identifies the responder and reverses orientation. The raw 15-plane matrix
-  keeps IP packet length, signed relative integer microseconds, flags, TTL
-  and fragment indicators. `pkt_usec_seq[i]` is `max(0, floor(t_i_ns / 1000) -
-  floor(t_first_ns / 1000))`, not IAT. This is Rust's `saturating_sub` behavior:
-  if capture order regresses before the first packet timestamp, elapsed time
-  is zero rather than negative.
-  Nanosecond fractions below a microsecond are not retained by this feature.
-  Raw SQLite and NetMamba+ FT caches preserve the source order/time. For derived
-  sequences only, stable chronological sorting moves all packet fields and TCP
-  headers together; the first retained arrival is the time origin. Equal-time
-  packets preserve record order. IAT is the first difference of these actual
-  timestamps after augmentation (float64, first IAT zero), before normalization
-  or conversion to seconds. Zero padding is excluded. NetMamba+ encodes the same
-  raw 20-packet prefix for clean evaluation and temporary support FT views;
-  its original byte modality is unchanged, including capture-record order.
-- Native DarkFlow extraction preserves native IDs, sequences and frame ordinal
-  membership. NetMamba+ replays those ordinals using Scapy PcapReader directly;
-  no DarkFlow FrameReader is needed. Scapy flow replay uses the
-  same Python lifecycle as extraction. Both validate source and cache identity.
+## Shared RustiFlow flow lifecycle
 
-## Fallback, caches, and evaluation
+- One capture owns one independent flow table. A bidirectional key includes IP
+  version, protocol and both IP/port endpoints. Different protocols cannot
+  merge. ICMP has zero transport ports and remains isolated by IP version,
+  protocol and endpoint pair.
+- Identity is the first capture-record ordinal, local to its source-specific
+  raw SQLite file. The same endpoint tuple can produce several independent
+  flow generations after timeout/export. A SYN or SYN-ACK does not split a live
+  tuple. RST or acknowledged FIN teardown closes the flow. After export, the
+  next packet for that tuple starts a new flow.
+- Direction follows the first observed endpoint, except that a first SYN-ACK
+  identifies the responder and reverses orientation. The binding returns the
+  oriented `BasicFlow` endpoints so HyperTor's tuple inventory uses the same
+  identity as the Rust flow table.
+- HyperTor defaults to idle=30 and active=120 seconds. The FlowReader uses the
+  same integer-microsecond capture clock and five-second expiration sweep as
+  the offline CLI. Elapsed whole seconds are compared with strict `>`; idle=30
+  expires at 31 seconds, not at 30 seconds plus one microsecond. Zero is not
+  disabled. Active expiry takes precedence over idle expiry. Sweeps run on the
+  current capture timestamp, including nontransport records, and a matching
+  tuple is checked immediately before each update. End of capture exports
+  remaining flows.
+- Feature prefix truncation does not change flow membership, full packet
+  count, observed duration or TCP teardown. The sequence is updated before
+  `BasicFlow` advances its packet timestamp/TCP lifecycle state, matching the
+  RustiFlow feature-update order.
 
-A recognized native PCAP read/format error retries only that capture using
-Scapy; unrelated runtime errors or a missing/incompatible native extension
-are not silent fallbacks. Disable fallback with `--pcap_fallback_backend=none`
-in HyperTor. A native tail-only truncation can preserve complete records.
-Raw cache publishing is atomic. Per-capture effective backend and failure
-reason are recorded in statistics and paired-view metadata.
+## Packet decoding and sequence timestamps
 
-Raw schema version 20, view version 22 and NetMamba+ paired schema 11 invalidate prior caches. Both backend
-choices and their effective per-capture provenance enter cache identity.
-Byte and paired feature cache identities include the raw version and flow mode.
-Experiment directory names also include the new `flowdarkflow` tag. Re-extract and
-retrain; do not compare new results against checkpoints using old flow pools.
+The CLI and Python FlowReader use the same decoder from the DarkFlow source
+tree, ported from RustiFlow's offline PCAP path: Ethernet, Linux cooked (SLL),
+one VLAN tag, IPv4 and IPv6. Unsupported link types or malformed network
+headers are not sent through a second Python/Scapy flow parser.
+
+The raw 15-plane sequence retains packet length, relative capture-order
+microseconds, direction, TCP flags, TTL and fragment indicators.
+`pkt_usec_seq[i]` is `max(0, t_i_us - t_first_us)` (Rust
+`saturating_sub`), not IAT. Capture-order regressions therefore produce zero
+rather than a negative relative timestamp. The sequence feature is microsecond-based;
+sub-microsecond fractions are not retained. The raw-frame byte adapter still
+receives the original nanosecond timestamp. The Python FlowReader and binary
+share this decoder and flow logic.
+
+## NetMamba and NetMamba+ byte modality
+
+The byte modality remains unchanged. Within the shared HyperTor PCAP/cache
+pipeline, Scapy is restricted to this path:
+
+1. DarkFlow selects a flow and records the original capture ordinals.
+2. `FrameReader` retrieves the exact original frames at those ordinals, along
+   with timestamp, linktype and wire length.
+3. Scapy decodes only those selected frame bytes for the NetMamba or
+   NetMamba+ byte encoder.
+
+Scapy does not read/partition captures for sequence extraction, assign flow
+membership, or produce sequence features. The NetMamba and NetMamba+ sequence
+arrays always come from the native DarkFlow flow inventory.
+
+## Caches, evaluation and integrity
+
+Raw cache publishing is atomic. Per-capture metadata records the fixed
+`darkflow` parser/flow contract; no fallback backend or fallback reason exists.
+A missing or incompatible extension is a setup error. A damaged tail can be
+recovered by the native reader while preserving complete records before it.
+
+This patch bumps the raw cache to version 21, keeps the model-view cache at
+version 22, bumps the NetMamba byte cache to schema 6 and the NetMamba+ paired
+cache to schema 14. The Python extension exports `API_VERSION=3` and
+`FLOW_API_VERSION=5`. Rebuild raw caches, byte caches and checkpoints; do not
+reuse checkpoints generated from the previous flow/decoder ABI.
 
 File deduplication is enabled by default: PCAPs are skipped only when their
 contents are byte-identical (SHA-256 verified), and identical files with
@@ -103,16 +108,6 @@ conflicting labels cause an error. Disable it with `--no-pcap-deduplicate`
 independent. This is file-level deduplication, not packet/flow-level duplicate
 removal. Flow-level train/validation/test splits remain flow-disjoint but are
 not PCAP-grouped; highly related captures may still produce correlated samples.
-For evaluation of cross-capture generalization, audit or separately group
-splits by PCAP. Compare raw, eligible and retained counts, packet counts,
-durations and per-capture fallback before attributing accuracy changes to
-flow extraction. The native cause histogram separates idle, active, reset/FIN and EOF;
-raw logs report total/accepted/rejected records. The legacy continuation-discard
-counter stays zero for the new contract. Timestamp outlier/exclusion counters
-are zero because neither backend drops records based on timestamp era. Healthy
-complete records before a corrupt tail remain eligible.
-Do not infer parser packet loss from a smaller flow count alone. A matching lifecycle does not imply identical decoder
-coverage for malformed captures or uncommon linktypes.
 
 ## HyperTor/MAML/ProtoNet feature normalization
 
@@ -132,25 +127,32 @@ distinguishable while avoiding an unbounded linear scale. This avoids
 test-statistic leakage and keeps the train/test transform identical; it does
 not artificially force a shifted Test distribution to match Train.
 
-The shared raw SQLite schema is unchanged and continues to store the original
-direction, packet length and relative timestamp for simulation and other
-baseline-specific feature builders.
+The shared raw SQLite schema continues to store original direction, packet
+length and relative timestamp for simulation and baseline-specific feature
+builders.
 
 ## Tests
 
 ```sh
-PYTHONPATH=. pytest -q tests/test_cic_flow_partition.py tests/test_darkflow_native.py \
-  tests/test_pcap_fallback_policy.py tests/test_pcap_cache.py \
+PYTHONPATH=. pytest -q tests/test_darkflow_native.py tests/test_pcap_cache.py \
   tests/test_baseline_flow_replay.py tests/test_adaptive_query_commands.py \
   tests/test_timestamp_policy_parity.py tests/test_feature_extraction_integrity.py \
   tests/test_netmambaplus_ft_augmentation.py
 ```
 
-Real-PCAP tests require Scapy, and native parity tests require an installed
-DarkFlow extension. Tests using injected packet records/native flow batches
-exercise the Python cache, generation identity, capture isolation and replay
-without the native compiler or GPU.
+Real-PCAP byte replay tests require Scapy. Native parity tests require the
+DarkFlow extension. Python-only tests can inject FlowReader/FrameReader batches
+to exercise cache identity, capture isolation and replay without the Rust
+compiler or GPU.
 
 ### Diagnosing low flow counts
 
-`completed_flows` counts finalized/exported flows, not active connections. A high-rate capture can legitimately show zero until a FIN/RST, timeout, or EOF. Each timeout exports one prefix-bearing flow instance; the next packet of that tuple can start another instance. It does not split on packet count. `RAW BUILD PROGRESS` now reports capture time span, pending packet count and native active/queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets, per-protocol counts (TCP-only by default), stored prefix packets, capped flow count, and maximum packet count/duration. Inventory mismatches abort the unpublished SQLite build. Check these before interpreting class eligibility or changing timeouts.
+`completed_flows` counts finalized/exported flows, not active connections. A
+high-rate capture can legitimately show zero until a FIN/RST, timeout or EOF.
+Each timeout exports one prefix-bearing flow instance; the next packet of that
+tuple can start another instance. It does not split on packet count. `RAW BUILD
+PROGRESS` reports capture time span, pending packet count and native active/
+queued flow counts. `RAW FLOW INVENTORY` reports full accepted packets,
+per-protocol counts (TCP-only by default), stored prefix packets, capped flow
+count and maximum packet count/duration. Inventory mismatches abort the
+unpublished SQLite build.

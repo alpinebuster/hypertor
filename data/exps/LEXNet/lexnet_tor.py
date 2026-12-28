@@ -129,7 +129,7 @@ def load_pool(args, augment):
         deduplicate=args.deduplicate,
         sampling_seed=args.data_seed,
         include_udp=args.include_udp,
-        parser_backend=getattr(args, "pcap_backend", "darkflow"),
+        parser_backend="darkflow",
     )
     cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     records = pc._inventory(root, options)
@@ -1314,7 +1314,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
+    p.add_argument("--pcap-backend", choices=("darkflow",), default="darkflow")
     p.add_argument(
         "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
     )

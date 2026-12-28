@@ -151,7 +151,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2 ;;
 esac
 case "$PCAP_BACKEND" in
-  darkflow|scapy) ;;
+  darkflow) ;;
   *) echo "Invalid PCAP_BACKEND" >&2; exit 2;;
 esac
 
@@ -244,7 +244,7 @@ for dataset in $DATASETS; do
 
   class_tag="${class_labels//,/+}"
   class_tag="${class_tag//-/_}"
-  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v5"
+  split_tag="labels${class_tag}_samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_val${VAL_FRACTION//./p}_split${SPLIT_SEED}_minflow${MIN_FLOW_PACKETS}_packet${PACKET_LIMIT}_pcapseed${PCAP_SAMPLING_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_rec${RECURSIVE}_fp${FINGERPRINT}_size${SIZE_KEY}_debias${DEBIAS}_supervised_v6"
 
   echo
   echo "========== dataset=$dataset labels=$class_labels classes=$nb_classes =========="
@@ -291,7 +291,7 @@ for dataset in $DATASETS; do
   fi
 
   if want_method netmamba; then
-    byte_split_tag="${split_tag/_backend${PCAP_BACKEND}_/_backendscapy_}"
+    byte_split_tag="${split_tag}_bytebackendscapy"
     data_dir="$RESULT_ROOT/_data/netmamba/$dataset/$byte_split_tag"
     prep_log="$RESULT_ROOT/_logs/prepare/netmamba/$dataset/$byte_split_tag"
     rebuild_args=()
@@ -357,7 +357,7 @@ for dataset in $DATASETS; do
 
   if want_method netmambaplus; then
     plus_split_tag="${split_tag}_netmambaplus_bibyte10x160_seqlen${NETMAMBAPLUS_SEQLEN}_packet${PACKET_LIMIT}_v1"
-    if [[ "$PCAP_BACKEND" == darkflow ]]; then plus_split_tag="${plus_split_tag}_seqdarkflow_v4"; fi
+    if [[ "$PCAP_BACKEND" == darkflow ]]; then plus_split_tag="${plus_split_tag}_seqdarkflow_v5"; fi
     data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$plus_split_tag"
     prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$plus_split_tag"
     rebuild_args=()
@@ -382,7 +382,6 @@ for dataset in $DATASETS; do
       --seqlen "$NETMAMBAPLUS_SEQLEN" \
       --packet-limit "$PACKET_LIMIT" \
       --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT" \
-      --pcap-fallback-backend scapy \
       --pcap-backend "$PCAP_BACKEND" \
       --fingerprint "$FINGERPRINT" \
       --size-key "$SIZE_KEY" \

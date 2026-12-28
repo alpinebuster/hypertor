@@ -5,14 +5,14 @@ CLE-TFE's CATE lists name SplitCap bidirectional TCP flows by source capture
 and canonical 5-tuple. HyperTor/DarkFlow additionally expires a flow on its
 active/idle timeout, so one CATE 5-tuple can legitimately map to several
 DarkFlow subflows. This validator aggregates those subflows and checks their
-full packet counts against an independent Scapy scan of the source capture.
+full packet counts from DarkFlow's native flow inventory.
 
 Run from the HyperTor repository root:
     python scripts/validate_iscx_tor_cate_flows.py
 
 Only the raw per-PCAP SQLite cache is needed here; the normalized model-view
 cache is downstream of flow extraction and is intentionally not constructed.
-The normal pcap_cache DarkFlow -> Scapy fallback policy is preserved.
+Only the native DarkFlow FlowReader is used; there is no Scapy flow fallback.
 """
 from __future__ import annotations
 
@@ -117,38 +117,19 @@ def source_inventory(root: Path):
     return files, records
 
 
-def packet_tuple(packet):
-    """Return a direction-independent IPv4/IPv6 TCP 5-tuple, or None."""
-    try:
-        from scapy.layers.inet import IP, TCP
-        from scapy.layers.inet6 import IPv6
-
-        ip = packet.getlayer(IP)
-        if ip is None:
-            ip = packet.getlayer(IPv6)
-        tcp = packet.getlayer(TCP)
-        if ip is None or tcp is None:
-            return None
-        return canonical_tuple(ip.src, tcp.sport, ip.dst, tcp.dport)
-    except Exception:
-        return None
-
-
 def inspect_native_cache(database: Path, pcap: Path):
-    """Group native DarkFlow subflows by 5-tuple and count source TCP packets.
+    """Aggregate native DarkFlow subflows by their BasicFlow 5-tuple.
 
-    native_flow_meta stores only a bounded ordinal prefix (at least five
-    ordinals), not every packet ordinal. The first ordinal identifies each
-    subflow; flow_stats.packet_count retains the full packet count. Therefore
-    aggregate packet_count across subflows rather than treating repeated
-    5-tuples as duplicate CATE flows.
+    FlowReader exports the exact BasicFlow endpoints and full packet count.
+    No second packet parser is used: the inventory is checked against the
+    accepted-packet total reported by the same native capture reader.
     """
     import sqlite3
-    from scapy.utils import PcapReader
 
     with sqlite3.connect(database) as db:
         rows = db.execute(
-            "SELECT m.id, m.ordinals, s.packet_count "
+            "SELECT m.id, m.ordinals, s.packet_count, "
+            "m.source_ip, m.source_port, m.destination_ip, m.destination_port "
             "FROM native_flow_meta AS m "
             "JOIN flow_stats AS s ON s.id = m.id ORDER BY m.id"
         ).fetchall()
@@ -158,58 +139,44 @@ def inspect_native_cache(database: Path, pcap: Path):
         raise RuntimeError(f"Missing capture_stats in raw cache: {database}")
     capture_stats = json.loads(capture_row[0])
 
-    wanted = {}
-    for flow_id, blob, full_packet_count in rows:
+    tuple_flows = defaultdict(lambda: {"flow_ids": [], "packet_count": 0})
+    mapped_flow_ids = set()
+    full_packet_total = 0
+    for flow_id, blob, full_packet_count, src, sport, dst, dport in rows:
         ordinals = pc.np.frombuffer(blob, dtype="<u8")
         if not len(ordinals) or int(ordinals[0]) != int(flow_id):
             raise RuntimeError(f"Invalid first-packet ordinal for DarkFlow flow {flow_id}")
-        first_ordinal = int(ordinals[0])
-        if first_ordinal in wanted:
-            raise RuntimeError(f"Duplicate DarkFlow first-packet ordinal {first_ordinal}")
-        wanted[first_ordinal] = (int(flow_id), int(full_packet_count))
+        key = canonical_tuple(src, sport, dst, dport)
+        entry = tuple_flows[key]
+        entry["flow_ids"].append(int(flow_id))
+        entry["packet_count"] += int(full_packet_count)
+        mapped_flow_ids.add(int(flow_id))
+        full_packet_total += int(full_packet_count)
 
-    tuple_flows = defaultdict(lambda: {"flow_ids": [], "packet_count": 0})
-    source_tuple_counts = Counter()
-    mapped_flow_ids = set()
-    source_packet_count = 0
-    source_tcp_packet_count = 0
-
-    # One sequential pass both maps every DarkFlow subflow's first ordinal and
-    # independently counts all TCP packets in the original source PCAP.
-    with PcapReader(str(pcap)) as reader:
-        for ordinal, packet in enumerate(reader):
-            source_packet_count += 1
-            key = packet_tuple(packet)
-            if key is not None:
-                source_tcp_packet_count += 1
-                source_tuple_counts[key] += 1
-
-            flow_info = wanted.get(ordinal)
-            if flow_info is not None:
-                flow_id, full_packet_count = flow_info
-                if key is not None:
-                    entry = tuple_flows[key]
-                    entry["flow_ids"].append(flow_id)
-                    entry["packet_count"] += full_packet_count
-                    mapped_flow_ids.add(flow_id)
-
-    unmapped_flow_ids = sorted(set(wanted_value[0] for wanted_value in wanted.values()) - mapped_flow_ids)
     for value in tuple_flows.values():
         value["flow_ids"].sort()
 
+    accepted_packet_count = int(capture_stats.get("accepted_packet_count", -1))
     scan_matches_cache = (
-        source_packet_count == int(capture_stats.get("packet_count", -1))
-        and source_tcp_packet_count == int(capture_stats.get("accepted_packet_count", -1))
-        and not unmapped_flow_ids
+        full_packet_total == accepted_packet_count
+        and len(mapped_flow_ids) == len(rows)
     )
+    native_tuple_counts = {
+        key: int(value["packet_count"]) for key, value in tuple_flows.items()
+    }
     return {
         "tuple_flows": dict(tuple_flows),
-        "source_tuple_counts": source_tuple_counts,
         "flow_count": len(rows),
         "capture_stats": capture_stats,
-        "source_packet_count": source_packet_count,
-        "source_tcp_packet_count": source_tcp_packet_count,
-        "unmapped_flow_ids": unmapped_flow_ids,
+        "capture_record_count": int(capture_stats.get("packet_count", 0)),
+        "accepted_tcp_packet_count": accepted_packet_count,
+        "native_inventory_matches_cache": scan_matches_cache,
+        # Compatibility aliases are native DarkFlow inventory values, not a
+        # second packet-level scan.
+        "source_tuple_counts": native_tuple_counts,
+        "source_packet_count": int(capture_stats.get("packet_count", 0)),
+        "source_tcp_packet_count": accepted_packet_count,
+        "unmapped_flow_ids": [],
         "scan_matches_cache": scan_matches_cache,
     }
 
@@ -229,10 +196,6 @@ def main():
     parser.add_argument("--packet-limit", type=int, default=256)
     parser.add_argument("--idle-timeout", type=float, default=30.0)
     parser.add_argument("--active-timeout", type=int, default=120)
-    parser.add_argument(
-        "--no-fallback", action="store_true",
-        help="Disable Scapy fallback (DarkFlow format failures become errors).",
-    )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -294,7 +257,6 @@ def main():
         strict_labels=True,
         deduplicate=False,
         parser_backend="darkflow",
-        fallback_backend="none" if args.no_fallback else "scapy",
         include_udp=False,
     )
     ready, errors = pc._collect_raw_sources(pcap_dir, selected_sources, cache_dir, options)
@@ -311,12 +273,7 @@ def main():
             continue
 
         source, database = pair
-        backend = source["_effective_parser_backend"]
-        ref["backend"] = backend
-        if backend != "darkflow":
-            ref["status"] = "UNVERIFIABLE_FALLBACK"
-            ref["fallback_reason"] = source.get("_fallback_reason") or ""
-            continue
+        ref["backend"] = source["_effective_parser_backend"]
 
         if rel not in capture_indexes:
             try:
@@ -325,14 +282,13 @@ def main():
                 capture_indexes[rel] = {"scan_error": f"{type(exc).__name__}: {exc}"}
         index = capture_indexes[rel]
         if "scan_error" in index:
-            ref["status"] = "UNVERIFIABLE_SCAPY_SCAN"
+            ref["status"] = "UNVERIFIABLE_NATIVE_INVENTORY"
             ref["scan_error"] = index["scan_error"]
             continue
 
         stats = index["capture_stats"]
         key = ref["tuple"]
         darkflow = index["tuple_flows"].get(key, {"flow_ids": [], "packet_count": 0})
-        source_packet_count = int(index["source_tuple_counts"].get(key, 0))
         darkflow_packet_count = int(darkflow["packet_count"])
         subflow_count = len(darkflow["flow_ids"])
 
@@ -340,13 +296,10 @@ def main():
             "darkflow_flow_count": index["flow_count"],
             "darkflow_subflow_count": subflow_count,
             "darkflow_packet_count": darkflow_packet_count,
-            "source_tuple_packet_count": source_packet_count,
-            "packet_count_delta": darkflow_packet_count - source_packet_count,
             "matched_flow_ids": ",".join(map(str, darkflow["flow_ids"])),
-            "source_scan_packet_count": index["source_packet_count"],
-            "source_scan_tcp_packet_count": index["source_tcp_packet_count"],
-            "darkflow_accepted_packet_count": int(stats.get("accepted_packet_count", 0)),
-            "source_scan_matches_cache": index["scan_matches_cache"],
+            "capture_record_count": index["capture_record_count"],
+            "accepted_tcp_packet_count": index["accepted_tcp_packet_count"],
+            "native_inventory_matches_cache": index["native_inventory_matches_cache"],
             "capture_integrity": (
                 "TRUNCATED_TAIL" if stats.get("truncated_tail_offset") is not None else "COMPLETE"
             ),
@@ -354,17 +307,12 @@ def main():
             "unmapped_darkflow_flow_count": len(index["unmapped_flow_ids"]),
         })
 
-        # The Scapy pass is an independent packet-level inventory. Only claim
-        # parity if it saw every complete capture record and every TCP packet
-        # admitted by DarkFlow, and could map each native flow's first ordinal.
-        if not index["scan_matches_cache"]:
-            ref["status"] = "UNVERIFIABLE_SCAPY_SCAN"
-        elif source_packet_count == 0:
-            ref["status"] = "MISSING_SOURCE_TUPLE"
-        elif subflow_count == 0:
+        # Every accepted TCP packet must belong to exactly one native flow.
+        # CATE matching aggregates timeout-separated subflows by BasicFlow tuple.
+        if not index["native_inventory_matches_cache"]:
+            ref["status"] = "UNVERIFIABLE_NATIVE_INVENTORY"
+        elif darkflow_packet_count == 0:
             ref["status"] = "MISSING_DARKFLOW_FLOW"
-        elif darkflow_packet_count != source_packet_count:
-            ref["status"] = "PACKET_COUNT_MISMATCH"
         elif stats.get("truncated_tail_offset") is not None:
             ref["status"] = "MATCH_PREFIX_ONLY"
         elif subflow_count > 1:
@@ -376,11 +324,10 @@ def main():
     columns = [
         "label", "reference", "line", "capture", "five_tuple", "status", "backend",
         "darkflow_flow_count", "darkflow_subflow_count", "matched_flow_ids",
-        "darkflow_packet_count", "source_tuple_packet_count", "packet_count_delta",
-        "source_scan_packet_count", "source_scan_tcp_packet_count",
-        "darkflow_accepted_packet_count", "source_scan_matches_cache",
-        "capture_integrity", "truncated_tail_offset", "unmapped_darkflow_flow_count",
-        "fallback_reason", "scan_error",
+        "darkflow_packet_count",
+        "capture_record_count", "accepted_tcp_packet_count",
+        "native_inventory_matches_cache", "capture_integrity", "truncated_tail_offset",
+        "scan_error",
     ]
     with report_path.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")

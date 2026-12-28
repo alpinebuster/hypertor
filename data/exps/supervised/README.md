@@ -31,19 +31,19 @@ outer Train pool.
 
 All splits are class-stratified and deterministic under `SPLIT_SEED`. Keep
 dataset selection, sample cap, and split seed fixed when comparing methods.
-Sequence extraction defaults to DarkFlow's native Rust FlowTable via the
-shared HyperTor raw SQLite cache. `PCAP_BACKEND=scapy` selects Scapy for
-sequences. NetMamba bytes always use Scapy; NetMamba+ bytes are replayed
-with Scapy using the sequence flow's packet ordinals. Both backends use the
-same capture-local DarkFlow lifecycle. The default protocol policy is TCP-only;
-`INCLUDE_UDP=1` opts into UDP and ICMPv4/v6. `ACTIVE_TIMEOUT=120` and
-`IDLE_TIMEOUT=30` use the same strict whole-second expiry in both backends.
+All sequence extraction uses DarkFlow's native Rust FlowTable through the
+shared HyperTor raw SQLite cache. Scapy is used only to decode original selected
+frames for the NetMamba and NetMamba+ byte modalities; it never creates flows
+or sequence features. The preparation environment needs the CPython 3.11+
+DarkFlow binding. The default protocol policy is TCP-only;
+`INCLUDE_UDP=1` opts into UDP and ICMPv4/v6. `ACTIVE_TIMEOUT=120` and `IDLE_TIMEOUT=30` use RustiFlow-compatible
+strict whole-second expiry.
 TCP reset or acknowledged FINs close a flow. A new SYN does not split a live
 flow; after any export, the next packet in the selected protocol set can create
 a new instance. The 5-second expiration sweep interval does not itself define
-a new flow. Both backends preserve the capture clock without timestamp-era
-normalization or outlier dropping.
-Rebuild any data or checkpoints produced under the old `cicflowmeter` policy.
+a new flow. The CLI and Python binding use the same capture clock and packet
+decoder.
+Rebuild raw/byte caches and checkpoints created with the previous PCAP extraction ABI.
 Validation is used for checkpoint selection.
 Test metrics are computed only after loading the best Validation checkpoint.
 
@@ -120,7 +120,7 @@ The codebases may need different Python environments:
 - `NETMAMBA_PYTHON`: environment containing the NetMamba dependencies
   (including its Mamba implementation), HyperTor, and Scapy. It is used for
   both NetMamba data preparation and fine-tuning. No Rust binding is needed,
-  including for a cold cache (Python 3.10 remains supported).
+  including for a cold cache (Python 3.11+ remains supported).
 - `HYPERTOR_PYTHON`: environment containing HyperTor, Scapy, NumPy, tqdm, and
   `darkflow_native` (CPython 3.11+). It prepares NetMamba+ data without importing
   the NetMamba+ model.
@@ -187,16 +187,9 @@ DATASETS=sc \
 bash run_supervised_all.sh
 ```
 
-The default is `PCAP_BACKEND=darkflow`. To run all models with Scapy:
-
-```bash
-PCAP_BACKEND=scapy bash run_supervised_all.sh
-```
-
-Direct preparation entry points use `--pcap-backend=darkflow` or
-`--pcap-backend=scapy`. Both backends have separate cache/result identities.
-Install the DarkFlow binding into each model's Python environment when
-using the native backend.
+`PCAP_BACKEND` is fixed to `darkflow`; Scapy is not a flow/sequence backend.
+Direct preparation entry points accept only `--pcap-backend=darkflow`. Install
+the native binding in each environment that performs PCAP preparation.
 
 ## Important environment variables
 
@@ -209,7 +202,7 @@ using the native backend.
 | `SPLIT_SEED` | `2026` | Deterministic data split seed |
 | `SAMPLES_PER_LABEL` | `0` | `0` keeps all eligible flows |
 | `MIN_FLOW_PACKETS` | `5` | Minimum packets per selected flow for non-LEXNet baselines |
-| `PCAP_BACKEND` | `darkflow` | DarkFlow native flows or Scapy flows for all models |
+| `PCAP_BACKEND` | `darkflow` | Fixed native DarkFlow flow/sequence extraction |
 | `INCLUDE_UDP` | `0` | Opt in to UDP and ICMPv4/v6; default is TCP-only |
 | `PCAP_DEDUPLICATE` | `0` | Opt-in source PCAP deduplication |
 | `LEXNET_SEQLEN` | `20` | LEXNet input length, 16..1024 packets |

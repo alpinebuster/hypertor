@@ -1,6 +1,6 @@
-"""The main tests use decoded PacketRecord fixtures and the REAL project simulator.
+"""Cache/view tests use injected native FlowReader ABI fixtures.
 
-Two integration cases additionally require Scapy and write/read real PCAP/PCAPNG.
+Real-PCAP integration cases require the compiled DarkFlow extension.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import torch
 
 from hypertor.aug.tcp.tor import TCPAugmentationConfig
 from hypertor.core import pcap_cache as pc
+from darkflow_fakes import FakeFlowReader, PacketRecord, feature_row
 
 
 @pytest.mark.parametrize(
@@ -78,16 +79,11 @@ def test_hypertor_feature_view_is_named_and_keeps_raw_schema():
 
 
 def test_pkt_usec_seq_is_signed_relative_microseconds():
-    flow = pc._Flow(
-        identity=0,
-        origin=("10.0.0.1", 1234),
-        first_ns=1_000_000_000,
-        last_ns=1_000_000_000,
-        protocol=6,
-    )
+    from types import SimpleNamespace
+    flow = SimpleNamespace(origin=("10.0.0.1", 1234), sequence_first_us=None)
 
     def packet(timestamp_ns):
-        return pc.PacketRecord(
+        return PacketRecord(
             time_ns=timestamp_ns,
             version=4,
             protocol=6,
@@ -110,21 +106,24 @@ def test_pkt_usec_seq_is_signed_relative_microseconds():
         1_000_080_000,
         1_000_130_000,
     ]
-    elapsed = [pc._feature_row(flow, packet(t))[2] for t in timestamps]
+    elapsed = [feature_row(flow, packet(t))[2] for t in timestamps]
     assert elapsed == [0.0, 100.0, 80.0, 130.0]
 
 
 
 def test_raw_timestamps_match_native_integer_microseconds():
-    flow = pc._Flow(0, ("10.0.0.1", 1234), 0, 0, 6)
-    packet = pc.PacketRecord(0, 4, 6, "10.0.0.1", "10.0.0.2", 1234, 443,
-                             40, 16, 0, 4096, 64)
-    elapsed = [pc._feature_row(flow, dataclasses.replace(packet, time_ns=t))[2]
+    from types import SimpleNamespace
+    flow = SimpleNamespace(origin=("10.0.0.1", 1234), sequence_first_us=None)
+    packet = PacketRecord(0, 4, 6, "10.0.0.1", "10.0.0.2", 1234, 443,
+                          40, 16, 0, 4096, 64)
+    elapsed = [feature_row(flow, dataclasses.replace(packet, time_ns=t))[2]
                for t in (0, 400, 800, 1200)]
     np.testing.assert_allclose(elapsed, [0.0, 0.0, 0.0, 1.0])
 
 
-def test_real_decoder_tcp_header_sizes(tmp_path):
+def test_real_native_decoder_tcp_header_sizes(tmp_path):
+    extension = pytest.importorskip("darkflow_native")
+    assert extension.FLOW_API_VERSION == pc.DARKFLOW_FLOW_API_VERSION
     scapy = pytest.importorskip("scapy.all")
     path = tmp_path / "headers.pcap"
     packets = [
@@ -133,10 +132,10 @@ def test_real_decoder_tcp_header_sizes(tmp_path):
         scapy.Ether()/scapy.IP(flags="MF")/scapy.TCP(flags="A")/b"fragment",
     ]
     scapy.wrpcap(str(path), packets)
-    rows = list(pc._iter_packet_records(path, parser_backend="scapy"))
-    assert len(rows) == 3
-    assert [r.tcp_header_bytes for r in rows] == [40, 52, 0]
-    assert rows[1].length == 57
+    reader = extension.FlowReader(str(path), include_udp=False, packet_limit=8)
+    flows, _stats, done = reader.read_batch(1024)
+    assert done and len(flows) == 1
+    assert list(flows[0][8]) == [40, 52, 0]
 
 
 def test_signed_log_normalization_uses_length_elapsed_and_iat_without_clipping():
@@ -227,8 +226,11 @@ def test_tcp_header_metadata_round_trip(tmp_path, monkeypatch):
     source.write_bytes(b"fixture")
     database = tmp_path / "fixture.sqlite"
     packets = [dataclasses.replace(p, tcp_header_bytes=52) for p in records(1, 8)]
-    monkeypatch.setattr(pc, "_iter_packet_records", lambda path, capture=None, **kw: counted_records(packets, capture))
-    pc._extract_to_sqlite(source, database, pc.PcapOptions(packet_limit=4, parser_backend="scapy"),
+    monkeypatch.setattr(
+        pc, "_native_flow_reader",
+        lambda path, options: FakeFlowReader(packets, options),
+    )
+    pc._extract_to_sqlite(source, database, pc.PcapOptions(packet_limit=4, parser_backend="darkflow"),
                           {"stat": pc._stat(source)})
     raw, protocol = pc._load_sequence_and_protocol(database, 0)
     assert raw.shape == (15, 4) and protocol == 6
@@ -239,7 +241,7 @@ def records(nflows=5, npackets=8):
     for flow in range(nflows):
         for index in range(npackets):
             upstream = index % 2 == 0
-            yield pc.PacketRecord(
+            yield PacketRecord(
                 time_ns=1_700_000_000_000_000_000 + flow * 1_000_000 + index * 10_000,
                 version=4,
                 protocol=6,
@@ -256,13 +258,6 @@ def records(nflows=5, npackets=8):
             )
 
 
-def counted_records(packets, capture=None):
-    for packet in packets:
-        if capture is not None:
-            pc._update_capture_stats(capture, packet.time_ns)
-        yield packet
-
-
 @pytest.fixture
 def setup_data(tmp_path, monkeypatch):
     root = tmp_path / "pcaps"
@@ -271,11 +266,11 @@ def setup_data(tmp_path, monkeypatch):
     (root / "tor-video.pcap").write_bytes(b"video-input-longer")
     calls = []
 
-    def decode(path, capture=None, **kwargs):
+    def native_reader(path, options):
         calls.append(path.name)
-        yield from counted_records(records(), capture)
+        return FakeFlowReader(records(), options)
 
-    monkeypatch.setattr(pc, "_iter_packet_records", decode)
+    monkeypatch.setattr(pc, "_native_flow_reader", native_reader)
     config = SimpleNamespace(
         dataset_name="tcub",
         pcap_path=str(root),
@@ -288,7 +283,7 @@ def setup_data(tmp_path, monkeypatch):
         ),
         pcap_options={
             "packet_limit": 64,
-            "parser_backend": "scapy",
+            "parser_backend": "darkflow",
             "idle_timeout": 120.0,
             "include_udp": False,
             "deduplicate": True,
@@ -347,7 +342,7 @@ def test_first_parse_second_cache_hit(setup_data, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("Cache hit must not decode PCAP or run simulator")
 
-    monkeypatch.setattr(pc, "_iter_packet_records", forbidden)
+    monkeypatch.setattr(pc, "_native_flow_reader", forbidden)
     monkeypatch.setattr(
         "hypertor.aug.tcp.tor.TCPSequenceSimulator.augment_tcp_sequence", forbidden
     )
@@ -557,7 +552,8 @@ def test_shape_and_num_flows_fail_fast(setup_data):
 def test_empty_or_short_flows_fail(setup_data, monkeypatch):
     config, _ = setup_data
     monkeypatch.setattr(
-        pc, "_iter_packet_records", lambda path, capture=None, **kwargs: counted_records(records(npackets=2), capture)
+        pc, "_native_flow_reader",
+        lambda path, options: FakeFlowReader(records(npackets=2), options),
     )
     with pytest.raises(ValueError, match="No transport flow"):
         load(config)
@@ -566,11 +562,10 @@ def test_empty_or_short_flows_fail(setup_data, monkeypatch):
 def test_parse_failure_no_published_partial_cache(setup_data, monkeypatch):
     config, _ = setup_data
 
-    def broken(path, capture=None, **kwargs):
-        yield from counted_records(records(nflows=1), capture)
+    def broken(path, options):
         raise RuntimeError("bad capture")
 
-    monkeypatch.setattr(pc, "_iter_packet_records", broken)
+    monkeypatch.setattr(pc, "_native_flow_reader", broken)
     with pytest.raises(RuntimeError, match="bad capture"):
         load(config)
     assert not list(Path(config.cache_path).rglob("*.sqlite3"))
@@ -588,9 +583,8 @@ def test_same_syn_retransmission_and_new_isn_stay_in_live_flow(setup_data, monke
         for item in source
     ]
     monkeypatch.setattr(
-        pc,
-        "_iter_packet_records",
-        lambda path, capture=None, **kwargs: counted_records(sequence + next_connection, capture),
+        pc, "_native_flow_reader",
+        lambda path, options: FakeFlowReader(sequence + next_connection, options),
     )
     assert load(config)[1].shape[0] == 1
 
@@ -599,9 +593,8 @@ def test_prefix_cap_does_not_create_extra_flow(setup_data, monkeypatch):
     config, _ = setup_data
     config.pcap_options["packet_limit"] = 30
     monkeypatch.setattr(
-        pc,
-        "_iter_packet_records",
-        lambda path, capture=None, **kwargs: counted_records(records(nflows=1, npackets=100), capture),
+        pc, "_native_flow_reader",
+        lambda path, options: FakeFlowReader(records(nflows=1, npackets=100), options),
     )
     assert load(config)[1].shape == (1, 1, 3, 30)
 
@@ -621,7 +614,7 @@ def test_episode_missing_class_and_insufficient_samples(setup_data):
 
 
 @pytest.mark.parametrize("extension", ["pcap", "pcapng"])
-def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
+def test_real_native_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
     scapy = pytest.importorskip(
         "scapy.all", reason="Real PCAP integration requires Scapy"
     )
@@ -662,7 +655,7 @@ def test_real_scapy_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
         cache_path=str(tmp_path / "cache"),
         tcp_aug_config=TCPAugmentationConfig(target_seq_len=30, drop_seq_len=4),
         pcap_options={
-            "parser_backend": "scapy",
+            "parser_backend": "darkflow",
             "include_udp": False,
         },
         num_samples_per_label=0,
@@ -689,12 +682,12 @@ def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
     config, _ = setup_data
     parsed = tmp_path / "parse_calls.txt"
 
-    def decoder(path, capture=None, **kwargs):
+    def native_reader(path, options):
         with parsed.open("a") as stream:
             stream.write(path.name + "\n")
-        yield from counted_records(records(), capture)
+        return FakeFlowReader(records(), options)
 
-    monkeypatch.setattr(pc, "_iter_packet_records", decoder)
+    monkeypatch.setattr(pc, "_native_flow_reader", native_reader)
     context = multiprocessing.get_context("fork")
     start = context.Event()
     queue = context.Queue()
@@ -884,29 +877,24 @@ def test_validate_episode_uses_classwise_support_query_capacities():
         pc.validate_episode(cfg, model, data)
 
 
-def test_parser_backend_separates_raw_and_view_cache(setup_data):
+def test_only_native_darkflow_backend_is_accepted(setup_data):
     config, calls = setup_data
     load(config)
-    root = Path(config.pcap_path)
-    scapy = pc.PcapOptions(parser_backend="scapy")
-    darkflow = dataclasses.replace(scapy, parser_backend="darkflow")
-    source = pc._inventory(root, scapy)[0]
-    assert pc._raw_cache_identity(root, source, scapy) != pc._raw_cache_identity(root, source, darkflow)
-    assert pc._raw_parse_options(scapy)["flow_mode"] == pc._raw_parse_options(darkflow)["flow_mode"]
-    load(config)
+    with pytest.raises(ValueError, match="Only the native DarkFlow parser"):
+        pc._validate_pcap_options(pc.PcapOptions(parser_backend="scapy"))
+    assert pc._raw_parse_options(pc.PcapOptions())["parser_backend"] == "darkflow"
     assert len(calls) == 2
 
 
 def test_view_skips_bad_capture_and_records_it(setup_data, monkeypatch, caplog):
     config, _ = setup_data
 
-    def decode(path, capture=None, **kwargs):
+    def native_reader(path, options):
         if "chat" in path.name:
-            yield from counted_records(records(nflows=1), capture)
             raise pc.PcapReadError("corrupt record at offset 24: invalid length")
-        yield from counted_records(records(), capture)
+        return FakeFlowReader(records(), options)
 
-    monkeypatch.setattr(pc, "_iter_packet_records", decode)
+    monkeypatch.setattr(pc, "_native_flow_reader", native_reader)
     result = load(config)
     assert set(result) == {6}
     cache = Path(config.cache_path)
@@ -917,7 +905,7 @@ def test_view_skips_bad_capture_and_records_it(setup_data, monkeypatch, caplog):
     assert meta["statistics"]["skipped_pcap_files"] == 1
     assert meta["skipped_pcaps"][0]["path"] == "tor-chat.pcap"
     assert "tor-chat.pcap" not in meta["statistics"]["per_pcap_flows"]
-    monkeypatch.setattr(pc, "_iter_packet_records", lambda *a, **k: pytest.fail("view hit decoded PCAP"))
+    monkeypatch.setattr(pc, "_native_flow_reader", lambda *a, **k: pytest.fail("view hit decoded PCAP"))
     caplog.clear()
     np.testing.assert_array_equal(load(config)[6], result[6])
     assert "[PCAP ERROR SKIP] tor-chat.pcap" in caplog.text

@@ -50,7 +50,7 @@ if [[ ! "$Q_QUERY" =~ ^[1-9][0-9]*$ ]]; then
 fi
 : "${SPLIT_SEED:=2026}"
 : "${INCLUDE_UDP:=0}"
-PCAP_BACKEND=scapy
+PCAP_BACKEND=darkflow
 : "${PCAP_DEDUPLICATE:=1}"
 : "${IDLE_TIMEOUT:=30}"
 : "${ACTIVE_TIMEOUT:=120}"
@@ -107,7 +107,7 @@ if [[ "$INCLUDE_UDP" != 0 && "$INCLUDE_UDP" != 1 ]]; then echo "INCLUDE_UDP must
 include_udp_args=()
 if [[ "$INCLUDE_UDP" == 1 ]]; then include_udp_args+=(--include-udp); else include_udp_args+=(--no-include-udp); fi
 case "$PCAP_BACKEND" in
-  darkflow|scapy) ;;
+  darkflow) ;;
   *) echo "Invalid PCAP_BACKEND" >&2; exit 2;;
 esac
 case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include_udp_args+=(--deduplicate);; *) echo "PCAP_DEDUPLICATE must be 0 or 1" >&2; exit 2;; esac
@@ -117,7 +117,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v8"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v9"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 

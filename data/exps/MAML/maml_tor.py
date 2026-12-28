@@ -815,7 +815,7 @@ def evaluate(net, episodes, args, device):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--pcap-backend", choices=("darkflow", "scapy"), default="darkflow")
+    p.add_argument("--pcap-backend", choices=("darkflow",), default="darkflow")
     p.add_argument("--smoke-test", action="store_true")
     p.add_argument(
         "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"

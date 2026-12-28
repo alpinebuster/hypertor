@@ -56,14 +56,8 @@ def parse_args():
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--include-udp", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
-        "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
+        "--pcap-backend", "--pcap_backend", choices=("darkflow",),
         default="darkflow", help="DarkFlow PCAP extraction backend",
-    )
-    p.add_argument(
-        "--pcap-fallback-backend",
-        choices=("none", "scapy"),
-        default="scapy",
-        help="Fallback for recognized DarkFlow compatibility/binding failures",
     )
     p.add_argument("--fingerprint", choices=("stat", "sha256"), default="stat")
     p.add_argument("--idle-timeout", type=float, default=30.0)
@@ -146,12 +140,10 @@ def validate_sequence_source(metadata, args):
         or metadata.get("byte_encoding") != BYTE_ENCODING
         or metadata.get("byte_debias") != args.debias
         or metadata.get("pcap_flow_mode") != FLOW_MODE
-        or metadata.get("pcap_fallback_backend") != args.pcap_fallback_backend
         or metadata.get("sequence_source") != expected
         or metadata.get("byte_backend") != "scapy"
-        or metadata.get("byte_source") != "scapy_packet_decoder"
-        or (any(row.get("fallback_reason") for row in captures)
-            and args.pcap_fallback_backend != "scapy")):
+        or metadata.get("byte_source") != "scapy_frame_decoder"
+):
         raise RuntimeError("NetMamba+ prepared cache does not match requested PCAP backend")
 
 
@@ -203,7 +195,6 @@ def main():
         recursive=args.recursive,
         include_udp=args.include_udp,
         pcap_backend=args.pcap_backend,
-        pcap_fallback_backend=args.pcap_fallback_backend,
         skip_unknown_labels=False,
         deduplicate=args.deduplicate,
         fingerprint=args.fingerprint,

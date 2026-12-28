@@ -6,7 +6,8 @@ flow-level train/test split where supported. Use the corresponding
 own invocation and every child Python command automatically.
 
 All six adapters and supervised preparation share the `darkflow` flow
-contract (native or matching Scapy lifecycle). See
+contract (native DarkFlow FlowTable lifecycle). Within this shared flow-cache
+pipeline, Scapy is reserved for the NetMamba/NetMamba+ byte modality. See
 [the PCAP cache contract](../../docs/darkflow-pcap-cache.md). Re-extract old
 `cicflowmeter` data and retrain; launcher output tags now use `flowdarkflow`.
 All adapters and HyperTor default to `IDLE_TIMEOUT=30`, `ACTIVE_TIMEOUT=120`

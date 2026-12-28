@@ -59,7 +59,7 @@ def parse_args():
         help="Opt in to UDP and ICMP flows; default is TCP-only for Tor traffic",
     )
     p.add_argument(
-        "--pcap-backend", "--pcap_backend", choices=("darkflow", "scapy"),
+        "--pcap-backend", "--pcap_backend", choices=("darkflow",),
         default="darkflow", help="DarkFlow PCAP extraction backend",
     )
     p.add_argument("--idle-timeout", type=float, default=30.0)

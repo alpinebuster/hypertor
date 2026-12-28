@@ -196,7 +196,7 @@ def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=False, ac
     """Standalone capture encoding uses the same per-PCAP cache and replay."""
     path = Path(path).resolve()
     options = pc.PcapOptions(idle_timeout=idle_timeout, active_timeout=active_timeout, include_udp=include_udp,
-                             parser_backend="scapy", packet_limit=max(5, min_packets))
+                             parser_backend="darkflow", packet_limit=max(5, min_packets))
     source = {"path": path.name, **pc._stat(path), "label": 0}
     with tempfile.TemporaryDirectory() as temp:
         ready, _ = pc._collect_raw_sources(path.parent, [source], Path(temp), options)
@@ -310,13 +310,18 @@ def _read_byte_split_cache(path, cache_key):
             metadata = json.loads(str(stored["metadata"].item()))
             if metadata.get("cache_key") != cache_key:
                 raise ValueError("NetMamba byte split cache key mismatch")
-            if metadata.get("cache_schema") != 5:
+            if metadata.get("cache_schema") != 6:
                 raise ValueError("Unsupported NetMamba byte split cache schema")
-            if metadata.get("pcap_backend") != "scapy" or metadata.get("pcap_flow_mode") != pc.FLOW_MODE:
+            if metadata.get("pcap_backend") != "darkflow" or metadata.get("pcap_flow_mode") != pc.FLOW_MODE:
                 raise ValueError("Invalid NetMamba PCAP backend/contract")
             pc.sequence_source_from_manifest(metadata["pcap_backend"], metadata["effective_capture_modes"])
             if metadata.get("input_features") != ["native_packet_bytes"]:
                 raise ValueError("NetMamba cache does not contain the native byte input")
+            if (
+                metadata.get("byte_backend") != "scapy"
+                or metadata.get("byte_source") != "scapy_frame_decoder"
+            ):
+                raise ValueError("NetMamba raw bytes must use the Scapy frame decoder")
             if metadata.get("byte_encoding") != BYTE_ENCODING:
                 raise ValueError("NetMamba cache uses a different byte encoding")
             labels = [int(value) for value in metadata["labels"]]
@@ -415,7 +420,7 @@ def prepare_data(args, netmamba_root):
         fingerprint=args.fingerprint,
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
-        parser_backend="scapy",
+        parser_backend="darkflow",
     )
     raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     logging.info("[NETMAMBA PREP] scanning PCAP inventory: %s", root)
@@ -598,7 +603,7 @@ def prepare_data(args, netmamba_root):
                     )
 
                 metadata = {
-                    "cache_schema": 5,
+                    "cache_schema": 6,
                     "input_features": ["native_packet_bytes"],
                     "cache_key": cache_key,
                     "dataset": args.dataset,
@@ -634,6 +639,8 @@ def prepare_data(args, netmamba_root):
                     "duplicate_pcap_files": len(duplicates),
                     "byte_length": BYTE_LEN,
                     "byte_encoder": "NetMamba.dataset_common.raw_packet_to_string",
+                    "byte_backend": "scapy",
+                    "byte_source": "scapy_frame_decoder",
                     "packets_per_flow": BYTE_PACKET_NUM,
                     "byte_encoding": BYTE_ENCODING,
                 }

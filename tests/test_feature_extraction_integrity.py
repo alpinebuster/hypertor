@@ -1,7 +1,6 @@
 """Feature-only regressions; no model training or GPU dependencies."""
 import importlib.util
 from pathlib import Path
-import struct
 
 import numpy as np
 import pytest
@@ -25,67 +24,18 @@ def test_metarocketc_iat_is_inverted_not_differenced_twice():
     np.testing.assert_allclose(actual[1], [0, .01, .02, .005, .03, 0], rtol=2e-6)
 
 
-@pytest.mark.parametrize('endian,magic,limit', [('<', b'\xd4\xc3\xb2\xa1', 1_000_000), ('>', b'\xa1\xb2\x3c\x4d', 1_000_000_000)])
-@pytest.mark.parametrize('bad', ['length', 'fraction', 'truncated'])
-def test_corrupt_classic_pcap_stops_before_scapy_decodes(tmp_path, endian, magic, limit, bad):
-    path = tmp_path / 'capture.pcap'
-    header = magic + struct.pack(endian + 'HHIIII', 2, 4, 0, 0, 65535, 1)
-    record = struct.pack(endian + 'IIII', 100, 0, 4, 4) + b'data'
-    if bad == 'length':
-        invalid = struct.pack(endian + 'IIII', 0, 0, 2_000_000, 2_000_000)
-    elif bad == 'fraction':
-        invalid = struct.pack(endian + 'IIII', 0, limit, 4, 4) + b'data'
-    else:
-        invalid = struct.pack(endian + 'IIII', 0, 0, 40, 40) + b'data'
-    path.write_bytes(header + record + invalid)
-    class Reader:
-        def __init__(self, stream):
-            self.f = stream
-            self.endian = endian
-            self.nano = limit == 1_000_000_000
-            self.decoded = 0
-        def __next__(self):
-            self.decoded += 1
-            assert self.decoded == 1, 'unsafe record was handed to Scapy'
-            self.f.read(20)
-            return 'valid'
-    capture = {}
-    with path.open('rb') as stream:
-        stream.seek(24)
-        reader = Reader(stream)
-        assert list(pc._checked_scapy_packets(path, reader, capture)) == ['valid']
-        assert reader.decoded == 1
-    assert capture['prefix_only']
-    assert capture.get('corrupt_record_offset', capture.get('truncated_tail_offset')) == 44
-
-
-def test_scapy_stops_at_invalid_timestamp_fraction_like_darkflow(tmp_path):
-    from decimal import Decimal
-    from types import SimpleNamespace
-
-    path = tmp_path / 'fraction.pcap'
-    header = struct.pack('<IHHIIII', 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
-    def record(sec, fraction):
-        return struct.pack('<IIII', sec, fraction, 4, 4) + b'data'
-    path.write_bytes(header + record(100, 2) + record(99, 1_000_000) + record(100, 7))
-    class Reader:
-        endian = '<'
-        nano = False
-        def __init__(self, stream):
-            self.f = stream
-        def __next__(self):
-            sec, fraction, _, _ = struct.unpack('<IIII', self.f.read(16))
-            assert fraction < 1_000_000
-            self.f.read(4)
-            return SimpleNamespace(time=Decimal(sec) + Decimal(fraction) / 1_000_000)
-    capture = {}
-    with path.open('rb') as stream:
-        stream.seek(24)
-        records = list(pc._checked_scapy_packets(path, Reader(stream), capture))
-    assert len(records) == 1
-    assert pc._packet_timestamp_ns(records[0]) == 100_000_002_000
-    assert capture["prefix_only"] is True
-    assert capture["corrupt_record_offset"] == 44
+def test_scapy_is_confined_to_selected_raw_byte_frames():
+    assert hasattr(pc, "_scapy_packet_from_frame")
+    assert not hasattr(pc, "_iter_scapy_packet_records")
+    assert not hasattr(pc, "_flow_events")
+    scapy = pytest.importorskip("scapy.all")
+    packet = scapy.Ether()/scapy.IP()/scapy.TCP()
+    decoded = pc._scapy_packet_from_frame(
+        1, bytes(packet), 1_700_000_000_123_000_000
+    )
+    assert decoded.haslayer(scapy.IP)
+    assert decoded.haslayer(scapy.TCP)
+    assert int(float(decoded.time) * 1_000_000) == 1_700_000_000_123_000
 
 
 def test_regressing_timestamps_keep_original_time_and_packet_alignment():

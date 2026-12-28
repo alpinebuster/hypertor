@@ -40,12 +40,14 @@
 
 ### HyperTor PCAP extraction
 
-NetMamba is byte-only: PCAP partitioning and byte extraction both use Scapy.
-It does not require DarkFlow, including when the global sequence backend is
-DarkFlow. Keep the original CPython 3.10.13 environment. There is no byte-only
-backend selector. The same five-tuple generation, timeout and per-PCAP
-isolation rules apply as in the shared sequence pipeline. `IDLE_TIMEOUT` and
-`ACTIVE_TIMEOUT` control lifecycle limits (defaults 30 and 120 seconds).
+NetMamba remains byte-only at the model input, but flow membership and packet
+ordinals come exclusively from the native DarkFlow FlowReader. `FrameReader`
+retrieves those exact original frames, and Scapy is used only to decode the
+selected raw bytes for the upstream byte encoder. Scapy never partitions the
+capture or creates sequence features. The adapter process therefore requires
+the CPython 3.11+ DarkFlow binding as well as the upstream NetMamba dependencies.
+`IDLE_TIMEOUT` and `ACTIVE_TIMEOUT` control the shared Rust flow lifecycle
+(defaults 30 and 120 seconds).
 The byte-only model keeps its released fixed five-packet / 1600-byte input. It
 has no variable 16..1024 packet `SEQLEN` because changing that would change the
 pretrained model's input representation; `PACKET_LIMIT` controls only how much

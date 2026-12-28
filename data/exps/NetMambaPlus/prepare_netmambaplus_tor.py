@@ -34,7 +34,7 @@ BYTE_ENCODING = {
     "byte_length": BYTE_LEN,
     "merge_packet_bytes": True,
 }
-CACHE_SCHEMA = 13
+CACHE_SCHEMA = 14
 NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_dir_seq",
     "pkt_len_seq",
@@ -163,7 +163,7 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
     """Replay exact Flow IDs for Scapy bytes and clean raw-flow sequences.
 
     In DarkFlow mode the raw sequence comes from the DarkFlow flow table, or
-    from the schema-compatible Scapy fallback recorded in the cache.
+    from the native DarkFlow flow inventory recorded in the cache.
     Byte prefixes are always decoded by Scapy in either replay path.
     """
     def paired(flow, expected, prefix, lengths, times):
@@ -314,8 +314,7 @@ def prepare(args):
         fingerprint=args.fingerprint,
         sampling_seed=args.pcap_sampling_seed,
         include_udp=args.include_udp,
-        parser_backend=getattr(args, "pcap_backend", "darkflow"),
-        fallback_backend=getattr(args, "pcap_fallback_backend", "scapy"),
+        parser_backend="darkflow",
     )
     records = pc._inventory(root, options)
     raw_cache_version = pc.RAW_CACHE_VERSION
@@ -505,7 +504,7 @@ def prepare(args):
             "byte_encoding": BYTE_ENCODING,
             "byte_debias": canonical_debias(args.debias),
             "byte_backend": "scapy",
-            "byte_source": "scapy_packet_decoder",
+            "byte_source": "scapy_frame_decoder",
             "length_definition": length_definition,
             "sequence_source": sequence_source,
             "iat_unit": "seconds",
@@ -531,7 +530,6 @@ def prepare(args):
             "include_udp": bool(args.include_udp),
             "pcap_flow_mode": options.flow_mode,
             "pcap_backend": options.parser_backend,
-            "pcap_fallback_backend": options.fallback_backend,
             "idle_timeout": args.idle_timeout,
             "active_timeout": options.active_timeout,
             "deduplicate": args.deduplicate,
@@ -605,15 +603,9 @@ def main():
     )
     p.add_argument(
         "--pcap-backend",
-        choices=("darkflow", "scapy"),
+        choices=("darkflow",),
         default="darkflow",
         help="PCAP parser for flow/sequence extraction; NetMamba+ byte decoding always uses Scapy",
-    )
-    p.add_argument(
-        "--pcap-fallback-backend",
-        choices=("none", "scapy"),
-        default="scapy",
-        help="Fallback for supported DarkFlow compatibility/binding failures",
     )
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
