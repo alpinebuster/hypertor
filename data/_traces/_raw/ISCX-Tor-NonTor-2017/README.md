@@ -41,4 +41,4 @@ The ISCXTor2017 dataset is publicly available for researchers. If you are using 
 
 > Arash Habibi Lashkari, Gerard Draper-Gil, Mohammad Saiful Islam Mamun and Ali A. Ghorbani, "[Characterization of Tor Traffic Using Time Based Features](https://www.scitepress.org/PublicationsDetail.aspx?ID=g4gLnPa/2OM=&t=1)", In the proceeding of the 3rd International Conference on Information System Security and Privacy, SCITEPRESS, Porto, Portugal, 2017.
 
-[Download this dataset](http://cicresearch.ca/CICDataset/ISCX-Tor-NonTor-2017/)
+[Download this dataset](https://www.unb.ca/cic/datasets/tor.html)
