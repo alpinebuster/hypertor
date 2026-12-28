@@ -421,6 +421,7 @@ def comparison_commands(args, cfg):
                     "DATA_ROOT": str(args.data_root),
                     "CACHE_ROOT": str(args.cache_root),
                     "RESULT_ROOT": str(args.result_root / "comparisons" / model),
+                    **({"LOG_ROOT": str(args.log_root)} if args.log_root else {}),
                     "DATASETS": dataset,
                     "DATA_PCAP_DIR": str(pcap),
                     "CLASS_LABELS": labels,
@@ -437,7 +438,7 @@ def comparison_commands(args, cfg):
                     "TRAIN_FRACTION": str(args.train_fraction),
                     "SPLIT_SEED": str(args.split_seed),
                     "INCLUDE_UDP": str(int(args.include_udp)),
-                    "PCAP_BACKEND": args.pcap_backend,
+                    "PCAP_BACKEND": ("scapy" if model == "NetMamba" else args.pcap_backend),
                     "PCAP_DEDUPLICATE": str(int(args.pcap_deduplicate)),
                     "IDLE_TIMEOUT": str(args.idle_timeout),
                     "ACTIVE_TIMEOUT": str(args.active_timeout),
@@ -520,9 +521,10 @@ def comparison_commands(args, cfg):
                         str(args.val_patience),
                         "--val-episodes",
                         str(args.val_episodes),
-                        "--drop-seq-len",
-                        str(min_flow_packets),
                     ]
+                    # LEXNet's launcher consumes MIN_FLOW_PACKETS directly.
+                    if model != "LEXNet":
+                        flags += ["--drop-seq-len", str(min_flow_packets)]
                     if model == "LEXNet":
                         env["LEXNET_ROOT"] = str(model_root)
                         env["MIN_FLOW_PACKETS"] = str(args.lexnet_min_flow_packets)
@@ -585,6 +587,7 @@ def supervised_commands(args, cfg, dataset):
             "DATA_ROOT": str(args.data_root),
             "CACHE_ROOT": str(args.cache_root),
             "RESULT_ROOT": str(args.result_root / "supervised"),
+            **({"LOG_ROOT": str(args.log_root)} if args.log_root else {}),
             "METHODS": method,
             "DATASETS": dataset,
             "SEEDS": " ".join(map(str, args.seeds)),
@@ -698,7 +701,7 @@ def comparison_split_tag(args, model):
     """Reconstruct the exact split tag emitted by each comparison launcher."""
     train = _tag_decimal(args.train_fraction)
     idle = _tag_decimal(args.idle_timeout)
-    backend = args.pcap_backend
+    backend = "scapy" if model == "NetMamba" else args.pcap_backend
     if model == "MetaRockETC":
         prefix = (
             f"samples{args.samples_per_label}_train{train}"
@@ -746,7 +749,7 @@ def comparison_split_tag(args, model):
     elif model == "NetMamba":
         suffix = "heldout_val_v8"
     elif model == "NetMambaPlus":
-        sequence_tag = "seqdarkflow_v5_" if args.pcap_backend == "darkflow" else ""
+        sequence_tag = "seqdarkflow_v4_" if args.pcap_backend == "darkflow" else ""
         suffix = (
             f"size{_launcher_setting('SIZE_KEY', 'signed_sizes')}"
             f"_debias{_launcher_setting('DEBIAS', 'zero_ip_port')}_"
@@ -880,6 +883,8 @@ def _append_background_job(lines, label, command):
     lines.extend(
         [
             f"# Start {label} in the background.",
+            f'export EXPERIMENT_BATCH_LOG="$LOG_DIR/{safe_label}.log"',
+            "export EXPERIMENT_BATCH_LOG_FROM_NOHUP=1",
             f'nohup {shlex.join(command)} > "$LOG_DIR/{safe_label}.log" 2>&1 &',
             "pid=$!",
             f'echo "$pid" > "$LOG_DIR/{safe_label}.pid"',
@@ -913,7 +918,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             "# Comparison baselines and HyperTor native PCAP runs use per-class adaptive K/Q when enabled.",
             "# Unlabeled ablation runs set --max_prob_remove_unlabeled=0.7.",
             "# Every enabled experiment is started with nohup in the background.",
-            "# Check the per-job .log and .pid files under LOG_DIR.",
+            "# Check timestamped launcher logs and per-job .pid files under LOG_DIR.",
             "# Partial CSV/TeX reports are isolated under LOG_DIR/reports/.",
             "# GPU IDs are allocated round-robin across all generated dataset files.",
             "# CUDA_VISIBLE_DEVICES selects one GPU per command; jobs on the same GPU run concurrently.",
@@ -923,6 +928,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             f"cd -- {shlex.quote(str(ROOT))}",
             f"LOG_DIR={shlex.quote(str(log_root))}",
             'mkdir -p "$LOG_DIR"',
+            'export LOG_ROOT="$LOG_DIR"',
             "",
             "# Ablation experiments (with manifests and collection)",
         ]
@@ -2190,6 +2196,10 @@ def parser():
     p.add_argument("--cache-root", type=Path, default=ROOT / "data")
     p.add_argument("--result-root", type=Path, default=ROOT / "results/ablation")
     p.add_argument(
+        "--run-id",
+        help="Select a timestamped run under RESULT_ROOT/runs for --collect-only.",
+    )
+    p.add_argument(
         "--report-root",
         type=Path,
         help="Optional separate CSV/TeX output directory; checkpoints stay in --result-root.",
@@ -2433,6 +2443,34 @@ def main():
         p.error("Seeds must be unique and nonnegative")
     for name in ("data_root", "cache_root", "result_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
+    args.base_result_root = args.result_root
+
+    # Each invocation owns a separate result namespace; rerunning the same
+    # experiment can never overwrite checkpoints or metrics from an earlier run.
+    if not args.collect_only:
+        if args.run_id:
+            p.error("--run-id is only valid with --collect-only")
+        args.run_id = time.strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}"
+        args.result_root = args.result_root / "runs" / args.run_id
+    else:
+        if args.run_id:
+            args.result_root = args.result_root / "runs" / args.run_id
+        elif not (args.result_root / "comparisons").is_dir():
+            run_root = args.result_root / "runs"
+            candidates = (
+                sorted(
+                    (path for path in run_root.iterdir() if path.is_dir()),
+                    key=lambda path: path.name,
+                )
+                if run_root.is_dir()
+                else []
+            )
+            if not candidates:
+                p.error(
+                    "No timestamped result runs found; pass --run-id or the exact run directory."
+                )
+            args.result_root = candidates[-1]
+        args.run_id = args.result_root.name
 
     try:
         if args.collect_only and args.gpu is None and not args.gpus:
@@ -2452,7 +2490,7 @@ def main():
     args.log_root = (
         args.log_root.expanduser().resolve()
         if args.log_root
-        else (args.result_root / "_logs").resolve()
+        else (args.base_result_root / "_logs").resolve()
     )
     log_context = start_batch_logging(args)
     try:

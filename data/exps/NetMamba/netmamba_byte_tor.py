@@ -612,7 +612,7 @@ def prepare_data(args, netmamba_root):
                     "episode_protocol": "train_support_test_query_flow_disjoint",
                     "include_udp": bool(args.include_udp),
                     "pcap_flow_mode": options.flow_mode,
-                    "pcap_backend": options.parser_backend,
+                    "pcap_backend": "darkflow",
                     "effective_capture_modes": signature["effective_capture_modes"],
                     "idle_timeout": args.idle_timeout,
                     "deduplicate": args.deduplicate,

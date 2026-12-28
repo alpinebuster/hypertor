@@ -24,6 +24,7 @@ HEADER_BYTES = 80
 PAYLOAD_BYTES = 80
 BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+BYTE_BACKEND = "scapy"
 BYTE_ENCODING = {
     "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
     "flow_mode": "bi",
@@ -410,11 +411,11 @@ def prepare(args):
             "seq_len": int(args.seqlen),
             "byte_length": BYTE_LEN,
             "byte_encoding": BYTE_ENCODING,
-            "byte_backend": "scapy",
+            "byte_backend": BYTE_BACKEND,
             "length_definition": length_definition,
             "sequence_source": sequence_source,
         },
-        "byte_backend": "scapy",
+        "byte_backend": BYTE_BACKEND,
         "augmentation_protocol": "disabled_clean_support_clean_query",
         "aug_variants": 0,
         "support_augmentation": False,
@@ -503,7 +504,7 @@ def prepare(args):
             "byte_length": BYTE_LEN,
             "byte_encoding": BYTE_ENCODING,
             "byte_debias": canonical_debias(args.debias),
-            "byte_backend": "scapy",
+            "byte_backend": BYTE_BACKEND,
             "byte_source": "scapy_frame_decoder",
             "length_definition": length_definition,
             "sequence_source": sequence_source,

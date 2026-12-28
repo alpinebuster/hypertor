@@ -148,7 +148,13 @@ def _flow_events(packets, options):
 
 def make_native_batches(records, options):
     """Return the ABI-5 flow tuples, capture stats and raw-frame table."""
-    records = list(records)
+    # Give every capture record its own ordinal even when a test deliberately
+    # reuses the same immutable PacketRecord instance (e.g. a SYN retransmit).
+    records = [
+        dataclasses.replace(packet, ordinal=ordinal)
+        if packet.ordinal is None else packet
+        for ordinal, packet in enumerate(records)
+    ]
     states = {}
     for flow, packet, _ in _flow_events(records, options):
         if packet is not None:

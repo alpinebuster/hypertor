@@ -703,7 +703,7 @@ def _extract_native_flows(connection, path, options, capture, progress):
     # ordinal prefixes across all batches, not just within each exported flow.
     connection.execute("CREATE TEMP TABLE native_prefix_ordinals (ordinal INTEGER PRIMARY KEY)")
     while not done:
-        flows, stats, done = _read_native_capture(path, reader.read_batch)
+        flows, stats, done = _read_native_capture(path, reader.read_batch, 1024)
         for flow in flows:
             (
                 fid, n, data, headers, full_n, duration, protocol, first, last,
@@ -952,6 +952,20 @@ def _read_db(path: Path):
     return contextlib.closing(
         sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     )
+
+
+@contextlib.contextmanager
+def _write_db(path: Path):
+    """Open an existing cache database for controlled metadata/test updates."""
+    connection = sqlite3.connect(path)
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def _replay_darkflow_selected(path, database, wanted, encode, options, identity, expected_stats):

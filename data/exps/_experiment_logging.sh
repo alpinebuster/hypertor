@@ -68,14 +68,16 @@ init_experiment_logging() {
   local stem="${launcher##*/}"
   stem="${stem%.sh}"
   local timestamp suffix=0 suffix_text=""
-  timestamp="$(date +%Y%m%d_%H%M%S)"
-  while [[ -e "$log_root/${stem}_${timestamp}${suffix_text}.log" ]]; do
-    suffix=$((suffix + 1))
-    suffix_text="_$suffix"
-  done
-
-  EXPERIMENT_BATCH_LOG="$log_root/${stem}_${timestamp}${suffix_text}.log"
-  EXPERIMENT_BATCH_COMMAND="$log_root/${stem}_${timestamp}${suffix_text}.command.sh"
+  if [[ -z "${EXPERIMENT_BATCH_LOG:-}" ]]; then
+    timestamp="$(date +%Y%m%d_%H%M%S)"
+    while [[ -e "$log_root/${stem}_${timestamp}${suffix_text}.log" ]]; do
+      suffix=$((suffix + 1))
+      suffix_text="_$suffix"
+    done
+    EXPERIMENT_BATCH_LOG="$log_root/${stem}_${timestamp}${suffix_text}.log"
+  fi
+  mkdir -p "$(dirname "$EXPERIMENT_BATCH_LOG")"
+  EXPERIMENT_BATCH_COMMAND="${EXPERIMENT_BATCH_LOG%.log}.command.sh"
   export EXPERIMENT_BATCH_LOG EXPERIMENT_BATCH_COMMAND
 
   {
@@ -89,8 +91,11 @@ init_experiment_logging() {
   } > "$EXPERIMENT_BATCH_COMMAND"
   chmod +x "$EXPERIMENT_BATCH_COMMAND"
 
-  # Tee the complete launcher output (including errors) into a timestamped log.
-  exec > >(tee -a "$EXPERIMENT_BATCH_LOG") 2>&1
+  # Background launchers already redirect stdout/stderr to this exact file.
+  # Direct invocations tee once into their timestamped central log.
+  if [[ ! -v EXPERIMENT_BATCH_LOG_FROM_NOHUP ]]; then
+    exec > >(tee -a "$EXPERIMENT_BATCH_LOG") 2>&1
+  fi
   printf '[%s] START launcher=%s\n' "$(date -Is)" "$launcher_path"
   printf '[%s] PWD=%s\n' "$(date -Is)" "$PWD"
   printf '[%s] BATCH_LOG=%s\n' "$(date -Is)" "$EXPERIMENT_BATCH_LOG"
@@ -109,22 +114,15 @@ run_logged() {
   local output_dir="$1"
   shift
   mkdir -p "$output_dir"
-  local log_file="$output_dir/run.log"
-  _experiment_log_write_command_file "$output_dir/command.sh" "$@"
-
-  {
-    printf '\n[%s] START\n' "$(date -Is)"
-    printf 'PWD: %q\nCOMMAND:' "$PWD"
-    printf ' %q' "$@"
-    printf '\n'
-  } | tee -a "$log_file"
-
+  printf '\\n[%s] START\\nPWD: %q\\nCOMMAND:' "$(date -Is)" "$PWD"
+  printf ' %q' "$@"
+  printf '\\n'
   local status
   set +e
-  "$@" 2>&1 | tee -a "$log_file"
-  status=${PIPESTATUS[0]}
+  "$@"
+  status=$?
   set -e
-  printf '[%s] FINISH exit_code=%d\n' "$(date -Is)" "$status" | tee -a "$log_file"
+  printf '[%s] FINISH exit_code=%d\\n' "$(date -Is)" "$status"
   return "$status"
 }
 
@@ -138,27 +136,22 @@ run_logged_capture() {
   local output_dir="$1"
   shift
   mkdir -p "$output_dir"
-  local log_file="$output_dir/run.log"
   local stdout_file
-  stdout_file="$(mktemp "$output_dir/.stdout.XXXXXX")"
-  _experiment_log_write_command_file "$output_dir/command.sh" "$@"
-
+  stdout_file="$(mktemp "${TMPDIR:-/tmp}/experiment-stdout.XXXXXX")"
   {
-    printf '\n[%s] START (stdout captured)\n' "$(date -Is)"
-    printf 'PWD: %q\nCOMMAND:' "$PWD"
+    printf '\\n[%s] START (stdout captured)\\nPWD: %q\\nCOMMAND:' "$(date -Is)" "$PWD"
     printf ' %q' "$@"
-    printf '\n'
-  } | tee -a "$log_file" >&2
-
+    printf '\\n'
+  } >&2
   local status
   set +e
-  "$@" > "$stdout_file" 2> >(tee -a "$log_file" >&2)
+  "$@" > "$stdout_file" 2>&1
   status=$?
   set -e
-  if [[ -s "$stdout_file" ]]; then
-    cat "$stdout_file" >> "$log_file"
+  if [[ -n "${EXPERIMENT_BATCH_LOG:-}" && -s "$stdout_file" ]]; then
+    cat "$stdout_file" >> "$EXPERIMENT_BATCH_LOG"
   fi
-  printf '[%s] FINISH exit_code=%d\n' "$(date -Is)" "$status" | tee -a "$log_file" >&2
+  printf '[%s] FINISH exit_code=%d\\n' "$(date -Is)" "$status" >&2
   if ((status == 0)); then
     cat "$stdout_file"
   fi
