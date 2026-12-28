@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 Compare Flow counts from three feature-extraction runs on every PCAP/PCAPNG:
 
