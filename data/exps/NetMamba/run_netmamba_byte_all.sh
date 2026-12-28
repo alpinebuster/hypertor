@@ -52,8 +52,8 @@ fi
 : "${INCLUDE_UDP:=0}"
 PCAP_BACKEND=darkflow
 : "${PCAP_DEDUPLICATE:=1}"
-: "${IDLE_TIMEOUT:=30}"
-: "${ACTIVE_TIMEOUT:=120}"
+: "${IDLE_TIMEOUT:=120}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${SAMPLES_PER_LABEL:=0}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=2026}"
@@ -64,6 +64,7 @@ export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$NETMAMBA_ROOT:$HYPERTOR_ROOT:${PYTHONPATH:-}"
 source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
+ensure_timestamped_result_root
 init_experiment_logging "$0" "$@"
 
 SCRIPT="$HERE/netmamba_byte_tor.py"

@@ -319,7 +319,7 @@ def official_model(args, n, size_key, device):
     from src.util.loader_model import get_model_classifier
     from src.util.lr_decay import param_groups_lrd
 
-    root = Path(args.netmamba_root).resolve()
+    root = Path(args.netmambaplus_root).resolve()
     src = root / "src"
     if not (src / "util" / "loader_model.py").is_file():
         raise FileNotFoundError(src / "util" / "loader_model.py")
@@ -772,7 +772,7 @@ def evaluate(data, args, model, groups, device):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--netmamba-root", default=str(Path(__file__).resolve().parent))
+    p.add_argument("--netmambaplus-root", default=str(Path(__file__).resolve().parent))
     p.add_argument(
         "--dataset", default="sc", choices=["cicdarknet", "tcub", "safesurf2025", "sc"]
     )

@@ -69,7 +69,7 @@ NUMBER_OF_TRAINED_CNN_LAYERS = flags.DEFINE_integer(
     "given by Transformer. If negative, this represents the number of last"
     "layers instead of the first.",
 )
-flags.DEFINE_float("dropout_rate", 0.0, "Transformer dropout rate.")
+flags.DEFINE_float("dropout_rate", 0.1, "Transformer dropout rate.")
 flags.DEFINE_float("cnn_dropout_rate", 0.0, "CNN dropout rate.")
 flags.DEFINE_bool(
     "support_conditioned_bn",

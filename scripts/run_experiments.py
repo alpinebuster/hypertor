@@ -464,7 +464,7 @@ def comparison_commands(args, cfg):
 
                 min_flow_packets = (
                     args.lexnet_min_flow_packets if model == "LEXNet"
-                    else args.drop_seq_len
+                    else effective_min_flow_packets(args)
                 )
                 if model in ("NetMamba", "NetMambaPlus"):
                     # Keep the adapter's default model root unless the caller
@@ -606,7 +606,7 @@ def supervised_commands(args, cfg, dataset):
             "SPLIT_SEED": str(args.split_seed),
             "SAMPLES_PER_LABEL": str(args.samples_per_label),
             "PCAP_SAMPLING_SEED": str(args.sampling_seed),
-            "MIN_FLOW_PACKETS": str(args.drop_seq_len),
+            "MIN_FLOW_PACKETS": str(effective_min_flow_packets(args)),
             "SEQLEN": str(args.seq_len),
             "PACKET_LIMIT": "256" if method == "netmamba" else str(effective_packet_limit(args)),
             "NETMAMBAPLUS_SEQLEN": str(args.seq_len),
@@ -1246,7 +1246,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
             "pcap_idle_timeout": args.idle_timeout,
             "pcap_active_timeout": args.active_timeout,
             "comparison_val_patience": args.val_patience,
-            "drop_seq_len": args.drop_seq_len,
+            "drop_seq_len": effective_min_flow_packets(args),
             "include_udp": args.include_udp,
             "adaptive_kq": args.adaptive_query,
             "hypertor_python": args.python,
@@ -1702,7 +1702,7 @@ def base_flags(args, config, run):
         f"--flows_shape={args.height},{run.t}",
         f"--shared_input_dim={args.height}",
         f"--tcpsim_target_seq_len={run.t}",
-        f"--drop_seq_len={args.drop_seq_len}",
+        f"--drop_seq_len={effective_min_flow_packets(args)}",
         f"--samples_per_label={args.samples_per_label}",
         "--newold_flows=1",
         "--num_flows=1",
@@ -2311,7 +2311,6 @@ def parser():
         default=0,
         help="Maximum eligible original flows per class; 0 uses every eligible flow.",
     )
-    p.add_argument("--drop-seq-len", type=int, default=5)
     p.add_argument(
         "--lexnet-min-flow-packets", type=int, default=16,
         help="Minimum real packets per LEXNet flow (16..--lexnet-seqlen)",
@@ -2422,7 +2421,7 @@ def main():
         or not 0 < args.train_fraction < 1
         or not 0 <= args.val_fraction < 1
         or not 16 <= args.seq_len <= 1024
-        or not 2 <= args.drop_seq_len <= args.seq_len
+        or not 2 <= effective_min_flow_packets(args) <= args.seq_len
         or not args.seq_len <= args.packet_limit <= 1024
         or not 16 <= args.lexnet_min_flow_packets <= effective_lexnet_seqlen(args)
         or not 16 <= effective_lexnet_seqlen(args) <= 1024

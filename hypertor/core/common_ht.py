@@ -92,7 +92,7 @@ class ModelConfig:
     num_cnn_samples: int = 128
 
     # CNN parameters
-    cnn_dropout_rate: float = 0.0
+    cnn_dropout_rate: float = 0.1
     cnn_model_name: str = "3-layer"
     use_decoder: bool = False
     add_trainable_weights: bool = False
@@ -189,7 +189,7 @@ class LayerwiseModelConfig(ModelConfig):
     heads: int = 1
     kernel_size: int = 3
     stride: int = 2
-    dropout_rate: float = 0.0
+    dropout_rate: float = 0.1
     weight_allocation: WeightAllocation = WeightAllocation.SPATIAL
     generate_bn: bool = False
     generate_bias: bool = False
@@ -198,7 +198,7 @@ class LayerwiseModelConfig(ModelConfig):
     skip_last_nonlinearity: bool = False
     l2_reg_weight: Optional[float] = None
     shared_head_weight: float = 0.0
-    use_shared_head: bool = True
+    use_shared_head: bool = False
 
     # -- Additional weight generation parameters
 

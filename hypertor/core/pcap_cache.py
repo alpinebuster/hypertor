@@ -17,7 +17,13 @@ import json
 import logging
 import math
 import os
+import sys
 from pathlib import Path
+
+# Support the documented `python hypertor/core/pcap_cache.py ...` report CLI
+# as well as `python -m hypertor.core.pcap_cache` from an uninstalled checkout.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import random
 import re
 import sqlite3
@@ -28,6 +34,7 @@ from typing import Any, Iterator
 import zipfile
 
 import numpy as np
+
 
 from hypertor.sequence_time import chronological_sequence, packet_iat_us
 

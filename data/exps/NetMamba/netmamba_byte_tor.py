@@ -715,7 +715,7 @@ def choose_classes(train_data, test_data, args):
         raise ValueError(f"N-way={n_way} incompatible with available labels={labels}")
 
     if getattr(args, "adaptive_query", False):
-        if args.legacy_train_support:
+        if False:
             raise ValueError(
                 "Adaptive K/Q requires held-out Support/Query; remove --legacy-train-support"
             )
@@ -1615,11 +1615,7 @@ def main():
 
     print(
         f"{n_way}-way {args.k_shot}-shot; classes={labels}; "
-        + (
-            "Support=Train, Query=Test"
-            if args.legacy_train_support
-            else "Support=Test, Query=Test"
-        )
+        + "Support=Test, Query=Test"
         + " (flow-disjoint)",
         flush=True,
     )

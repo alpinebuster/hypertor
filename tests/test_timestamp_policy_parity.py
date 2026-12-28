@@ -25,3 +25,12 @@ def test_tcp_only_is_the_default_and_non_tcp_requires_explicit_opt_in():
     assert with_udp.include_udp is True
     assert pc._raw_parse_options(default)["protocol_policy"] == "tcp-only-v1"
     assert pc._raw_parse_options(with_udp)["protocol_policy"] == "tcp-udp-icmp-v2"
+
+
+def test_default_flow_timeouts_match_rustiflow_cli():
+    from hypertor.core.pcap_cache import PcapOptions
+
+    options = PcapOptions()
+    assert options.idle_timeout == 120.0
+    assert options.active_timeout == 3600
+    assert options.expiration_check_interval == 60

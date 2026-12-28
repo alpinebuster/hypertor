@@ -436,12 +436,14 @@ def test_experiment_pcap_backend_forwarded_and_isolated(backend):
     out, manifest, train, evaluate = launcher.job(args, {}, run, "test")
     for command in (train, evaluate):
         assert f"--pcap_backend={backend}" in command
-        assert "--pcap_idle_timeout=30.0" in command
-        assert "--pcap_active_timeout=120" in command
+        assert "--pcap_idle_timeout=120.0" in command
+        assert "--pcap_active_timeout=3600" in command
         assert not any(flag.startswith("--pcap_flow_mode") for flag in command)
     for _, model, env, _ in launcher.comparison_commands(args, {}):
-        effective = "scapy" if model == "NetMamba" else backend
-        assert env["PCAP_BACKEND"] == effective
+            assert env["PCAP_BACKEND"] == backend
+            if model in {"NetMamba", "NetMambaPlus"}:
+                assert env["BYTE_BACKEND"] == "scapy"
+            assert "MIN_FLOW_PACKETS" in env
         assert (env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "120")
         tag = launcher.comparison_split_tag(args, model)
         assert f"_backend{effective}_flowdarkflow_" in tag
@@ -929,7 +931,7 @@ def test_comparison_split_tags_match_method_launcher_layouts():
         "MetaRockETC": "clean_support_query_val_v8_seqlen32_packet256_adaptivekq15_samples0",
         "LEXNet": "clean_support_query_val_v8_epoch_source_adaptivekq15_samples0",
         "NetMamba": "heldout_val_v8_adaptivekq15_samples0",
-        "NetMambaPlus": "sizesigned_sizes_debiaszero_ip_port_seqdarkflow_v4_flow_disjoint_support_query_val_v9_bibyte10x160_seqlen32_packet256_adaptivekq15_samples0",
+            "NetMambaPlus": "sizesigned_sizes_debiaszero_ip_port_seqdarkflow_v5_flow_disjoint_support_query_val_v9_bibyte10x160_seqlen32_packet256_adaptivekq15_samples0",
     }
     for model, suffix in expected_suffixes.items():
         assert launcher.comparison_split_tag(args, model).endswith(suffix)
@@ -1025,3 +1027,41 @@ def test_comparison_and_supervised_launchers_default_to_tcp_and_deduplicate():
         source = path.read_text()
         assert ': "${INCLUDE_UDP:=0}"' in source
         assert ': "${PCAP_DEDUPLICATE:=1}"' in source
+
+
+def test_min_flow_packets_is_one_shared_setting_with_lexnet_floor():
+    args = launcher.parser().parse_args(["--datasets", "sc"])
+    args.min_flow_packets = 5
+    args.min_flow_packets_explicit = False
+    assert launcher.effective_min_flow_packets(args, "MAML") == 5
+    assert launcher.effective_min_flow_packets(args, "NetMamba") == 5
+    assert launcher.effective_min_flow_packets(args, "LEXNet") == 16
+
+    args.min_flow_packets = 8
+    args.min_flow_packets_explicit = True
+    assert launcher.effective_min_flow_packets(args, "MAML") == 8
+    assert launcher.effective_min_flow_packets(args, "LEXNet") == 16
+
+
+def test_supervised_commands_use_only_canonical_flow_and_byte_backends():
+    args = launcher.parser().parse_args(
+        ["--datasets", "sc", "--include-supervised"]
+    )
+    args.run_id = "20261228_174300_1234"
+    args.min_flow_packets = 5
+    args.min_flow_packets_explicit = False
+    args.packet_limit_explicit = False
+    args.seq_len_explicit = False
+    environments = {
+        str(method).lower(): env
+        for _dataset, method, env, _command in launcher.supervised_commands(args)
+    }
+    assert environments["lexnet"]["MIN_FLOW_PACKETS"] == "16"
+    assert environments["netmamba"]["MIN_FLOW_PACKETS"] == "5"
+    assert environments["netmambaplus"]["MIN_FLOW_PACKETS"] == "5"
+    assert environments["netmamba"]["PCAP_BACKEND"] == "darkflow"
+    assert environments["netmambaplus"]["PCAP_BACKEND"] == "darkflow"
+    assert environments["netmamba"]["BYTE_BACKEND"] == "scapy"
+    assert environments["netmambaplus"]["BYTE_BACKEND"] == "scapy"
+    assert "LEXNET_MIN_FLOW_PACKETS" not in environments["lexnet"]
+    assert "FLOW_MODE" not in environments["netmambaplus"]

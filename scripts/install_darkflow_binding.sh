@@ -4,12 +4,42 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BINDING="$ROOT/data/darkflow/python"
 
-if [[ ! -f "$BINDING/Cargo.toml" ]]; then
-    echo "Missing DarkFlow Python binding: initialize and patch data/darkflow first." >&2
-    exit 1
+# Resolve the DarkFlow checkout. DARKFLOW_ROOT is an explicit override;
+# otherwise prefer the declared Git submodule location, then common siblings.
+DARKFLOW_ROOT_OVERRIDE="${DARKFLOW_ROOT:-}"
+if [[ -n "$DARKFLOW_ROOT_OVERRIDE" ]]; then
+    candidates=("$DARKFLOW_ROOT_OVERRIDE")
+else
+    candidates=(
+        "$ROOT/data/darkflow"
+        "$ROOT/data/exps/DarkFlow"
+        "$ROOT/data/exps/darkflow"
+        "$ROOT/../darkflow"
+        "$ROOT/../DarkFlow"
+    )
 fi
+
+DARKFLOW_ROOT=""
+for candidate in "${candidates[@]}"; do
+    if [[ -f "$candidate/python/Cargo.toml" && \
+          -f "$candidate/python/pyproject.toml" ]]; then
+        DARKFLOW_ROOT="$(cd -- "$candidate" && pwd)"
+        break
+    fi
+done
+
+if [[ -z "$DARKFLOW_ROOT" ]]; then
+    echo "DarkFlow Python binding source not found." >&2
+    if [[ -n "$DARKFLOW_ROOT_OVERRIDE" ]]; then
+        echo "DARKFLOW_ROOT must point to the DarkFlow repository root." >&2
+    else
+        echo "Initialize the data/darkflow submodule or set DARKFLOW_ROOT." >&2
+    fi
+    exit 2
+fi
+
+BINDING="$DARKFLOW_ROOT/python"
 
 # Select Python interpreter.
 if [[ -n "${PYTHON:-}" ]]; then
@@ -29,6 +59,7 @@ else
 fi
 
 # Display and validate the selected Python environment.
+echo "[DarkFlow] Repository: $DARKFLOW_ROOT"
 echo "[DarkFlow] Binding directory: $BINDING"
 echo "[DarkFlow] Python interpreter: ${PY[*]}"
 
@@ -42,12 +73,15 @@ if sys.implementation.name != "cpython" or sys.version_info < (3, 11):
     sys.exit("Error: DarkFlow requires CPython 3.11+")
 '
 
-# Run from the submodule so its rust-toolchain.toml is respected.
+# Always build/reinstall from the selected checkout. Do not skip merely
+# because an older darkflow_native module happens to be importable.
+# pyproject.toml declares maturin as the PEP 517 build backend.
 cd "$BINDING"
 echo "[DarkFlow] Building and installing Python binding..."
+"${PY[@]}" -m pip install --no-cache-dir --no-deps --force-reinstall .
 
-"${PY[@]}" -m pip install --no-deps --force-reinstall .
-# Verify the installed binding.
+# Verify the extension installed into the same interpreter selected above.
+cd "$ROOT"
 "${PY[@]}" -c '
 import darkflow_native as d
 

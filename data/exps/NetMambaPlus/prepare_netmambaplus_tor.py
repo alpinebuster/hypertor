@@ -120,7 +120,7 @@ def _flow_reference_manifest(refs):
 
 
 def make_encoder(args):
-    upstream_paths(args.netmamba_root)
+    upstream_paths(args.netmambaplus_root)
     from dataset_mm_bi_common import get_packet_feature
 
     debias = None
@@ -364,7 +364,7 @@ def prepare(args):
     active = tr if pool == "train" else te
     digest = pc._digest(manifest)
     length_definition = "Raw pkt_len_seq (IP length), independent of byte replay"
-    encoder_root = upstream_paths(args.netmamba_root)
+    encoder_root = upstream_paths(args.netmambaplus_root)
     encoder_files = {
         str(f.relative_to(encoder_root)): pc._file_sha256(f)
         for f in sorted(encoder_root.rglob("*.py"))
@@ -577,7 +577,7 @@ def prepare(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--netmamba-root", default=str(Path(__file__).resolve().parent))
+    p.add_argument("--netmambaplus-root", default=str(Path(__file__).resolve().parent))
     p.add_argument("--hypertor-root", required=True)
     p.add_argument("--data-pcap-dir", "--pcap-dir", dest="data_pcap_dir", required=True)
     p.add_argument(

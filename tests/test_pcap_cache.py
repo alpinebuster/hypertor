@@ -618,6 +618,9 @@ def test_real_native_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
     scapy = pytest.importorskip(
         "scapy.all", reason="Real PCAP integration requires Scapy"
     )
+    pytest.importorskip(
+        "darkflow_native", reason="Real PCAP integration requires the DarkFlow Python extension"
+    )
     from decimal import Decimal
 
     root = tmp_path / "real"
@@ -909,3 +912,33 @@ def test_view_skips_bad_capture_and_records_it(setup_data, monkeypatch, caplog):
     caplog.clear()
     np.testing.assert_array_equal(load(config)[6], result[6])
     assert "[PCAP ERROR SKIP] tor-chat.pcap" in caplog.text
+
+
+def test_val_and_test_splits_never_include_augmented_views(setup_data, monkeypatch):
+    import numpy as np
+
+    config, _calls = setup_data
+    monkeypatch.setattr(
+        pc,
+        "_native_flow_reader",
+        lambda path, options: FakeFlowReader(records(nflows=10, npackets=8), options),
+    )
+    config.pcap_train_fraction = 0.8
+    config.pcap_split_seed = 2026
+    config.val_fraction = 0.1
+
+    for split in ("val", "test"):
+        config.ds_split = split
+        config.tcp_aug_config.simulate_packet_shift = False
+        clean = load(config)[1]
+        config.tcp_aug_config.simulate_packet_shift = True
+        augmented_enabled = load(config)[1]
+        np.testing.assert_array_equal(clean, augmented_enabled)
+
+
+def test_single_min_flow_packets_environment_override_is_applied(setup_data, monkeypatch):
+    config, _calls = setup_data
+    config.tcp_aug_config.drop_seq_len = 5
+    monkeypatch.setenv("MIN_FLOW_PACKETS", "9")
+    with pytest.raises(ValueError, match="No transport flow"):
+        load(config)

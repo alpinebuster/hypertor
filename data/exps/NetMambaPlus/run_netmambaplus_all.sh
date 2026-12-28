@@ -2,7 +2,7 @@
 # Single HyperTor PCAP pool; two Python environments are intentionally separate.
 # DATA_ROOT contains _traces/. CACHE_ROOT is the same as the other baselines.
 # Usage:
-#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBA_ROOT=/workspace/NetMambaPlus HYPERTOR_PYTHON=/path/to/hypertor-poetry/bin/python NETMAMBAPLUS_PYTHON=/path/to/pyenv/versions/netmambaplus/bin/python CHECKPOINT=/workspace/NetMambaPlus/checkpoints/fuse3_mamba_pretrain.pth CUDA_VISIBLE_DEVICES=0 bash run_netmambaplus_all.sh`
+#   `DATA_ROOT=/workspace/hypertor/data HYPERTOR_ROOT=/workspace/hypertor NETMAMBAPLUS_ROOT=/workspace/NetMambaPlus HYPERTOR_PYTHON=/path/to/hypertor-poetry/bin/python NETMAMBAPLUS_PYTHON=/path/to/pyenv/versions/netmambaplus/bin/python CHECKPOINT=/workspace/NetMambaPlus/checkpoints/fuse3_mamba_pretrain.pth CUDA_VISIBLE_DEVICES=0 bash run_netmambaplus_all.sh`
 #
 set -euo pipefail
 
@@ -10,7 +10,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # This checkout vendors NetMambaPlus under data/exps/NetMambaPlus. Resolve
 # roots from the launcher location so it can be started from any working dir.
 PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
-: "${NETMAMBA_ROOT:=$HERE}"
+: "${NETMAMBAPLUS_ROOT:=$HERE}"
 : "${HYPERTOR_ROOT:=$PROJECT_ROOT}"
 : "${DATA_ROOT:=$HYPERTOR_ROOT/data}"
 : "${RESULT_ROOT:=./results/netmambaplus}"
@@ -22,7 +22,6 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${HYPERTOR_PYTHON:=python}"
 : "${NETMAMBAPLUS_PYTHON:=${NETMAMBA_PYTHON:-python}}" # NETMAMBA_PYTHON remains a legacy alias.
 : "${CUDA_VISIBLE_DEVICES:=0}"
-: "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=signed_sizes}"
 : "${DEBIAS:=zero_ip_port}"
 : "${AUG_VARIANTS:=0}"
@@ -59,16 +58,17 @@ if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
     echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
 fi
 : "${PACKET_LIMIT:=$(( SEQLEN > 256 ? SEQLEN : 256 ))}"
-: "${IDLE_TIMEOUT:=30}"
-: "${ACTIVE_TIMEOUT:=120}"
+: "${IDLE_TIMEOUT:=120}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
 : "${LABEL_MAP_ROOT:=}"
-: "${CHECKPOINT:=$NETMAMBA_ROOT/fuse3_mamba_pretrain.pth}"
+: "${CHECKPOINT:=$NETMAMBAPLUS_ROOT/fuse3_mamba_pretrain.pth}"
 export CUDA_VISIBLE_DEVICES
 source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
+ensure_timestamped_result_root
 init_experiment_logging "$0" "$@"
 
 [[ -f "$CHECKPOINT" ]] || { echo "Checkpoint not found: $CHECKPOINT" >&2; exit 1; }
@@ -80,12 +80,12 @@ fi
 
 [[ -f "$HYPERTOR_ROOT/hypertor/core/pcap_cache.py" ]] || { echo "Not a HyperTor checkout: $HYPERTOR_ROOT" >&2; exit 1; }
 [[ -f "$HERE/prepare_netmambaplus_tor.py" && -f "$HERE/netmambaplus_tor.py" ]] || { echo "NetMambaPlus launcher scripts are missing under: $HERE" >&2; exit 1; }
-[[ -f "$NETMAMBA_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBA_ROOT/dataset_scripts/dataset_json_common.py" && -f "$NETMAMBA_ROOT/src/util/loader_model.py" ]] || { echo "Not a NetMambaPlus checkout: $NETMAMBA_ROOT" >&2; exit 1; }
+[[ -f "$NETMAMBAPLUS_ROOT/dataset_scripts/dataset_mm_bi_common.py" && -f "$NETMAMBAPLUS_ROOT/dataset_scripts/dataset_json_common.py" && -f "$NETMAMBAPLUS_ROOT/src/util/loader_model.py" ]] || { echo "Not a NetMambaPlus checkout: $NETMAMBAPLUS_ROOT" >&2; exit 1; }
 [[ "$FLOW_MODE" == bi ]] || { echo "Shared HyperTor Flow IDs require FLOW_MODE=bi" >&2; exit 2; }
 [[ -z "${JSON_ROOT:-}" ]] || { echo "Legacy JSON_ROOT cannot prove shared HyperTor Flow IDs; use raw PCAPs" >&2; exit 2; }
 for arg in "$@"; do
     case "${arg%%=*}" in
-        --dataset|--cache|--checkpoint|--labels|--k-shot|--q-query|--seed|--output-dir|--tcp-aug|--netmamba-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout|--seqlen|--seq-len)
+        --dataset|--cache|--checkpoint|--labels|--k-shot|--q-query|--seed|--output-dir|--tcp-aug|--netmambaplus-root|--hypertor-root|--train-fraction|--split-seed|--pcap-dir|--data-pcap-dir|--cache-dir|--samples-per-label|--data-seed|--pcap-sampling-seed|--min-flow-packets|--min-packets|--data-json|--flow-mode|--size-key|--debias|--aug-variants|--aug-seed|--packet-limit|--label-map|--recursive|--fingerprint|--rebuild-cache|--include-udp|--no-include-udp|--pcap-backend|--deduplicate|--no-deduplicate|--active-timeout|--idle-timeout|--seqlen|--seq-len)
             echo "Use environment variables instead of loop/preparation-controlled flag: $arg" >&2; exit 2;;
     esac
 done
@@ -150,10 +150,10 @@ for dataset in $DATASETS; do
     # A split is shot-dependent: reserve the smallest Test capacity for this K/Q
     # before preparing the paired cache. Reuse it across augmentation/seeds only.
     for shot in $SHOTS; do
-        prep_log_dir="$RESULT_ROOT/_logs/prepare/$dataset/${shot}shot"
+        prep_work_dir="$RESULT_ROOT/_work/prepare/$dataset/${shot}shot"
         echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=$PCAP_BACKEND flow_mode=darkflow byte_backend=scapy cache_augmentation=disabled python=$HYPERTOR_PYTHON"
-        cache="$(run_logged_capture "$prep_log_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
-            --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
+        cache="$(run_logged_capture "$prep_work_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
+            --netmambaplus-root "$NETMAMBAPLUS_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
             --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
             --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
             --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
@@ -163,8 +163,8 @@ for dataset in $DATASETS; do
             "${include_udp_args[@]}" \
             --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}" \
             --print-cache-path "${prep_extra[@]}")"
-        validation_cache="$(run_logged_capture "${prep_log_dir}/validation" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
-            --netmamba-root "$NETMAMBA_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
+        validation_cache="$(run_logged_capture "${prep_work_dir}/validation" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
+            --netmambaplus-root "$NETMAMBAPLUS_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
             --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
             --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
             --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
@@ -181,8 +181,8 @@ for dataset in $DATASETS; do
             if [[ "$aug" == aug ]]; then ft_aug_args+=(--tcp-aug); fi
             for seed in $SEEDS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
-                run_logged "$output_dir" env "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:${PYTHONPATH:-}" "$NETMAMBAPLUS_PYTHON" "$HERE/netmambaplus_tor.py" \
-                    --netmamba-root "$NETMAMBA_ROOT" --dataset "$dataset" --cache "$cache" --validation-cache "$validation_cache" \
+                run_logged "$output_dir" env "PYTHONPATH=$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:${PYTHONPATH:-}" "$NETMAMBAPLUS_PYTHON" "$HERE/netmambaplus_tor.py" \
+                    --netmambaplus-root "$NETMAMBAPLUS_ROOT" --dataset "$dataset" --cache "$cache" --validation-cache "$validation_cache" \
                     --labels "$class_labels" \
                     --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
                     --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query "$Q_QUERY" \

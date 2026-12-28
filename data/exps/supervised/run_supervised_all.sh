@@ -39,8 +39,8 @@ if [[ ! "$PACKET_LIMIT" =~ ^[0-9]+$ || "$PACKET_LIMIT" -lt 16 || "$PACKET_LIMIT"
   echo "PACKET_LIMIT must be an integer in 16..1024" >&2; exit 2
 fi
 : "${LEXNET_MIN_FLOW_PACKETS:=16}"
-: "${IDLE_TIMEOUT:=30}"
-: "${ACTIVE_TIMEOUT:=120}"
+: "${IDLE_TIMEOUT:=120}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${INCLUDE_UDP:=0}"
 : "${PCAP_BACKEND:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
@@ -75,6 +75,15 @@ fi
 export CUDA_VISIBLE_DEVICES
 source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
+ensure_timestamped_result_root
+requested_min_flow_packets="${MIN_FLOW_PACKETS:-5}"
+requested_seqlen="${SEQLEN:-}"
+requested_packet_limit="${PACKET_LIMIT:-}"
+: "${PCAP_BACKEND:=darkflow}"
+if [[ "$PCAP_BACKEND" != "darkflow" ]]; then
+  echo "Supervised flow extraction is fixed to DarkFlow; PCAP_BACKEND must be darkflow." >&2
+  exit 2
+fi
 init_experiment_logging "$0" "$@"
 
 want_method() {
@@ -293,10 +302,10 @@ for dataset in $DATASETS; do
   if want_method netmamba; then
     byte_split_tag="${split_tag}_bytebackendscapy"
     data_dir="$RESULT_ROOT/_data/netmamba/$dataset/$byte_split_tag"
-    prep_log="$RESULT_ROOT/_logs/prepare/netmamba/$dataset/$byte_split_tag"
+    prep_work_dir="$RESULT_ROOT/_work/prepare/netmamba/$dataset/$byte_split_tag"
     rebuild_args=()
     if [[ "$REBUILD_CACHE" == 1 ]]; then rebuild_args+=(--rebuild-cache); fi
-    run_logged "$prep_log" env \
+    run_logged "$prep_work_dir" env \
       "PYTHONPATH=$NETMAMBA_ROOT:$NETMAMBA_ROOT/src:$HYPERTOR_ROOT:${PYTHONPATH:-}" \
       "$NETMAMBA_PYTHON" "$HERE/prepare_netmamba_supervised.py" \
       --netmamba-root "$NETMAMBA_ROOT" \
@@ -359,10 +368,10 @@ for dataset in $DATASETS; do
     plus_split_tag="${split_tag}_netmambaplus_bibyte10x160_seqlen${NETMAMBAPLUS_SEQLEN}_packet${PACKET_LIMIT}_v1"
     if [[ "$PCAP_BACKEND" == darkflow ]]; then plus_split_tag="${plus_split_tag}_seqdarkflow_v5"; fi
     data_dir="$RESULT_ROOT/_data/netmambaplus/$dataset/$plus_split_tag"
-    prep_log="$RESULT_ROOT/_logs/prepare/netmambaplus/$dataset/$plus_split_tag"
+    prep_work_dir="$RESULT_ROOT/_work/prepare/netmambaplus/$dataset/$plus_split_tag"
     rebuild_args=()
     if [[ "$REBUILD_CACHE" == 1 ]]; then rebuild_args+=(--rebuild-cache); fi
-    run_logged "$prep_log" env \
+    run_logged "$prep_work_dir" env \
       "PYTHONPATH=$HYPERTOR_ROOT:$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:${PYTHONPATH:-}" \
       "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_supervised.py" \
       --netmambaplus-root "$NETMAMBAPLUS_ROOT" \

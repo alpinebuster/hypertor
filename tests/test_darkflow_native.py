@@ -390,3 +390,62 @@ def test_python_binding_has_no_cic_or_legacy_flow_mode():
     module = _native_module()
     assert not hasattr(module, "PcapReader")
     assert module.FLOW_API_VERSION == 5
+
+
+def test_flowreader_defaults_match_rustiflow_protocol_policy(tmp_path, native):
+    scapy = pytest.importorskip("scapy.all")
+    path = tmp_path / "tcp-and-udp.pcap"
+    tcp = (
+        scapy.Ether()
+        / scapy.IP(src="10.0.0.1", dst="10.0.0.2")
+        / scapy.TCP(sport=12345, dport=443, flags="PA")
+        / scapy.Raw(b"tcp")
+    )
+    udp = (
+        scapy.Ether()
+        / scapy.IP(src="10.0.0.3", dst="10.0.0.4")
+        / scapy.UDP(sport=23456, dport=53)
+        / scapy.Raw(b"udp")
+    )
+    scapy.wrpcap(str(path), [tcp, udp])
+
+    reader = native.FlowReader(str(path))
+    flows, _stats, done = reader.read_batch(32)
+    assert done
+    assert len(flows) == 2
+
+
+def test_flowreader_sequence_feature_schema_and_packet_timing(tmp_path, native):
+    import numpy as np
+    from decimal import Decimal
+
+    scapy = pytest.importorskip("scapy.all")
+    path = tmp_path / "sequence-schema.pcap"
+    forward = (
+        scapy.Ether()
+        / scapy.IP(src="10.0.0.1", dst="10.0.0.2", ttl=64, flags="DF")
+        / scapy.TCP(sport=12345, dport=443, flags="PA", window=4096)
+        / scapy.Raw(b"forward")
+    )
+    reverse = (
+        scapy.Ether()
+        / scapy.IP(src="10.0.0.2", dst="10.0.0.1", ttl=128, flags="MF")
+        / scapy.TCP(sport=443, dport=12345, flags="S", window=2048)
+        / scapy.Raw(b"reverse")
+    )
+    forward.time = Decimal("1700000000.000000")
+    reverse.time = Decimal("1700000000.001000")
+    scapy.wrpcap(str(path), [forward, reverse])
+
+    reader = native.FlowReader(str(path), include_udp=False)
+    flows, _stats, done = reader.read_batch(32)
+    assert done and len(flows) == 1
+    sequence = np.frombuffer(flows[0].sequence, dtype="<f8").reshape(15, -1)
+    assert sequence.shape == (15, 2)
+    assert sequence[0].tolist() == [1.0, -1.0]
+    assert sequence[2].tolist() == [0.0, 1000.0]
+    assert sequence[3].tolist() == [4096.0, 2048.0]
+    assert sequence[4:12, 0].tolist() == [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    assert sequence[12].tolist() == [64.0, 128.0]
+    assert sequence[13].tolist() == [1.0, 0.0]
+    assert sequence[14].tolist() == [0.0, 1.0]

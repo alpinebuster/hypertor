@@ -61,14 +61,15 @@ fi
 : "${INCLUDE_UDP:=0}"
 : "${PCAP_BACKEND:=darkflow}"
 : "${PCAP_DEDUPLICATE:=1}"
-: "${IDLE_TIMEOUT:=30}"
-: "${ACTIVE_TIMEOUT:=120}"
+: "${IDLE_TIMEOUT:=120}"
+: "${ACTIVE_TIMEOUT:=3600}"
 : "${RECURSIVE:=1}"
 : "${LABEL_MAP_ROOT:=}"
 export CUDA_VISIBLE_DEVICES
 export PYTHONPATH="$HYPERTOR_ROOT:$EASYFSL_ROOT:${PYTHONPATH:-}"
 source "$HERE/../_class_policy.sh"
 source "$HERE/../_experiment_logging.sh"
+ensure_timestamped_result_root
 init_experiment_logging "$0" "$@"
 
 # Keep the experiment grid and data split controlled by environment variables
