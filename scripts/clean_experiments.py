@@ -1,6 +1,6 @@
 """Safely clean HyperTor experiment results and generated caches.
 
-Usage (run from the working directory)::
+Usage (run from the working directory):
 
     python scripts/clean_experiments.py --results          # preview results cleanup
     python scripts/clean_experiments.py --cache            # preview cache cleanup
