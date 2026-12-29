@@ -9,7 +9,7 @@ Each tool processes the same PCAP independently. The script counts exported
 CSV data rows (excluding the header), then produces per-PCAP and total
 pairwise comparisons.
 
-No `--early-export` is passed: cumulative snapshots would export a Flow more
+No --early-export is passed: cumulative snapshots would export a Flow more
 than once and inflate Flow counts.
 """
 
@@ -27,7 +27,9 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_PCAP_ROOT = Path("data/_traces/_raw/ISCX-Tor-NonTor-2017/Tor")
+DEFAULT_PCAP_ROOT = Path(
+    "data/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+)
 
 
 def set_csv_field_limit():
@@ -38,7 +40,6 @@ def set_csv_field_limit():
             break
         except OverflowError:
             limit //= 10
-
 
 set_csv_field_limit()
 
@@ -133,19 +134,13 @@ def run_extraction(
 
     command = [
         str(binary),
-        "-f",
-        feature_type,
-        "--active-timeout",
-        str(args.active_timeout),
-        "--idle-timeout",
-        str(args.idle_timeout),
-        "--expiration-check-interval",
-        str(args.expiration_check_interval),
-        "-o",
-        "csv",
+        "-f", feature_type,
+        "--active-timeout", str(args.active_timeout),
+        "--idle-timeout", str(args.idle_timeout),
+        "--expiration-check-interval", str(args.expiration_check_interval),
+        "-o", "csv",
         "--header",
-        "--export-path",
-        str(csv_path),
+        "--export-path", str(csv_path),
     ]
     if args.threads is not None:
         command.extend(["--threads", str(args.threads)])
@@ -165,7 +160,8 @@ def run_extraction(
 
     if completed.returncode != 0:
         return None, (
-            f"{engine} exited with code {completed.returncode}; see log: {log_path}"
+            f"{engine} exited with code {completed.returncode}; "
+            f"see log: {log_path}"
         )
 
     try:
@@ -256,11 +252,15 @@ def process_pcap(
     return {
         "pcap": str(relative),
         "run_status": "OK" if not errors else "ERROR",
-        "darkflow_cic_flows": (darkflow_cic if darkflow_cic is not None else ""),
+        "darkflow_cic_flows": (
+            darkflow_cic if darkflow_cic is not None else ""
+        ),
         "darkflow_sequence_flows": (
             darkflow_sequence if darkflow_sequence is not None else ""
         ),
-        "rustiflow_cic_flows": (rustiflow_cic if rustiflow_cic is not None else ""),
+        "rustiflow_cic_flows": (
+            rustiflow_cic if rustiflow_cic is not None else ""
+        ),
         "darkflow_sequence_minus_darkflow_cic": seq_minus_darkflow_cic,
         "darkflow_internal_status": darkflow_internal_status,
         "rustiflow_cic_minus_darkflow_cic": rusti_minus_darkflow_cic,
@@ -278,7 +278,10 @@ def pair_summary(
     right_key: str,
     status_key: str,
 ) -> dict[str, int]:
-    valid = [row for row in rows if row[left_key] != "" and row[right_key] != ""]
+    valid = [
+        row for row in rows
+        if row[left_key] != "" and row[right_key] != ""
+    ]
     left_total = sum(int(row[left_key]) for row in valid)
     right_total = sum(int(row[right_key]) for row in valid)
     matches = sum(row[status_key] == "MATCH" for row in valid)
@@ -322,33 +325,23 @@ def main() -> int:
         help="Output directory; a timestamped directory is used if omitted.",
     )
     parser.add_argument(
-        "--active-timeout",
-        type=positive_int,
-        default=3600,
+        "--active-timeout", type=positive_int, default=120.0,
         help="Active timeout in seconds (default: 3600).",
     )
     parser.add_argument(
-        "--idle-timeout",
-        type=nonnegative_int,
-        default=120,
+        "--idle-timeout", type=nonnegative_int, default=30.0,
         help="Idle timeout in seconds (default: 120).",
     )
     parser.add_argument(
-        "--expiration-check-interval",
-        type=positive_int,
-        default=60,
+        "--expiration-check-interval", type=positive_int, default=60,
         help="Expiration scan interval in seconds (default: 60).",
     )
     parser.add_argument(
-        "--threads",
-        type=positive_u8,
-        default=None,
+        "--threads", type=positive_u8, default=None,
         help="Same worker count for both tools (1-255); omit for each tool's default.",
     )
     parser.add_argument(
-        "--jobs",
-        type=positive_int,
-        default=1,
+        "--jobs", type=positive_int, default=1,
         help=(
             "PCAPs processed concurrently (default: 1). "
             "Each PCAP launches three extraction runs sequentially."
@@ -361,15 +354,16 @@ def main() -> int:
         parser.error(f"PCAP root does not exist or is not a directory: {root}")
 
     pcap_files = sorted(
-        path
-        for path in root.rglob("*")
+        path for path in root.rglob("*")
         if path.is_file() and path.suffix.lower() in {".pcap", ".pcapng"}
     )
     if not pcap_files:
         parser.error(f"No .pcap/.pcapng files found under: {root}")
 
     try:
-        darkflow_bin = resolve_binary(args.darkflow_bin, "darkflow", "darkflow-main")
+        darkflow_bin = resolve_binary(
+            args.darkflow_bin, "darkflow", "darkflow-main"
+        )
         rustiflow_bin = resolve_binary(
             args.rustiflow_bin, "rustiflow", "RustiFlow-main"
         )
@@ -505,8 +499,7 @@ def main() -> int:
         writer.writerows(results)
 
     successful_all = [
-        row
-        for row in results
+        row for row in results
         if row["darkflow_cic_flows"] != ""
         and row["darkflow_sequence_flows"] != ""
         and row["rustiflow_cic_flows"] != ""
@@ -558,26 +551,22 @@ def main() -> int:
     ]
     for title, _, _, _ in comparisons:
         stats = pair_stats[title]
-        summary_lines.extend(
-            [
-                f"  {title}:",
-                f"    paired PCAPs: {stats['paired_pcaps']}",
-                f"    same-count PCAPs: {stats['matches']}",
-                f"    different-count PCAPs: {stats['different']}",
-                f"    left total: {stats['left_total']}",
-                f"    right total: {stats['right_total']}",
-                f"    left - right: {stats['left_minus_right']}",
-            ]
-        )
-    summary_lines.extend(
-        [
-            "",
-            f"Detailed CSV: {report_csv}",
-            f"Feature CSVs: {output_dir / 'darkflow_cic'}, "
-            f"{output_dir / 'darkflow_sequence'}, {output_dir / 'rustiflow_cic'}",
-            f"Logs: {output_dir / 'logs'}",
-        ]
-    )
+        summary_lines.extend([
+            f"  {title}:",
+            f"    paired PCAPs: {stats['paired_pcaps']}",
+            f"    same-count PCAPs: {stats['matches']}",
+            f"    different-count PCAPs: {stats['different']}",
+            f"    left total: {stats['left_total']}",
+            f"    right total: {stats['right_total']}",
+            f"    left - right: {stats['left_minus_right']}",
+        ])
+    summary_lines.extend([
+        "",
+        f"Detailed CSV: {report_csv}",
+        f"Feature CSVs: {output_dir / 'darkflow_cic'}, "
+        f"{output_dir / 'darkflow_sequence'}, {output_dir / 'rustiflow_cic'}",
+        f"Logs: {output_dir / 'logs'}",
+    ])
 
     summary_path = output_dir / "summary.txt"
     summary_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
@@ -597,8 +586,7 @@ def main() -> int:
     print(f"Summary                         : {summary_path}")
 
     diff_rows = [
-        row
-        for row in results
+        row for row in results
         if row["darkflow_internal_status"] == "DIFF"
         or row["rustiflow_vs_darkflow_cic_status"] == "DIFF"
         or row["rustiflow_vs_sequence_status"] == "DIFF"

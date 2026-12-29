@@ -44,12 +44,12 @@ SCHEMA = "hypertor-pcap"
 # not hashes of this module, the simulator source, or installed package versions.
 # Bump these versions manually only when the corresponding cached data semantics
 # change (raw packet parsing/flow extraction or final feature construction).
-RAW_CACHE_VERSION = 22
+RAW_CACHE_VERSION = 23
 VIEW_CACHE_VERSION = 22  # Signed length/elapsed-time/IAT model view.
 # Single flow contract: native DarkFlow bidirectional IP-flow lifecycle.
 DARKFLOW_IDLE_TIMEOUT = 30.0
 FLOW_MODE = "darkflow"
-DARKFLOW_FLOW_API_VERSION = 5
+DARKFLOW_FLOW_API_VERSION = 6
 DARKFLOW_ACTIVE_TIMEOUT = 120
 DARKFLOW_EXPIRATION_CHECK_INTERVAL = 60
 PARSER_BACKENDS = ("darkflow",)
@@ -597,27 +597,6 @@ def _load_darkflow_native():
     return darkflow_native
 
 
-def _scapy_packet_from_frame(linktype: int, frame: bytes, timestamp_ns: int):
-    """Decode a selected original frame for NetMamba/NetMamba+ byte encoding.
-
-    DarkFlow has already assigned the flow and packet ordinal. Scapy is used
-    only to expose the original bytes to the two byte-modality encoders; it is
-    never used to parse captures, partition flows, or build sequence features.
-    """
-    try:
-        from scapy.config import conf
-        from scapy.utils import EDecimal
-    except ImportError as exc:
-        raise RuntimeError(
-            "Scapy is required only for NetMamba/NetMamba+ raw-byte encoding"
-        ) from exc
-
-    layer = conf.l2types.get(int(linktype), conf.default_l2)
-    packet = layer(bytes(frame))
-    packet.time = EDecimal(int(timestamp_ns)) / EDecimal(1_000_000_000)
-    return packet
-
-
 def _validate_pcap_options(options):
     if options.parser_backend not in PARSER_BACKENDS:
         raise ValueError("Only the native DarkFlow parser is supported")
@@ -753,6 +732,11 @@ def _extract_native_flows(connection, path, options, capture, progress):
         progress(capture["packet_count"], capture["accepted_packet_count"], count,
                  completed_packets=processed,
                  pending_flows=getattr(reader, "pending_flow_counts", None))
+    read_error = getattr(reader, "read_error", None)
+    if read_error:
+        raise PcapReadError(
+            f"DarkFlow reported an incomplete/corrupt capture for {path}: {read_error}"
+        )
     connection.execute("DROP TABLE native_prefix_ordinals")
     counts = getattr(reader, "protocol_packet_counts", None)
     if counts is not None:
@@ -763,20 +747,6 @@ def _extract_native_flows(connection, path, options, capture, progress):
     capture["timestamp_outlier_packet_count"] = 0
     if processed != capture["accepted_packet_count"]:
         raise RuntimeError("DarkFlow flow/packet inventory mismatch; no cache published")
-    # The native reader has already validated and retained every complete
-    # record. An incomplete final record is a tail-only truncation, so preserve
-    # the valid prefix and expose the offset in capture statistics instead of
-    # discarding every complete flow from this PCAP.
-    tail_offset = getattr(reader, "truncated_tail_offset", None)
-    if tail_offset is not None:
-        capture["truncated_tail_offset"] = int(tail_offset)
-        LOG.warning(
-            "[PCAP TRUNCATED TAIL RECOVERED] %s | offset=%d | "
-            "retained_complete_packets=%d",
-            path,
-            tail_offset,
-            capture["packet_count"],
-        )
     return count, processed
 
 
@@ -987,14 +957,23 @@ def _write_db(path: Path):
         connection.close()
 
 
-def _replay_darkflow_selected(path, database, wanted, encode, options, identity, expected_stats):
-    """Replay selected original frames by ordinals assigned by DarkFlow.
+def _replay_darkflow_selected(
+    path, database, wanted, encode, options, identity, expected_stats,
+    *, byte_packet_limit=5,
+):
+    """Replay original frames by DarkFlow-assigned flow/packet ordinals.
 
-    DarkFlow owns capture decoding, flow membership, sequence features and
-    packet timestamps. Scapy is invoked only to decode the selected original
-    frame bytes for NetMamba/NetMamba+ byte encoders.
+    DarkFlow owns capture decoding, flow membership and packet timestamps.
+    Its FrameReader returns the original frame bytes; the lightweight native
+    byte parser reproduces the upstream NetMamba/NetMamba+ IP/Raw layout.
     """
     _validate_pcap_options(options)
+    byte_packet_limit = int(byte_packet_limit)
+    if byte_packet_limit < 1 or byte_packet_limit > max(int(options.packet_limit), 5):
+        raise ValueError(
+            "byte_packet_limit must be between 1 and max(packet_limit, 5); "
+            f"got {byte_packet_limit} with packet_limit={options.packet_limit}"
+        )
     if identity.get("sha256") and _file_sha256(path) != identity["sha256"]:
         raise RuntimeError(f"Raw cache/source SHA256 mismatch: {path}")
 
@@ -1071,9 +1050,15 @@ def _replay_darkflow_selected(path, database, wanted, encode, options, identity,
                 expected_elapsed = max(0, timestamp_us - first)
                 if int(raw[2, position]) != expected_elapsed:
                     raise RuntimeError(f"DarkFlow frame timestamp mismatch: {fid}")
-            if position < 5:
+            if position < byte_packet_limit:
                 prefix.append(
-                    _scapy_packet_from_frame(linktype, frame_bytes, timestamp_ns)
+                    decode_frame_byte_view(
+                        ordinal,
+                        timestamp_ns,
+                        int(linktype),
+                        int(wirelen),
+                        bytes(frame_bytes),
+                    )
                 )
             if position + 1 == total:
                 flow = _Flow(identity=fid, protocol=protocol, full_n=full_n)
@@ -1101,7 +1086,8 @@ def _apply_min_flow_packets_environment(augmentation):
 
 
 def _replay_selected_flows(
-    path, database, wanted_ids, encode, *, progress_interval: float = 5.0
+    path, database, wanted_ids, encode, *, progress_interval: float = 5.0,
+    byte_packet_limit: int = 5,
 ):
     """Encode byte prefixes for flow IDs already selected by the native cache."""
     del progress_interval  # Kept as a source-compatible keyword for callers.
@@ -1156,7 +1142,8 @@ def _replay_selected_flows(
         raise RuntimeError("Raw cache policy changed; rebuild before byte replay")
 
     return _replay_darkflow_selected(
-        path, database, wanted, encode, options, identity, expected_stats
+        path, database, wanted, encode, options, identity, expected_stats,
+        byte_packet_limit=byte_packet_limit,
     )
 
 
@@ -1192,10 +1179,6 @@ def _raw_cache(
                             "FROM native_flow_meta LIMIT 1"
                         ).fetchall()
                     stats = json.loads(row[0])
-                    if stats.get("prefix_only"):
-                        LOG.warning("[RAW HIT PREFIX ONLY] %s | reason=%s | offset=%s",
-                                    source["path"], stats.get("prefix_stop_reason"),
-                                    stats.get("corrupt_record_offset", stats.get("truncated_tail_offset")))
                     LOG.info("[RAW HIT] %s", source["path"])
                     return output
         except (sqlite3.DatabaseError, ValueError):
@@ -1445,7 +1428,6 @@ def _dataset_statistics(
     per_pcap_timestamp_order = {}
     per_pcap_extraction = {}
     fallback_pcaps = []
-    truncated_tail_pcaps = []
     effective_flow_modes = set()
     effective_parser_backends = set()
     for source, database in raw_sources:
@@ -1462,15 +1444,10 @@ def _dataset_statistics(
             fallback_reason = source.get("_fallback_reason")
             effective_parser_backends.add(effective_parser)
             effective_flow_modes.add(effective_mode)
-            tail_offset = capture.get("truncated_tail_offset")
             per_pcap_extraction[source["path"]] = {
                 "parser_backend": effective_parser,
                 "flow_mode": effective_mode,
                 "fallback_reason": fallback_reason,
-                "truncated_tail_offset": tail_offset,
-                "prefix_only": bool(capture.get("prefix_only") or tail_offset is not None),
-                "corrupt_record_offset": capture.get("corrupt_record_offset"),
-                "prefix_stop_reason": capture.get("prefix_stop_reason"),
                 "complete_packet_count": int(capture.get("packet_count", 0)),
                 "transport_packet_count": int(capture.get("accepted_packet_count", 0)),
                 "flow_packet_count": int(capture.get("accepted_flow_packet_count", capture.get("accepted_packet_count", 0))),
@@ -1497,13 +1474,6 @@ def _dataset_statistics(
                     "flow_count": int(capture["flow_count"]),
                     "packet_count": int(capture.get("packet_count", 0)),
                 })
-            if tail_offset is not None:
-                truncated_tail_pcaps.append({
-                    "path": source["path"],
-                    "offset": int(tail_offset),
-                    "complete_packet_count": int(capture.get("packet_count", 0)),
-                    "flow_count": int(capture["flow_count"]),
-                })
             per_pcap_timestamp_order[source["path"]] = {
                 "regressions": int(capture.get("timestamp_regressions", 0)),
                 "max_backward_ms": float(
@@ -1519,7 +1489,6 @@ def _dataset_statistics(
                     if capture["last_ns"] is not None
                     else None
                 ),
-                "truncated_tail_offset": tail_offset,
             }
             if capture["first_ns"] is not None:
                 lo = capture["first_ns"] if lo is None else min(lo, capture["first_ns"])
@@ -1570,8 +1539,6 @@ def _dataset_statistics(
         "per_pcap_extraction": per_pcap_extraction,
         "fallback_pcap_files": len(fallback_pcaps),
         "fallback_pcaps": fallback_pcaps,
-        "truncated_tail_pcap_files": len(truncated_tail_pcaps),
-        "truncated_tail_pcaps": truncated_tail_pcaps,
         "per_pcap_flows": per_pcap_flows,
         "per_pcap_timestamp_order": per_pcap_timestamp_order,
         "flow_protocols": (["TCP", "UDP", "ICMP", "ICMPv6"] if include_udp else ["TCP"]),
@@ -1940,14 +1907,6 @@ def _load_view(path: Path, identity: str, target: int, *, unlabeled: bool = Fals
         LOG.info("[VIEW HIT] %s; statistics=%s", path, stats_path)
         for error in metadata["statistics"].get("skipped_pcaps", ()):
             _log_skipped_pcap(error)
-        for tail in metadata["statistics"].get("truncated_tail_pcaps", ()):
-            LOG.warning(
-                "[PCAP TRUNCATED TAIL RECOVERED] %s | offset=%d | "
-                "retained_complete_packets=%d",
-                tail["path"],
-                tail["offset"],
-                tail["complete_packet_count"],
-            )
 
         return arrays
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:

@@ -173,7 +173,6 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
 
 
 @pytest.mark.parametrize("auto", [False, True])
-def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
     tmp_path, monkeypatch, auto
 ):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5" if auto else "0,1")
@@ -184,7 +183,6 @@ def test_dry_run_allocates_two_gpus_and_generates_supervised_commands(
             str(launcher.ROOT / "scripts/run_experiments.py"),
             "--dry-run",
             *([] if auto else ["--gpus", *devices]),
-            "--include-supervised",
             "--datasets", "sc",
             "--tables", "main",
             "--seeds", "2026",
@@ -442,9 +440,9 @@ def test_experiment_pcap_backend_forwarded_and_isolated(backend):
     for _, model, env, _ in launcher.comparison_commands(args, {}):
             assert env["PCAP_BACKEND"] == backend
             if model in {"NetMamba", "NetMambaPlus"}:
-                assert env["BYTE_BACKEND"] == "scapy"
+                assert env["BYTE_BACKEND"] == "darkflow"
             assert "MIN_FLOW_PACKETS" in env
-        assert (env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "120")
+        assert (env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "30")
         tag = launcher.comparison_split_tag(args, model)
         assert f"_backend{effective}_flowdarkflow_" in tag
     if backend != "darkflow":
@@ -722,11 +720,10 @@ def test_fewshot_python_environments_are_split_between_poetry_and_pyenv():
 def test_supervised_python_environments_are_method_specific():
     args = launcher.parser().parse_args(["--datasets", "sc", "--tables", "main"])
     args.python = "/poetry/env/bin/python"
-    commands = list(launcher.supervised_commands(args, launcher.read_config(None), "sc"))
     envs = {method: env for method, env, _ in commands}
 
     assert set(envs) == {"lexnet", "netmamba", "netmambaplus"}
-    assert all((env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "120") for env in envs.values())
+    assert all((env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "30") for env in envs.values())
     assert envs["lexnet"]["LEXNET_PYTHON"] == args.python
     assert envs["lexnet"]["HYPERTOR_PYTHON"] == args.python
     assert envs["netmamba"]["NETMAMBA_PYTHON"].endswith(
@@ -1043,9 +1040,7 @@ def test_min_flow_packets_is_one_shared_setting_with_lexnet_floor():
     assert launcher.effective_min_flow_packets(args, "LEXNet") == 16
 
 
-def test_supervised_commands_use_only_canonical_flow_and_byte_backends():
     args = launcher.parser().parse_args(
-        ["--datasets", "sc", "--include-supervised"]
     )
     args.run_id = "20261228_174300_1234"
     args.min_flow_packets = 5
@@ -1054,7 +1049,6 @@ def test_supervised_commands_use_only_canonical_flow_and_byte_backends():
     args.seq_len_explicit = False
     environments = {
         str(method).lower(): env
-        for _dataset, method, env, _command in launcher.supervised_commands(args)
     }
     assert environments["lexnet"]["MIN_FLOW_PACKETS"] == "16"
     assert environments["netmamba"]["MIN_FLOW_PACKETS"] == "5"

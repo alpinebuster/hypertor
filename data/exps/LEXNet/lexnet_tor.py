@@ -35,6 +35,7 @@ from hypertor.core.episode_capacity import (
 from hypertor.core.baseline_validation import validation_indices
 from hypertor.aug.tcp import tor
 from hypertor.core import pcap_cache as pc
+from hypertor.core.experiment_logging import configure_experiment_logging, log_dataset_splits, log_result
 from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
 
 
@@ -1530,7 +1531,7 @@ def parser():
         help="Maximum raw packets stored per flow; defaults to --seqlen and must be >= it",
     )
 
-    p.add_argument("--active-timeout", type=int, default=3600)
+    p.add_argument("--active-timeout", type=int, default=120.0)
     for k, v in dict(
         idle_timeout=120.0,
         train_fraction=0.8,
@@ -1728,6 +1729,12 @@ def smoke(args, reference=False):
 
 def main():
     args = parser().parse_args()
+    configure_experiment_logging(
+        Path(args.output_dir) / "experiment.log",
+        method="LEXNet",
+        dataset=args.dataset,
+        config=vars(args),
+    )
     configure_batch_logging(args.batch_log_every)
     configure_sequence_length(args.seqlen)
     if args.packet_limit is None:
@@ -1979,6 +1986,35 @@ def main():
     }
     rows = evaluate(args, state, test, test_labels, n, device)
     summarize(rows, stats, args, n, train_labels, test_labels, split_stats, device)
+    _local_values = locals()
+    _split_counts = {}
+    for _split_name, _candidates in (
+        ("outer_train", ("train_data", "train_raw")),
+        ("train", ("fit_raw", "fit_data")),
+        ("validation", ("val_raw", "validation_data")),
+        ("test", ("test_data", "test_raw")),
+    ):
+        for _candidate in _candidates:
+            _value = _local_values.get(_candidate)
+            if isinstance(_value, dict):
+                _split_counts[_split_name] = {
+                    int(_label): len(_rows) for _label, _rows in _value.items()
+                }
+                break
+    if _split_counts:
+        log_dataset_splits(
+            args.dataset,
+            _split_counts,
+            details={
+                "train_fraction": getattr(args, "train_fraction", None),
+                "val_fraction": getattr(args, "val_fraction", None),
+                "split_seed": getattr(args, "split_seed", None),
+            },
+        )
+    for _result_name in ("result", "summary", "results", "metrics"):
+        if isinstance(_local_values.get(_result_name), dict):
+            log_result(_local_values[_result_name])
+            break
 
 
 if __name__ == "__main__":

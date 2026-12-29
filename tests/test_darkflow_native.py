@@ -389,7 +389,7 @@ def test_pcapng_uses_the_same_rustiflow_link_decoder(tmp_path):
 def test_python_binding_has_no_cic_or_legacy_flow_mode():
     module = _native_module()
     assert not hasattr(module, "PcapReader")
-    assert module.FLOW_API_VERSION == 5
+    assert module.FLOW_API_VERSION = 6
 
 
 def test_flowreader_defaults_match_rustiflow_protocol_policy(tmp_path, native):
@@ -449,3 +449,35 @@ def test_flowreader_sequence_feature_schema_and_packet_timing(tmp_path, native):
     assert sequence[12].tolist() == [64.0, 128.0]
     assert sequence[13].tolist() == [1.0, 0.0]
     assert sequence[14].tolist() == [0.0, 1.0]
+
+
+def test_pcap_cache_rejects_valid_prefix_when_final_record_is_truncated(tmp_path):
+    import struct
+
+    import pytest
+    from hypertor.core import pcap_cache as pc
+
+    pytest.importorskip("darkflow_native")
+    frame = (
+        b"\x00" * 12
+        + b"\x08\x00"
+        + b"\x45\x00\x00\x28\x00\x01\x00\x00\x40\x06\x00\x00"
+        + b"\x0a\x00\x00\x01\x0a\x00\x00\x02"
+        + b"\x30\x39\x01\xbb\x00\x00\x00\x01\x00\x00\x00\x00"
+        + b"\x50\x10\x10\x00\x00\x00\x00\x00"
+    )
+    complete = struct.pack("<IIII", 1, 0, len(frame), len(frame)) + frame
+    truncated = struct.pack("<IIII", 2, 0, 60, 60) + frame[:12]
+    pcap = (
+        b"\xd4\xc3\xb2\xa1"
+        + struct.pack("<HHIIII", 2, 4, 0, 0, 65535, 1)
+        + complete
+        + truncated
+    )
+    path = tmp_path / "truncated.pcap"
+    path.write_bytes(pcap)
+
+    options = pc.PcapOptions()
+    sources = pc._collect_raw_sources(tmp_path, options)
+    with pytest.raises(pc.PcapReadError):
+        pc._raw_cache(sources, options, tmp_path / "cache")

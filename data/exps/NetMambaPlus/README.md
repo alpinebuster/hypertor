@@ -314,3 +314,15 @@ The native byte branch remains the released fixed 10-packet × 160-byte layout;
 changing `SEQLEN` resizes only the size/IAT streams and their positional
 embeddings. Pretrained positional embeddings for those two streams are
 interpolated when the requested length differs from the released checkpoint.
+
+### Native byte extraction and validation split
+
+The preparation adapter now replays the first ten selected packet frames from
+DarkFlow and performs the upstream-compatible IP/Raw byte split with the
+shared native parser. It does not instantiate Scapy packets. Cache metadata
+records `byte_backend=darkflow` and the native parser digest.
+
+Prepare the held-out validation cache with `--pool val`; `--pool train` is the
+fit partition and `--pool test` is the final test partition. The launcher uses
+the validation pool only to select adaptation steps and uses the test pool only
+for final episodic evaluation. All three partitions are flow-ID disjoint.

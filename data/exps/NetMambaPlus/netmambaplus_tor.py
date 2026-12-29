@@ -25,6 +25,7 @@ BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
 CACHE_SCHEMA = 14
 BYTE_ENCODING = {
+    "packet_count": BYTE_PACKET_NUM,
     "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
     "flow_mode": "bi",
     "packets_per_flow": BYTE_PACKET_NUM,
@@ -72,8 +73,8 @@ def validate_sequence_source(meta):
         raise ValueError(
             "Outdated NetMamba+ byte layout; rerun prepare_netmambaplus_tor.py"
         )
-    if meta.get("byte_backend") != "scapy" or meta.get("byte_source") != "scapy_frame_decoder":
-        raise ValueError("NetMamba+ byte inputs must be decoded by Scapy")
+    if meta.get("byte_backend") != "darkflow" or meta.get("byte_source") != "darkflow_frame_decoder":
+        raise ValueError("NetMamba+ byte inputs must be decoded by DarkFlow native byte parser")
     captures = meta.get("effective_capture_modes")
     expected = sequence_source_from_manifest(meta.get("pcap_backend"), captures)
     if (meta.get("pcap_flow_mode") != FLOW_MODE
@@ -924,8 +925,8 @@ def main():
                 "test_augmented_samples": 0,
                 "support_augmented_samples": 0,
                 "augmentation_protocol": "disabled_clean_support_clean_query",
-                "byte_backend": "scapy",
-                "byte_source": "scapy_frame_decoder",
+                "byte_backend": "darkflow",
+                "byte_source": "darkflow_frame_decoder",
                 "byte_encoding": BYTE_ENCODING,
                 "byte_debias": "none",
                 "pcap_flow_mode": "darkflow",

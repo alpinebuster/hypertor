@@ -1,48 +1,143 @@
-from __future__ import annotations
+import ipaddress
+import struct
 
-import importlib.util
-import sys
-from pathlib import Path
-
-import numpy as np
+from hypertor.core.native_bytes import decode_frame_byte_view, encode_packet_bytes
 
 
-ROOT = Path(__file__).resolve().parents[1]
-SUPERVISED_DIR = ROOT / "data" / "exps" / "supervised"
-if str(SUPERVISED_DIR) not in sys.path:
-    sys.path.insert(0, str(SUPERVISED_DIR))
-
-SPEC = importlib.util.spec_from_file_location(
-    "prepare_netmambaplus_supervised_byte_layout",
-    SUPERVISED_DIR / "prepare_netmambaplus_supervised.py",
-)
-assert SPEC is not None and SPEC.loader is not None
-PREP = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(PREP)
+def _ethernet(payload, ethertype=0x0800, vlan=False):
+    ethernet = b"\x00" * 12 + struct.pack("!H", 0x8100 if vlan else ethertype)
+    if vlan:
+        ethernet += struct.pack("!HH", 7, ethertype)
+    return ethernet + payload
 
 
-def test_netmambaplus_bidirectional_bytes_use_upstream_10x160_layout():
-    assert PREP.BYTE_PACKET_NUM == 10
-    assert PREP.HEADER_BYTES == 80
-    assert PREP.PAYLOAD_BYTES == 80
-    assert PREP.BYTES_PER_PACKET == 160
-    assert PREP.BYTE_LEN == 1600
-
-    source = np.arange(PREP.BYTE_LEN, dtype=np.uint8)
-    row = PREP.make_json_row(
-        source,
-        np.zeros(20, dtype=np.float32),
-        np.full(20, 0.5, dtype=np.float32),
+def _ipv4_tcp(payload=b"payload", src="192.0.2.1", dst="198.51.100.2", sport=12345, dport=443):
+    tcp = struct.pack("!HHIIHHHH", sport, dport, 1, 2, 5 << 12 | 0x18, 4096, 0, 0)
+    total = 20 + len(tcp) + len(payload)
+    ip = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45,
         0,
-        "Browsing",
-        "signed_sizes",
-        1500,
+        total,
+        1,
+        0,
+        64,
+        6,
+        0,
+        ipaddress.IPv4Address(src).packed,
+        ipaddress.IPv4Address(dst).packed,
     )
+    return ip + tcp + payload
 
-    assert len(row["data"]) == PREP.BYTE_PACKET_NUM
-    assert all(len(packet.split()) == PREP.BYTES_PER_PACKET for packet in row["data"])
-    restored = np.asarray(
-        [int(value) for packet in row["data"] for value in packet.split()],
-        dtype=np.uint8,
+
+def _ipv6_tcp(payload=b"payload", src="2001:db8::1", dst="2001:db8::2", sport=23456, dport=443):
+    tcp = struct.pack("!HHIIHHHH", sport, dport, 1, 2, 5 << 12 | 0x18, 4096, 0, 0)
+    ip = struct.pack(
+        "!IHBB16s16s",
+        6 << 28,
+        len(tcp) + len(payload),
+        6,
+        64,
+        ipaddress.IPv6Address(src).packed,
+        ipaddress.IPv6Address(dst).packed,
     )
-    np.testing.assert_array_equal(restored, source)
+    return ip + tcp + payload
+
+
+def test_netmamba_ipv4_layout_zeros_addresses_but_preserves_ports_and_payload():
+    frame = _ethernet(_ipv4_tcp())
+    packet = decode_frame_byte_view(3, 1234, 1, len(frame), frame)
+    assert packet is not None
+    assert packet.ip_version == 4
+    assert packet.protocol == 6
+    assert packet.header[20:24] == struct.pack("!HH", 12345, 443)
+    assert packet.payload == b"payload"
+
+    encoded = encode_packet_bytes(
+        packet,
+        header_bytes=80,
+        payload_bytes=240,
+        ipv4_only=True,
+        zero_ip=True,
+        zero_ports=False,
+    )
+    assert len(encoded) == 320
+    assert encoded[12:20] == bytes(8)
+    assert encoded[20:24] == struct.pack("!HH", 12345, 443)
+    assert encoded[80:87] == b"payload"
+
+
+def test_netmambaplus_ipv6_layout_zeros_addresses_and_ports():
+    frame = _ethernet(_ipv6_tcp(), ethertype=0x86DD)
+    packet = decode_frame_byte_view(4, 5678, 1, len(frame), frame)
+    assert packet is not None
+    assert packet.ip_version == 6
+    assert packet.transport_offset == 40
+    assert packet.payload == b"payload"
+
+    encoded = encode_packet_bytes(
+        packet,
+        header_bytes=80,
+        payload_bytes=80,
+        ipv4_only=False,
+        zero_ip=True,
+        zero_ports=True,
+    )
+    assert len(encoded) == 160
+    assert encoded[8:40] == bytes(32)
+    assert encoded[40:44] == bytes(4)
+    assert encoded[80:87] == b"payload"
+
+
+def test_ipv4_udp_and_vlan_frames_keep_the_raw_payload_boundary():
+    payload = b"dns-query"
+    udp = struct.pack("!HHHH", 5353, 53, 8 + len(payload), 0)
+    total = 20 + len(udp) + len(payload)
+    ip = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45,
+        0,
+        total,
+        2,
+        0,
+        64,
+        17,
+        0,
+        ipaddress.IPv4Address("192.0.2.10").packed,
+        ipaddress.IPv4Address("192.0.2.53").packed,
+    )
+    frame = _ethernet(ip + udp + payload, vlan=True)
+    packet = decode_frame_byte_view(5, 999, 1, len(frame), frame)
+    assert packet is not None
+    assert packet.protocol == 17
+    assert packet.payload == payload
+    assert packet.transport_offset == 20
+
+    encoded = encode_packet_bytes(
+        packet,
+        header_bytes=80,
+        payload_bytes=80,
+        zero_ip=True,
+        zero_ports=True,
+    )
+    assert encoded[20:24] == bytes(4)
+    assert encoded[80:89] == payload
+
+
+def test_netmamba_ipv6_packets_map_to_zero_rows_like_upstream():
+    frame = _ethernet(_ipv6_tcp(), ethertype=0x86DD)
+    packet = decode_frame_byte_view(6, 1000, 1, len(frame), frame)
+    encoded = encode_packet_bytes(
+        packet,
+        header_bytes=80,
+        payload_bytes=240,
+        ipv4_only=True,
+        zero_ip=True,
+    )
+    assert encoded == bytes(320)
+
+
+def test_invalid_and_non_ip_frames_are_not_decoded():
+    assert decode_frame_byte_view(0, 0, 1, 10, b"\x00" * 10) is None
+    frame = _ethernet(b"not-an-ip-packet", ethertype=0x0806)
+    assert decode_frame_byte_view(0, 0, 1, len(frame), frame) is None

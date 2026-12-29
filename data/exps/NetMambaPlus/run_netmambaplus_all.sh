@@ -28,6 +28,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=${DATA_SEED:-2026}}"
 : "${TRAIN_FRACTION:=0.8}"
+: "${VAL_FRACTION:=0.1}"
 : "${Q_QUERY:=15}"
 : "${ADAPTIVE_QUERY:=1}"
 # Adaptive K/Q is enabled by default; set ADAPTIVE_QUERY=0 to keep fixed episodes.
@@ -58,8 +59,8 @@ if [[ ! "$SEQLEN" =~ ^[0-9]+$ || "$SEQLEN" -lt 16 || "$SEQLEN" -gt 1024 ]]; then
     echo "SEQLEN must be an integer in 16..1024" >&2; exit 2
 fi
 : "${PACKET_LIMIT:=$(( SEQLEN > 256 ? SEQLEN : 256 ))}"
-: "${IDLE_TIMEOUT:=120}"
-: "${ACTIVE_TIMEOUT:=3600}"
+: "${IDLE_TIMEOUT:=30}"
+: "${ACTIVE_TIMEOUT:=120}"
 : "${RECURSIVE:=1}"
 : "${FINGERPRINT:=stat}"
 : "${REBUILD_CACHE:=0}"
@@ -151,7 +152,7 @@ for dataset in $DATASETS; do
     # before preparing the paired cache. Reuse it across augmentation/seeds only.
     for shot in $SHOTS; do
         prep_work_dir="$RESULT_ROOT/_work/prepare/$dataset/${shot}shot"
-        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=$PCAP_BACKEND flow_mode=darkflow byte_backend=scapy cache_augmentation=disabled python=$HYPERTOR_PYTHON"
+        echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=$PCAP_BACKEND flow_mode=darkflow byte_backend=darkflow cache_augmentation=disabled python=$HYPERTOR_PYTHON"
         cache="$(run_logged_capture "$prep_work_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
             --netmambaplus-root "$NETMAMBAPLUS_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
             --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \

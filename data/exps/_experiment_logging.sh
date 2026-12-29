@@ -68,79 +68,57 @@ ensure_timestamped_result_root() {
 }
 
 init_experiment_logging() {
-  if (($# < 1)); then
-    echo "init_experiment_logging requires the launcher path" >&2
-    return 2
-  fi
+    local launcher="${1:-$0}"
+    shift || true
+    local command_dir="${BATCH_COMMAND_DIR:-./results/_logs}"
+    local stamp
+    stamp="$(date +%Y%m%d_%H%M%S)"
+    mkdir -p "$command_dir"
 
-  local launcher="$1"
-  shift
-  local launcher_path="$launcher"
-  if [[ "$launcher_path" != /* ]]; then
-    launcher_path="$PWD/$launcher_path"
-  fi
+    BATCH_COMMAND="${command_dir}/$(basename "${launcher%.*}")_${stamp}.command.sh"
+    BATCH_LOG=""
+    if [[ "${KEEP_BATCH_LOG:-0}" == "1" ]]; then
+        BATCH_LOG="${command_dir}/$(basename "${launcher%.*}")_${stamp}.log"
+        exec > >(tee -a "$BATCH_LOG") 2>&1
+    fi
 
-  local log_root="${LOG_ROOT:-${RESULT_ROOT:-./results}/_logs}"
-  mkdir -p "$log_root"
-  local stem="${launcher##*/}"
-  stem="${stem%.sh}"
-  local timestamp suffix=0 suffix_text=""
-  if [[ -z "${EXPERIMENT_BATCH_LOG:-}" ]]; then
-    timestamp="$(date +%Y%m%d_%H%M%S)"
-    while [[ -e "$log_root/${stem}_${timestamp}${suffix_text}.log" ]]; do
-      suffix=$((suffix + 1))
-      suffix_text="_$suffix"
-    done
-    EXPERIMENT_BATCH_LOG="$log_root/${stem}_${timestamp}${suffix_text}.log"
-  fi
-  mkdir -p "$(dirname "$EXPERIMENT_BATCH_LOG")"
-  EXPERIMENT_BATCH_COMMAND="${EXPERIMENT_BATCH_LOG%.log}.command.sh"
-  export EXPERIMENT_BATCH_LOG EXPERIMENT_BATCH_COMMAND
+    export BATCH_LOG BATCH_COMMAND
+    # Python owns per-experiment logs. By default, do not create a duplicate
+    # shell/batch log; KEEP_BATCH_LOG=1 is an explicit opt-in for orchestration.
+    export EXPERIMENT_BATCH_LOG_FROM_NOHUP=1
+    export EXPERIMENT_BATCH_LOG="$BATCH_LOG"
+    export EXPERIMENT_BATCH_COMMAND="$BATCH_COMMAND"
 
-  {
-    printf '#!/usr/bin/env bash\n'
-    printf 'set -euo pipefail\n'
-    printf 'cd -- %q\n' "$PWD"
-    _experiment_log_write_exports
-    printf 'exec bash %q' "$launcher_path"
-    if (($#)); then printf ' %q' "$@"; fi
-    printf '\n'
-  } > "$EXPERIMENT_BATCH_COMMAND"
-  chmod +x "$EXPERIMENT_BATCH_COMMAND"
+    {
+        printf '#!/usr/bin/env bash
+'
+        printf 'cd %q
+' "$PWD"
+        printf 'exec %q' "$launcher"
+        printf ' %q' "$@"
+        printf '
+'
+    } > "$BATCH_COMMAND"
+    chmod +x "$BATCH_COMMAND"
 
-  # Background launchers already redirect stdout/stderr to this exact file.
-  # Direct invocations tee once into their timestamped central log.
-  if [[ ! -v EXPERIMENT_BATCH_LOG_FROM_NOHUP ]]; then
-    exec > >(tee -a "$EXPERIMENT_BATCH_LOG") 2>&1
-  fi
-  printf '[%s] START launcher=%s\n' "$(date -Is)" "$launcher_path"
-  printf '[%s] PWD=%s\n' "$(date -Is)" "$PWD"
-  printf '[%s] BATCH_LOG=%s\n' "$(date -Is)" "$EXPERIMENT_BATCH_LOG"
-  printf '[%s] BATCH_COMMAND=%s\n' "$(date -Is)" "$EXPERIMENT_BATCH_COMMAND"
-  printf '[%s] ARGS=' "$(date -Is)"
-  if (($#)); then printf '%q ' "$@"; fi
-  printf '\n'
-  trap _experiment_log_finish EXIT
+    printf '[BATCH START] launcher=%s
+' "$launcher"
+    printf '[BATCH LOG] %s
+' "${BATCH_LOG:-disabled (Python experiment logs only)}"
+    printf '[BATCH COMMAND] %s
+' "$BATCH_COMMAND"
+    printf '[BATCH ARGS] %s
+' "$*"
 }
 
 run_logged() {
-  if (($# < 2)); then
-    echo "run_logged requires an output directory and a command" >&2
-    return 2
-  fi
-  local output_dir="$1"
-  shift
-  mkdir -p "$output_dir"
-  printf '\\n[%s] START\\nPWD: %q\\nCOMMAND:' "$(date -Is)" "$PWD"
-  printf ' %q' "$@"
-  printf '\\n'
-  local status
-  set +e
-  "$@"
-  status=$?
-  set -e
-  printf '[%s] FINISH exit_code=%d\\n' "$(date -Is)" "$status"
-  return "$status"
+    # Python owns the per-experiment experiment.log. The launcher only writes
+    # to the single batch log configured by init_experiment_logging.
+    local _legacy_log_path="$1"
+    shift
+    printf '[RUN] %s
+' "$*"
+    "$@"
 }
 
 # Like run_logged, but returns stdout to the caller (used by the NetMamba+
@@ -156,9 +134,9 @@ run_logged_capture() {
   local stdout_file
   stdout_file="$(mktemp "${TMPDIR:-/tmp}/experiment-stdout.XXXXXX")"
   {
-    printf '\\n[%s] START (stdout captured)\\nPWD: %q\\nCOMMAND:' "$(date -Is)" "$PWD"
+    printf '\n[%s] START (stdout captured)\\nPWD: %q\\nCOMMAND:' "$(date -Is)" "$PWD"
     printf ' %q' "$@"
-    printf '\\n'
+    printf '\n'
   } >&2
   local status
   set +e

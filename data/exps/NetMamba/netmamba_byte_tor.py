@@ -1,7 +1,7 @@
 """NetMamba few-shot evaluation on HyperTor Flow IDs with the released checkpoint.
 
 Raw captures: shared HyperTor flow partitioning, then upstream byte encoder.
-Flow PCAPs: upstream read_5hp_list. PNGs: upstream 40x40 grayscale format.
+Byte inputs are replayed from original DarkFlow frame ordinals.
 
 HyperTor owns PCAP flow extraction, sampling and stratified train/test splitting.
 NetMamba keeps its native 1600-byte packet-prefix representation and episode FT.
@@ -23,13 +23,11 @@ import zipfile
 from collections import defaultdict
 from pathlib import Path
 
-from PIL import Image
 import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
 
-from dataset.dataset_common import raw_packet_to_string, read_5hp_list
 from src.models_net_mamba import net_mamba_classifier
 from src.util.lr_decay import param_groups_lrd
 
@@ -73,6 +71,7 @@ BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 HEX_CHARS_PER_PACKET = BYTES_PER_PACKET * 2
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
 BYTE_ENCODING = {
+    "packet_count": BYTE_PACKET_NUM,
     "encoder": "NetMamba.dataset_common.raw_packet_to_string",
     "packets_per_flow": BYTE_PACKET_NUM,
     "header_bytes": HEADER_BYTES,
@@ -157,80 +156,34 @@ def setup_upstream(root):
     root = Path(root).expanduser().resolve()
     if not (root / "src" / "models_net_mamba.py").is_file():
         raise FileNotFoundError(f"Not a NetMamba repository: {root}")
-    for path in (root, root / "src", root / "dataset"):
+    for path in (root, root / "src"):
         value = str(path)
         if value not in sys.path:
             sys.path.insert(0, value)
     return root
 
 
-def packet_prefix_to_array(parts):
-    """Pack the first five upstream 80-header + 240-payload byte records."""
-    if not parts or len(parts) > BYTE_PACKET_NUM or any(
-        len(part) != HEX_CHARS_PER_PACKET for part in parts
-    ):
-        raise ValueError("Invalid packet prefix")
-    return np.frombuffer(
-        bytes.fromhex("".join(parts).ljust(BYTE_LEN * 2, "0")), dtype=np.uint8
-    ).copy()
-
-
 def _native_packet_part(packet):
-    """Use the upstream NetMamba IPv4 byte encoder without extra IPv6 semantics."""
-    try:
-        # Work on a copy because raw_packet_to_string anonymizes IP addresses in place.
-        header, payload = raw_packet_to_string(
-            packet.copy(), remove_ip=True, keep_payload=True
-        )
-        part = header + payload
-        if len(part) != HEX_CHARS_PER_PACKET:
-            raise ValueError("Unexpected upstream packet byte layout")
-        return part
-    except Exception:
-        # Match upstream read_5hp_list: a packet that cannot be decoded as IPv4
-        # contributes one all-zero 320-byte record.
-        return "0" * HEX_CHARS_PER_PACKET
+    """Match NetMamba's IPv4-only raw_packet_to_string byte layout."""
+    return encode_packet_bytes(
+        packet,
+        header_bytes=BYTE_HEADER_BYTES,
+        payload_bytes=BYTE_PAYLOAD_BYTES,
+        ipv4_only=True,
+        zero_ip=True,
+        zero_ports=False,
+    )
 
 
-def capture_arrays(path, idle_timeout=30.0, min_packets=5, include_udp=False, active_timeout=120):
-    """Standalone capture encoding uses the same per-PCAP cache and replay."""
-    path = Path(path).resolve()
-    options = pc.PcapOptions(idle_timeout=idle_timeout, active_timeout=active_timeout, include_udp=include_udp,
-                             parser_backend="darkflow", packet_limit=max(5, min_packets))
-    source = {"path": path.name, **pc._stat(path), "label": 0}
-    with tempfile.TemporaryDirectory() as temp:
-        ready, _ = pc._collect_raw_sources(path.parent, [source], Path(temp), options)
-        for _, db in ready:
-            with pc._read_db(db) as conn:
-                ids = [row[0] for row in conn.execute("SELECT id FROM flows WHERE n >= ? ORDER BY id", (min_packets,))]
-            def encode(flow, raw, prefix, lengths, times):
-                return packet_prefix_to_array([_native_packet_part(pkt) for pkt in prefix])
-            values = pc._replay_selected_flows(path, db, ids, encode)
-            for fid in ids:
-                yield values[fid]
-
-
-def file_arrays(path, args):
-    if args.input_kind == "capture":
-        yield from capture_arrays(
-            path,
-            args.idle_timeout,
-            args.min_flow_packets,
-            args.include_udp,
-            getattr(args, "active_timeout", 120),
-        )
-    elif args.input_kind == "flow":
-        # The input must already contain one flow, split using the chosen protocol
-        # Official converter pads short flows; `--min-packets` applies to capture mode only
-        value = read_5hp_list(
-            str(path), if_augment=False, remove_ip=True, keep_payload=True
-        )[0]["data"]
-        yield np.asarray(value, dtype=np.uint8)
-    else:
-        with Image.open(path) as image:
-            if image.size != (40, 40):
-                raise ValueError(f"Expected native 40x40 NetMamba PNG: {path}")
-            yield np.asarray(image.convert("L"), dtype=np.uint8).reshape(-1).copy()
+def packet_prefix_to_array(prefix):
+    if not prefix or len(prefix) > BYTE_PACKET_NUM:
+        raise ValueError(f"expected 1..{BYTE_PACKET_NUM} packet views, got {len(prefix)}")
+    parts = [_native_packet_part(packet) for packet in prefix]
+    parts.extend([bytes(BYTES_PER_PACKET)] * (BYTE_PACKET_NUM - len(parts)))
+    raw = b"".join(parts)
+    if len(raw) != BYTE_LEN:
+        raise ValueError(f"invalid NetMamba byte layout: {len(raw)} != {BYTE_LEN}")
+    return np.frombuffer(raw, dtype=np.uint8).copy()
 
 
 def split_flow_references(selected, train_fraction, split_seed, min_test_flows=0):
@@ -302,504 +255,340 @@ def _extract_selected_hypertor_bytes(path, database, wanted_ids, args, pc):
     return pc._replay_selected_flows(path, database, wanted_ids, encode)
 
 
-def _read_byte_split_cache(path, cache_key):
+def _read_byte_split_cache(path: Path, signature: dict, split_manifest: dict):
     if not path.is_file():
         return None
     try:
-        with np.load(path, allow_pickle=False) as stored:
-            metadata = json.loads(str(stored["metadata"].item()))
-            if metadata.get("cache_key") != cache_key:
-                raise ValueError("NetMamba byte split cache key mismatch")
-            if metadata.get("cache_schema") != 6:
-                raise ValueError("Unsupported NetMamba byte split cache schema")
-            if metadata.get("pcap_backend") != "darkflow" or metadata.get("pcap_flow_mode") != pc.FLOW_MODE:
-                raise ValueError("Invalid NetMamba PCAP backend/contract")
-            pc.sequence_source_from_manifest(metadata["pcap_backend"], metadata["effective_capture_modes"])
-            if metadata.get("input_features") != ["native_packet_bytes"]:
-                raise ValueError("NetMamba cache does not contain the native byte input")
-            if (
-                metadata.get("byte_backend") != "scapy"
-                or metadata.get("byte_source") != "scapy_frame_decoder"
-            ):
-                raise ValueError("NetMamba raw bytes must use the Scapy frame decoder")
+        with np.load(path, allow_pickle=False) as data:
+            metadata = json.loads(str(data["meta_json"].item()))
+            if metadata.get("cache_schema") != CACHE_SCHEMA:
+                return None
+            if metadata.get("signature") != signature:
+                return None
+            if metadata.get("byte_backend") != BYTE_BACKEND:
+                return None
+            if metadata.get("byte_source") != BYTE_SOURCE:
+                return None
             if metadata.get("byte_encoding") != BYTE_ENCODING:
-                raise ValueError("NetMamba cache uses a different byte encoding")
-            labels = [int(value) for value in metadata["labels"]]
-            train_data = {
-                label: stored[f"train_class_{label}"].copy() for label in labels
+                return None
+            if metadata.get("split_manifest") != split_manifest:
+                return None
+            pools = {}
+            ids = {}
+            for pool in ("train", "val", "test"):
+                pools[pool] = {}
+                ids[pool] = {}
+                for label in metadata["labels"]:
+                    key = f"{pool}_class_{label}"
+                    id_key = f"{pool}_ids_{label}"
+                    if key not in data or id_key not in data:
+                        return None
+                    values = np.asarray(data[key], dtype=np.uint8)
+                    flow_ids = np.asarray(data[id_key]).astype(str)
+                    expected = len(split_manifest[pool].get(str(label), ()))
+                    if values.ndim != 2 or values.shape != (expected, BYTE_LEN):
+                        return None
+                    if flow_ids.shape != (expected,):
+                        return None
+                    if len(set(flow_ids.tolist())) != len(flow_ids):
+                        return None
+                    expected_ids = [
+                        str(item["flow_id"])
+                        for item in split_manifest[pool].get(str(label), ())
+                    ]
+                    if flow_ids.tolist() != expected_ids:
+                        return None
+                    pools[pool][int(label)] = values
+                    ids[pool][int(label)] = flow_ids
+            id_sets = {
+                pool: {
+                    str(flow_id)
+                    for values in ids[pool].values()
+                    for flow_id in values.tolist()
+                }
+                for pool in ("train", "val", "test")
             }
-            test_data = {
-                label: stored[f"test_class_{label}"].copy() for label in labels
-            }
-
-        for split_name, data, count_key in (
-            ("train", train_data, "train_flow_counts"),
-            ("test", test_data, "test_flow_counts"),
-        ):
-            for label, array in data.items():
-                if (
-                    array.ndim != 2
-                    or array.shape[1] != BYTE_LEN
-                    or array.dtype != np.uint8
-                    or len(array) == 0
-                ):
-                    raise ValueError(
-                        f"Invalid {split_name} byte cache for class {label}: "
-                        f"shape={array.shape}, dtype={array.dtype}"
-                    )
-                expected = int(metadata[count_key][str(label)])
-                if len(array) != expected:
-                    raise ValueError(
-                        f"Class {label} {split_name} byte count {len(array)} "
-                        f"!= split count {expected}"
-                    )
-
-        if set(train_data) != set(test_data):
-            raise ValueError("Train/test byte cache class sets differ")
-        return train_data, test_data, metadata
-    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
-        logging.warning("[NETMAMBA BYTE CACHE INVALID] %s: %s; rebuilding", path, exc)
+            if (
+                id_sets["train"] & id_sets["val"]
+                or id_sets["train"] & id_sets["test"]
+                or id_sets["val"] & id_sets["test"]
+            ):
+                return None
+            return (
+                pools["train"],
+                pools["val"],
+                pools["test"],
+                ids["train"],
+                ids["val"],
+                ids["test"],
+                metadata,
+            )
+    except Exception:
         return None
 
 
-def _save_byte_split_cache(path, train_data, test_data, metadata):
+def _save_byte_split_cache(
+    path: Path,
+    train_data: dict,
+    val_data: dict,
+    test_data: dict,
+    train_ids: dict,
+    val_ids: dict,
+    test_ids: dict,
+    metadata: dict,
+):
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "metadata": np.asarray(
-            json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
-        )
-    }
-    payload.update(
-        {f"train_class_{label}": array for label, array in train_data.items()}
+    payload = {"meta_json": np.asarray(json.dumps(metadata, sort_keys=True))}
+    for pool, values, flow_ids in (
+        ("train", train_data, train_ids),
+        ("val", val_data, val_ids),
+        ("test", test_data, test_ids),
+    ):
+        for label in metadata["labels"]:
+            label = int(label)
+            payload[f"{pool}_class_{label}"] = np.asarray(
+                values[label], dtype=np.uint8
+            )
+            payload[f"{pool}_ids_{label}"] = np.asarray(
+                flow_ids[label], dtype="U"
+            )
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
-    payload.update({f"test_class_{label}": array for label, array in test_data.items()})
-    fd, name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp.npz", dir=path.parent
-    )
-    os.close(fd)
     try:
-        np.savez_compressed(name, **payload)
-        with open(name, "rb+") as stream:
+        with os.fdopen(fd, "wb") as stream:
+            np.savez_compressed(stream, **payload)
+            stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        os.replace(temporary, path)
     finally:
-        Path(name).unlink(missing_ok=True)
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
-def prepare_data(args, netmamba_root):
-    """Build native-byte Train and Test caches from HyperTor's shared Flow IDs.
+def _split_training_references(train_refs, args):
+    fit_refs, val_refs = {}, {}
+    required_by_class = {}
+    for label in train_refs:
+        if args.adaptive_query and getattr(args, "k_shot_by_class", None) is not None:
+            required_by_class[int(label)] = (
+                count_for_class(args.k_shot_by_class, label)
+                + count_for_class(args.q_query_by_class, label)
+            )
+        else:
+            required_by_class[int(label)] = int(args.k_shot) + int(args.q_query)
 
-    HyperTor remains the authority for PCAP inventory, deduplication, raw-flow
-    extraction, eligible-flow sampling and train/test splitting. Since its raw
-    SQLite cache intentionally omits payload bytes, selected Train and Test
-    flows are replayed from source PCAPs and checked against their HyperTor
-    feature rows before their native NetMamba byte arrays are accepted.
-
-    Few-shot episodes always draw Support from Train and Query from Test. The
-    two pools are disjoint by HyperTor flow identity, not merely by array index.
-    """
-    root = Path(args.data_pcap_dir).expanduser().resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"PCAP directory does not exist: {root}")
-    if args.input_kind != "capture":
-        raise ValueError(
-            "The shared HyperTor flow-split protocol currently requires --input-kind capture"
+    for label, refs in train_refs.items():
+        fit_idx, val_idx = validation_indices(
+            len(refs),
+            int(label),
+            float(args.val_fraction),
+            int(args.split_seed),
+            required=required_by_class[int(label)],
+            fit_required=(
+                count_for_class(args.k_shot_by_class, label)
+                if args.legacy_train_support and args.adaptive_query
+                and getattr(args, "k_shot_by_class", None) is not None
+                else int(args.k_shot) if args.legacy_train_support else 1
+            ),
         )
+        fit_refs[int(label)] = [refs[int(index)] for index in fit_idx]
+        val_refs[int(label)] = [refs[int(index)] for index in val_idx]
+    return fit_refs, val_refs, required_by_class
 
-    label_map = (
-        str(Path(args.label_map).expanduser().resolve()) if args.label_map else ""
-    )
+
+def prepare_data(args):
     options = pc.PcapOptions(
-        recursive=args.recursive,
-        packet_limit=args.packet_limit,
-        idle_timeout=args.idle_timeout,
-        active_timeout=getattr(args, "active_timeout", 120),
-        label_map=label_map,
-        strict_labels=not args.skip_unknown_labels,
-        deduplicate=args.deduplicate,
-        fingerprint=args.fingerprint,
-        sampling_seed=args.pcap_sampling_seed,
-        include_udp=args.include_udp,
-        parser_backend="darkflow",
+        active_timeout=float(args.active_timeout),
+        idle_timeout=float(args.idle_timeout),
+        scan_interval=float(args.scan_interval),
+        packet_limit=int(args.packet_limit),
+        include_udp=bool(args.include_udp),
+        recursive=bool(args.recursive),
+        deduplicate_pcaps=bool(args.deduplicate_pcaps),
+        flow_mode="darkflow",
     )
-    raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
-    logging.info("[NETMAMBA PREP] scanning PCAP inventory: %s", root)
-    records = pc._inventory(root, options)
-    logging.info(
-        "[NETMAMBA PREP] inventory ready: %d labeled PCAP files", len(records)
+    sources = pc._collect_raw_sources(Path(args.pcap_dir), options)
+    raw_cache = pc._raw_cache(sources, options, Path(args.cache_dir))
+    selected, selection_stats = pc._select_flows(
+        raw_cache,
+        options,
+        min_flow_packets=int(args.min_flow_packets),
+        labels=parse_label_ids(args.labels) if args.labels else None,
+        samples_per_label=int(args.samples_per_label),
     )
-    raw_cache_version = pc.RAW_CACHE_VERSION
+    train_outer, test_selected, split_stats = split_flow_references(
+        selected,
+        train_fraction=float(args.train_fraction),
+        seed=int(args.split_seed),
+        min_test_flows=required_test_flows(
+            args.k_shot,
+            args.q_query,
+            args.adaptive_query,
+            args.legacy_train_support,
+        ),
+    )
+    outer_train_counts = {int(label): len(refs) for label, refs in train_outer.items()}
+    test_counts = {int(label): len(refs) for label, refs in test_selected.items()}
+    if args.val_fraction <= 0 and int(args.val_episodes) > 0:
+        raise ValueError("--val-fraction must be > 0 when --val-episodes is enabled")
+    apply_adaptive_query(
+        args,
+        outer_train_counts,
+        test_counts,
+        val_fraction=float(args.val_fraction),
+    )
+    fit_selected, val_selected, required_by_class = _split_training_references(
+        train_outer, args
+    )
 
-    # Reuse shared raw extraction and exact membership replay.
-    with pc._build_lock(raw_cache / ".build.lock"):
-        unique, duplicates = pc._deduplicate(
-            root, records, raw_cache, options.deduplicate
-        )
-        raw_sources, skipped_pcaps = pc._collect_raw_sources(
-            root, unique, raw_cache, options
-        )
-        pc._log_raw_flow_inventory(raw_sources, options)
-        selected, candidate_counts = pc._select_flows(
-            raw_sources,
-            args.samples_per_label,
-            args.min_flow_packets,
-            options.sampling_seed,
-        )
-    logging.info(
-        "[NETMAMBA PREP] flow selection ready: classes=%d flows=%d; "
-        "building deterministic Train/Test split",
-        len(selected),
-        sum(len(rows) for rows in selected.values()),
-    )
-
-    if not selected:
-        raise ValueError(f"No eligible labeled HyperTor flows in {root}")
-    if pc._inventory(root, options) != records:
-        raise RuntimeError(
-            "PCAP inventory changed during HyperTor raw-cache extraction"
-        )
-
-    min_test_flows = required_test_flows(
-        args.k_shot,
-        args.q_query,
-        adaptive_k=getattr(args, "adaptive_query", False),
-    )
-    train_selected, test_selected, split_stats = split_flow_references(
-        selected, args.train_fraction, args.split_seed, min_test_flows
-    )
-    train_ids = {
-        (str(database), int(identity))
-        for refs in train_selected.values()
-        for database, identity, _ in refs
+    split_manifest = {
+        "outer_train": pc._flow_reference_manifest(train_outer),
+        "train": pc._flow_reference_manifest(fit_selected),
+        "val": pc._flow_reference_manifest(val_selected),
+        "test": pc._flow_reference_manifest(test_selected),
     }
-    test_ids = {
-        (str(database), int(identity))
-        for refs in test_selected.values()
-        for database, identity, _ in refs
-    }
-    if train_ids & test_ids:
-        raise RuntimeError("HyperTor train/test split contains overlapping flow IDs")
-
-    manifest = {
-        "train": _flow_reference_manifest(train_selected),
-        "test": _flow_reference_manifest(test_selected),
-    }
-    manifest_sha256 = pc._digest(manifest)
-    encoder_path = netmamba_root / "dataset" / "dataset_common.py"
+    manifest_sha256 = pc._digest(split_manifest)
+    labels = sorted(int(label) for label in selected)
     signature = {
-        "schema": "netmamba-hypertor-byte-flow-split-v5-upstream-byte-parity",
-        "dataset": args.dataset,
-        "root": str(root),
-        "records": records,
-        "skipped_pcaps": skipped_pcaps,
-        "effective_capture_modes": [{"path": src["path"], "parser_backend": src["_effective_parser_backend"],
-                                    "flow_mode": src["_effective_flow_mode"], "fallback_reason": src["_fallback_reason"]}
-                                   for src, _ in raw_sources],
-        "duplicates": duplicates,
-        "raw_cache_version": raw_cache_version,
-        "pcap_options": dataclasses.asdict(options),
+        "schema": "netmamba-hypertor-byte-flow-split-v7-native",
+        "dataset": str(args.dataset),
+        "pcap_dir": str(Path(args.pcap_dir).resolve()),
+        "pcap_options": {
+            "active_timeout": options.active_timeout,
+            "idle_timeout": options.idle_timeout,
+            "scan_interval": options.scan_interval,
+            "packet_limit": options.packet_limit,
+            "include_udp": options.include_udp,
+            "recursive": options.recursive,
+            "deduplicate_pcaps": options.deduplicate_pcaps,
+            "flow_mode": options.flow_mode,
+        },
         "selection": {
-            "samples_per_label": args.samples_per_label,
-            "minimum_packets": args.min_flow_packets,
-            "sampling_seed": options.sampling_seed,
+            "min_flow_packets": int(args.min_flow_packets),
+            "samples_per_label": int(args.samples_per_label),
+            "labels": labels,
         },
         "split": {
-            "train_fraction": args.train_fraction,
-            "split_seed": args.split_seed,
-            "minimum_test_flows": min_test_flows,
-            "manifest_sha256": manifest_sha256,
+            "train_fraction": float(args.train_fraction),
+            "val_fraction": float(args.val_fraction),
+            "split_seed": int(args.split_seed),
+            "required_by_class": required_by_class,
+            "minimum_test_flows": int(split_stats.get("minimum_test_flows", 0)),
+            "split_manifest_sha256": manifest_sha256,
         },
-        "input_features": ["native_packet_bytes"],
+        "byte_backend": BYTE_BACKEND,
+        "byte_source": BYTE_SOURCE,
         "byte_encoding": BYTE_ENCODING,
-        "netmamba_encoder_sha256": sha256(encoder_path),
-        "adapter_sha256": sha256(Path(__file__)),
+        "adapter_sha256": pc._file_sha256(Path(__file__)),
+        "native_byte_parser_sha256": pc._file_sha256(
+            Path(pc.__file__).with_name("native_bytes.py")
+        ),
     }
-    cache_key = pc._digest(signature)
-    split_cache = (
-        Path(args.cache_dir).expanduser().resolve()
-        / "netmamba_byte"
-        / args.dataset
-        / f"{cache_key}.npz"
-    )
-    pc.log_pcap_view_hash(cache_key, args.dataset, "netmamba_byte/train-test", split_cache)
+    signature = json.loads(json.dumps(signature, sort_keys=True, default=str))
+    cache_key = pc._digest(signature)[:24]
+    out = Path(args.cache_dir) / "netmamba" / str(args.dataset) / f"{cache_key}.npz"
 
-    cached = (
-        None if args.rebuild_cache else _read_byte_split_cache(split_cache, cache_key)
+    cached = None if args.rebuild_cache else _read_byte_split_cache(
+        out, signature, split_manifest
     )
     if cached is not None:
-        logging.info("[NETMAMBA BYTE SPLIT CACHE HIT] %s", split_cache)
-    if cached is None:
-        with pc._build_lock(split_cache.with_suffix(".lock")):
-            cached = (
-                None
-                if args.rebuild_cache
-                else _read_byte_split_cache(split_cache, cache_key)
-            )
-            if cached is None:
-                logging.info("[NETMAMBA BYTE SPLIT CACHE MISS] %s", split_cache)
-                wanted_by_database = defaultdict(set)
-                for split_refs in (train_selected, test_selected):
-                    for refs in split_refs.values():
-                        for database, identity, _ in refs:
-                            wanted_by_database[Path(database)].add(int(identity))
+        train_data, val_data, test_data, train_ids, val_ids, test_ids, metadata = cached
+        print(f"[BYTE CACHE HIT] {out}")
+        return train_data, val_data, test_data, cache_key, metadata
 
-                byte_by_database = {}
-                source_by_database = {
-                    Path(database): source for source, database in raw_sources
-                }
-                total_replay_files = len(wanted_by_database)
-                for replay_index, (database, wanted) in enumerate(
-                    sorted(wanted_by_database.items(), key=lambda item: str(item[0])),
-                    start=1,
-                ):
-                    source = source_by_database.get(database)
-                    if source is None:
-                        raise RuntimeError(
-                            f"No PCAP source record for raw DB {database}"
-                        )
-                    capture_path = root / source["path"]
-                    logging.info(
-                        "[NETMAMBA BYTE REPLAY] file=%d/%d path=%s selected_flows=%d",
-                        replay_index,
-                        total_replay_files,
-                        source["path"],
-                        len(wanted),
-                    )
-                    byte_by_database[database] = _extract_selected_hypertor_bytes(
-                        capture_path, database, wanted, args, pc
-                    )
-                    logging.info(
-                        "[NETMAMBA BYTE REPLAY DONE] file=%d/%d path=%s encoded_flows=%d",
-                        replay_index,
-                        total_replay_files,
-                        source["path"],
-                        len(byte_by_database[database]),
-                    )
+    wanted_by_database = {}
+    for pool in (fit_selected, val_selected, test_selected):
+        for refs in pool.values():
+            for ref in refs:
+                wanted_by_database.setdefault(ref.database, set()).add(ref.flow_id)
+    source_by_database = {source["database"]: source for source in sources}
+    paired_by_database = {}
 
-                def build_split(split_refs, split_name):
-                    split_data = {}
-                    for label, refs in sorted(split_refs.items()):
-                        rows = [
-                            byte_by_database[Path(database)][int(identity)]
-                            for database, identity, _ in refs
-                        ]
-                        array = np.stack(rows).astype(np.uint8, copy=False)
-                        if array.shape != (len(refs), BYTE_LEN):
-                            raise RuntimeError(
-                                f"Unexpected {split_name} class {label} byte cache "
-                                f"shape: {array.shape}"
-                            )
-                        split_data[int(label)] = array
-                    return split_data
+    def encode(_flow, raw, prefix, _lengths, _times):
+        if not prefix:
+            raise RuntimeError("DarkFlow returned an empty byte prefix for a selected flow")
+        return {"raw": raw, "byte": packet_prefix_to_array(prefix)}
 
-                train_data = build_split(train_selected, "train")
-                test_data = build_split(test_selected, "test")
-                if set(train_data) != set(test_data):
-                    raise RuntimeError("Train/test byte cache class sets differ")
+    for database, wanted_ids in wanted_by_database.items():
+        source = source_by_database.get(database)
+        if source is None:
+            raise RuntimeError(f"missing PCAP source for DarkFlow database {database}")
+        paired_by_database[database] = pc._replay_selected_flows(
+            Path(source["path"]),
+            Path(database),
+            wanted_ids,
+            encode,
+            byte_packet_limit=BYTE_PACKET_NUM,
+        )
 
-                if pc._inventory(root, options) != records:
+    def build_pool(refs_by_class):
+        arrays, flow_ids = {}, {}
+        for label, refs in refs_by_class.items():
+            rows, ids = [], []
+            for ref in refs:
+                pair = paired_by_database[ref.database].get(ref.flow_id)
+                if pair is None:
                     raise RuntimeError(
-                        "PCAP inventory changed during NetMamba byte-cache construction"
+                        f"DarkFlow byte replay missed flow {ref.flow_id} in {ref.database}"
                     )
+                byte_row = np.asarray(pair["byte"], dtype=np.uint8)
+                if byte_row.shape != (BYTE_LEN,):
+                    raise RuntimeError(
+                        f"invalid NetMamba byte row for flow {ref.flow_id}: {byte_row.shape}"
+                    )
+                rows.append(byte_row)
+                ids.append(str(ref.flow_id))
+            arrays[int(label)] = (
+                np.stack(rows).astype(np.uint8, copy=False)
+                if rows
+                else np.empty((0, BYTE_LEN), dtype=np.uint8)
+            )
+            flow_ids[int(label)] = np.asarray(ids, dtype="U")
+        return arrays, flow_ids
 
-                metadata = {
-                    "cache_schema": 6,
-                    "input_features": ["native_packet_bytes"],
-                    "cache_key": cache_key,
-                    "dataset": args.dataset,
-                    "labels": sorted(train_data),
-                    "split_protocol": "hypertor_flow_level_class_stratified",
-                    "episode_protocol": "train_support_test_query_flow_disjoint",
-                    "include_udp": bool(args.include_udp),
-                    "pcap_flow_mode": options.flow_mode,
-                    "pcap_backend": "darkflow",
-                    "effective_capture_modes": signature["effective_capture_modes"],
-                    "idle_timeout": args.idle_timeout,
-                    "deduplicate": args.deduplicate,
-                    "train_fraction": args.train_fraction,
-                    "split_seed": args.split_seed,
-                    "split_manifest_sha256": manifest_sha256,
-                    "split_stats": split_stats,
-                    "train_flow_counts": {
-                        str(label): len(refs)
-                        for label, refs in sorted(train_selected.items())
-                    },
-                    "test_flow_counts": {
-                        str(label): len(refs)
-                        for label, refs in sorted(test_selected.items())
-                    },
-                    "eligible_flow_counts": {
-                        str(label): int(count)
-                        for label, count in candidate_counts.items()
-                    },
-                    "selected_flow_counts": {
-                        str(label): len(refs)
-                        for label, refs in sorted(selected.items())
-                    },
-                    "duplicate_pcap_files": len(duplicates),
-                    "byte_length": BYTE_LEN,
-                    "byte_encoder": "NetMamba.dataset_common.raw_packet_to_string",
-                    "byte_backend": "scapy",
-                    "byte_source": "scapy_frame_decoder",
-                    "packets_per_flow": BYTE_PACKET_NUM,
-                    "byte_encoding": BYTE_ENCODING,
-                }
-                _save_byte_split_cache(split_cache, train_data, test_data, metadata)
-                cached = (train_data, test_data, metadata)
-                logging.info("[NETMAMBA BYTE SPLIT CACHE SAVE] %s", split_cache)
-
-    train_data, test_data, metadata = cached
+    train_data, train_ids = build_pool(fit_selected)
+    val_data, val_ids = build_pool(val_selected)
+    test_data, test_ids = build_pool(test_selected)
     split_info = {
-        "split_protocol": metadata["split_protocol"],
-        "byte_encoding": metadata["byte_encoding"],
-        "episode_protocol": metadata["episode_protocol"],
-        "include_udp": bool(metadata.get("include_udp", False)),
-        "pcap_flow_mode": metadata["pcap_flow_mode"],
-        "pcap_backend": metadata["pcap_backend"],
-        "effective_capture_modes": metadata["effective_capture_modes"],
-        "idle_timeout": metadata["idle_timeout"],
-        "deduplicate": metadata["deduplicate"],
-        "train_fraction": metadata["train_fraction"],
-        "split_seed": metadata["split_seed"],
-        "split_manifest_sha256": metadata["split_manifest_sha256"],
-        "split_cache_key": cache_key,
-        "split_cache_path": str(split_cache),
-        "split_stats": metadata["split_stats"],
-        "train_flow_counts": metadata["train_flow_counts"],
-        "test_flow_counts": metadata["test_flow_counts"],
-        "eligible_flow_counts": metadata["eligible_flow_counts"],
+        "dataset": str(args.dataset),
+        "train_fraction": float(args.train_fraction),
+        "val_fraction": float(args.val_fraction),
+        "split_seed": int(args.split_seed),
+        "minimum_test_flows": int(split_stats.get("minimum_test_flows", 0)),
+        "outer_train_flow_counts": outer_train_counts,
+        "train_flow_counts": {label: len(values) for label, values in train_data.items()},
+        "validation_flow_counts": {label: len(values) for label, values in val_data.items()},
+        "test_flow_counts": {label: len(values) for label, values in test_data.items()},
+        "required_by_class": required_by_class,
+        "episode_plan": getattr(args, "episode_plan", None),
+        "split_manifest": split_manifest,
+        "split_manifest_sha256": manifest_sha256,
+        "selection_statistics": selection_stats,
+        "split_statistics": split_stats,
     }
-    for split_name, split_data in (("Train", train_data), ("Test", test_data)):
-        print(
-            f"NetMamba {split_name} Cache counts:",
-            {
-                f"{label}:{CLASSES[label]}": len(array)
-                for label, array in sorted(split_data.items())
-            },
-            flush=True,
-        )
-    print(
-        "Flow split:",
-        json.dumps(
-            {
-                "train_fraction": args.train_fraction,
-                "split_seed": args.split_seed,
-                "manifest_sha256": manifest_sha256,
-                "per_class": metadata["split_stats"],
-            },
-            indent=2,
-        ),
-        flush=True,
+    metadata = {
+        "cache_schema": CACHE_SCHEMA,
+        "signature": signature,
+        "dataset": str(args.dataset),
+        "labels": labels,
+        "byte_backend": BYTE_BACKEND,
+        "byte_source": BYTE_SOURCE,
+        "byte_encoding": BYTE_ENCODING,
+        **split_info,
+    }
+    _save_byte_split_cache(
+        out,
+        train_data,
+        val_data,
+        test_data,
+        train_ids,
+        val_ids,
+        test_ids,
+        metadata,
     )
-    return train_data, test_data, cache_key, split_info
-
-
-def choose_classes(train_data, test_data, args):
-    train_labels, test_labels = set(train_data), set(test_data)
-    if train_labels != test_labels:
-        raise ValueError(
-            "Train/test global class sets differ: "
-            f"train={sorted(train_labels)}, test={sorted(test_labels)}"
-        )
-    labels = parse_labels(args.labels) or sorted(train_labels)
-    missing_train = sorted(set(labels) - train_labels)
-    missing_test = sorted(set(labels) - test_labels)
-    if missing_train or missing_test:
-        raise ValueError(
-            f"Missing classes: train={missing_train}, test={missing_test}; "
-            f"present={sorted(train_labels)}"
-        )
-
-    n_way = args.n_way if args.n_way is not None else len(labels)
-    if not 2 <= n_way <= min(8, len(labels)):
-        raise ValueError(f"N-way={n_way} incompatible with available labels={labels}")
-
-    if getattr(args, "adaptive_query", False):
-        if False:
-            raise ValueError(
-                "Adaptive K/Q requires held-out Support/Query; remove --legacy-train-support"
-            )
-
-        apply_adaptive_query(
-            args,
-            {c: len(train_data[c]) for c in labels},
-            {c: len(test_data[c]) for c in labels},
-            # Validation episodes use the complete outer Train pool; there is
-            # no second Fit/Validation split to reserve capacity for.
-            val_fraction=0.0,
-        )
-
-    k_by_class = getattr(args, "k_shot_by_class", None) or args.k_shot
-    q_by_class = getattr(args, "q_query_by_class", None) or args.q_query
-    small_train = {
-        k: len(train_data[k])
-        for k in labels
-        if len(train_data[k]) < count_for_class(k_by_class, k)
-    }
-    small_test = {
-        k: len(test_data[k])
-        for k in labels
-        if len(test_data[k]) < count_for_class(q_by_class, k)
-    }
-    if small_train or small_test:
-        raise ValueError(
-            "Insufficient flow-disjoint episode pools after classwise planning: "
-            f"train={small_train}, test={small_test}. "
-            "Increase --samples-per-label or adjust --train-fraction."
-        )
-
-    return labels, n_way
-
-
-def sample_episode(train_data, test_data, labels, n_way, k, q, rng):
-    selected = rng.choice(labels, size=n_way, replace=False).tolist()
-    sx, sy, qx, qy = [], [], [], []
-    for local, global_id in enumerate(selected):
-        k_class = count_for_class(k, global_id)
-        q_class = count_for_class(q, global_id)
-        train_pool = train_data[global_id]
-        test_pool = test_data[global_id]
-        if len(train_pool) < k_class or len(test_pool) < q_class:
-            raise ValueError(
-                f"Class {global_id} needs {k_class} Support and {q_class} Query "
-                f"flows; got {len(train_pool)} Train and {len(test_pool)} Test"
-            )
-        if train_data is test_data:
-            required = k_class + q_class
-            if len(test_pool) < required:
-                raise ValueError(
-                    f"Class {global_id}: need {required} distinct Support/Query flows"
-                )
-            indices = rng.choice(len(test_pool), size=required, replace=False)
-            si, qi = indices[:k_class], indices[k_class:]
-        else:
-            si = rng.choice(len(train_pool), size=k_class, replace=False)
-            qi = rng.choice(len(test_pool), size=q_class, replace=False)
-
-        sx.append(train_pool[si])
-        sy.extend([local] * k_class)
-        qx.append(test_pool[qi])
-        qy.extend([local] * q_class)
-
-    def shuffle(xs, ys):
-        xs, ys = np.concatenate(xs), np.asarray(ys, dtype=np.int64)
-        p = rng.permutation(len(ys))
-        return xs[p], ys[p]
-
-    xs, ys = shuffle(sx, sy)
-    xq, yq = shuffle(qx, qy)
-    return xs, ys, xq, yq, selected
-
-
-def normalized(x, device):
-    return (
-        torch.from_numpy(x)
-        .to(device=device, dtype=torch.float32)
-        .reshape(-1, 1, 40, 40)
-        .div_(255.0)
-        .sub_(0.5)
-        .div_(0.5)
-    )
+    print(f"[BYTE CACHE BUILT] {out}")
+    return train_data, val_data, test_data, cache_key, metadata
 
 
 def load_official(args, n_way, device):
@@ -1373,7 +1162,6 @@ def parser():
         dest="data_pcap_dir",
         help="Single HyperTor raw PCAP root for this dataset",
     )
-    p.add_argument("--input-kind", choices=["capture"], default="capture")
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--label-map", default="")
     p.add_argument("--skip-unknown-labels", action="store_true")

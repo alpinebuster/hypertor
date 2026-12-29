@@ -29,6 +29,7 @@ fi
 : "${NETMAMBA_PYTHON:=${PYTHON:-python}}"
 PYTHON="$NETMAMBA_PYTHON" # Preserve the historical variable used below.
 : "${TRAIN_FRACTION:=0.8}"
+: "${VAL_FRACTION:=0.1}"
 : "${Q_QUERY:=15}"
 : "${ADAPTIVE_QUERY:=1}"
 # Adaptive K/Q is enabled by default; set ADAPTIVE_QUERY=0 to keep fixed episodes.
@@ -52,8 +53,8 @@ fi
 : "${INCLUDE_UDP:=0}"
 PCAP_BACKEND=darkflow
 : "${PCAP_DEDUPLICATE:=1}"
-: "${IDLE_TIMEOUT:=120}"
-: "${ACTIVE_TIMEOUT:=3600}"
+: "${IDLE_TIMEOUT:=30}"
+: "${ACTIVE_TIMEOUT:=120}"
 : "${SAMPLES_PER_LABEL:=0}"
 : "${MIN_FLOW_PACKETS:=5}"
 : "${PCAP_SAMPLING_SEED:=2026}"

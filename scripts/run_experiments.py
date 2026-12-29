@@ -183,7 +183,6 @@ COMPARISON_LAUNCHERS = {
     "NetMamba": "run_netmamba_byte_all.sh",
     "NetMambaPlus": "run_netmambaplus_all.sh",
 }
-SUPERVISED_METHODS = ("lexnet", "netmamba", "netmambaplus")
 
 
 def pyenv_python(environment):
@@ -324,8 +323,6 @@ def command_gpu_plan(args, cells):
                 assigned[("baseline", dataset, model)] = None
             else:
                 allocate(("baseline", dataset, model))
-        if args.include_supervised:
-            for method in SUPERVISED_METHODS:
                 if args.gpu == "-1" and method in ("netmamba", "netmambaplus"):
                     assigned[("supervised", dataset, method)] = None
                 else:
@@ -438,7 +435,7 @@ def comparison_commands(args, cfg):
                     "TRAIN_FRACTION": str(args.train_fraction),
                     "SPLIT_SEED": str(args.split_seed),
                     "INCLUDE_UDP": str(int(args.include_udp)),
-                    "PCAP_BACKEND": ("scapy" if model == "NetMamba" else args.pcap_backend),
+                    "PCAP_BACKEND": ("darkflow" if model == "NetMamba" else args.pcap_backend),
                     "PCAP_DEDUPLICATE": str(int(args.pcap_deduplicate)),
                     "IDLE_TIMEOUT": str(args.idle_timeout),
                     "ACTIVE_TIMEOUT": str(args.active_timeout),
@@ -488,7 +485,6 @@ def comparison_commands(args, cfg):
                     flags += [
                         "--val-episodes",
                         str(args.val_episodes if args.val_fraction else 0),
-                        "--capacity-val-fraction",
                         "0.0",
                     ]
                     if model == "NetMambaPlus":
@@ -570,65 +566,6 @@ def comparison_commands(args, cfg):
 
                 command = ["bash", str(model_root / COMPARISON_LAUNCHERS[model]), *flags]
                 yield dataset, model, env, command
-
-
-def supervised_commands(args, cfg, dataset):
-    """Render one standard-supervised baseline command per method/dataset."""
-    pcap, labels, label_map, _, _ = path_for(
-        args, cfg, Run(dataset, args.k, args.seq_len)
-    )
-    hypertor_python = args.python or sys.executable
-    netmamba_python = pyenv_python("netmamba")
-    netmambaplus_python = pyenv_python("netmambaplus")
-    for method in SUPERVISED_METHODS:
-        env = {
-            "HYPERTOR_ROOT": str(ROOT),
-            "DATA_ROOT": str(args.data_root),
-            "CACHE_ROOT": str(args.cache_root),
-            "RESULT_ROOT": str(args.result_root / "supervised"),
-            **({"LOG_ROOT": str(args.log_root)} if args.log_root else {}),
-            "METHODS": method,
-            "DATASETS": dataset,
-            "SEEDS": " ".join(map(str, args.seeds)),
-            "DATA_PCAP_DIR": str(pcap),
-            "CLASS_LABELS": labels,
-            "LABEL_MAP": label_map,
-            "LABEL_MAP_ROOT": "",
-            # Poetry is used for HyperTor preprocessing and supervised LEXNet.
-            "HYPERTOR_PYTHON": hypertor_python,
-            "LEXNET_PYTHON": hypertor_python,
-            # The two upstream Mamba models each have their own pyenv.
-            "NETMAMBA_PYTHON": netmamba_python,
-            "NETMAMBAPLUS_PYTHON": netmambaplus_python,
-            "TRAIN_FRACTION": str(args.train_fraction),
-            "VAL_FRACTION": str(args.val_fraction),
-            "SPLIT_SEED": str(args.split_seed),
-            "SAMPLES_PER_LABEL": str(args.samples_per_label),
-            "PCAP_SAMPLING_SEED": str(args.sampling_seed),
-            "MIN_FLOW_PACKETS": str(effective_min_flow_packets(args, method)),
-            "SEQLEN": str(args.seq_len),
-            "PACKET_LIMIT": "256" if method == "netmamba" else str(effective_packet_limit(args)),
-            "NETMAMBAPLUS_SEQLEN": str(args.seq_len),
-            "LEXNET_SEQLEN": str(effective_lexnet_seqlen(args)),
-            "LEXNET_PACKET_LIMIT": str(
-                args.lexnet_packet_limit or effective_lexnet_seqlen(args)
-            ),
-            "IDLE_TIMEOUT": str(
-                args.lexnet_idle_timeout if method == "lexnet" else args.idle_timeout
-            ),
-            "ACTIVE_TIMEOUT": str(
-                args.lexnet_active_timeout if method == "lexnet" else args.active_timeout
-            ),
-            "INCLUDE_UDP": str(int(args.include_udp)),
-            "PCAP_BACKEND": args.pcap_backend,
-            "PCAP_DEDUPLICATE": str(int(args.pcap_deduplicate)),
-            "RECURSIVE": str(int(args.recursive)),
-            "FINGERPRINT": "stat",
-            "CUDA_VISIBLE_DEVICES": args.gpu or "0",
-            "LEXNET_DEVICE": "cpu" if args.gpu == "-1" else "cuda:0",
-        }
-        command = ["bash", str(ROOT / "data/exps/supervised/run_supervised_all.sh")]
-        yield method, env, command
 
 
 def _invocation_for_dataset(
@@ -713,7 +650,7 @@ def comparison_split_tag(args, model):
     idle_timeout = args.lexnet_idle_timeout if model == "LEXNet" else args.idle_timeout
     active_timeout = args.lexnet_active_timeout if model == "LEXNet" else args.active_timeout
     idle = _tag_decimal(idle_timeout)
-    backend = "scapy" if model == "NetMamba" else args.pcap_backend
+    backend = "darkflow" if model == "NetMamba" else args.pcap_backend
     if model == "MetaRockETC":
         prefix = (
             f"samples{args.samples_per_label}_train{train}"
@@ -1012,9 +949,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             )
             _append_background_job(lines, job_label, env_command)
 
-        if args.include_supervised:
             lines.append("# Standard supervised baselines (not few-shot/adaptive-KQ experiments)")
-            for method, env, cmd in supervised_commands(args, cfg, dataset):
                 assigned_gpu = gpu_assignments.get(("supervised", dataset, method))
                 env = dict(env)
                 env["CUDA_VISIBLE_DEVICES"] = (
@@ -1210,8 +1145,6 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                 }
             )
 
-        if args.include_supervised:
-            for method in SUPERVISED_METHODS:
                 gpu = gpu_assignments.get(("supervised", dataset, method))
                 status = "disabled" if gpu is None else "scheduled"
                 records.append(
@@ -1267,7 +1200,6 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
             "netmambaplus_python": pyenv_python("netmambaplus"),
             "gpu_pool": gpu_pool(args),
             "gpu_allocation": "round_robin_across_all_dataset_table_and_baseline_commands",
-            "include_supervised": args.include_supervised,
             "comparison_models": comparison_models_for_tables(args),
             "main_augs": args.main_augs,
             "comparison_pcap_policies": {
@@ -2419,7 +2351,6 @@ def main():
         p.error("Use --gpu -1 for CPU runs; do not combine it with --gpus")
     if args.gpus and not (args.dry_run or args.collect_only):
         p.error("--gpus is for --dry-run command allocation; direct runs use --gpu")
-    if args.include_supervised and not args.dry_run:
         p.error("--include-supervised is a dry-run command-generation option")
     if not args.adaptive_query:
         p.error(

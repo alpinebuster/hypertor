@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from scapy.plist import PacketList
+from darkflow.plist import PacketList
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from hypertor.core.episode_capacity import required_test_flows
@@ -24,8 +24,9 @@ HEADER_BYTES = 80
 PAYLOAD_BYTES = 80
 BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
-BYTE_BACKEND = "scapy"
+BYTE_BACKEND = "darkflow"
 BYTE_ENCODING = {
+    "packet_count": BYTE_PACKET_NUM,
     "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
     "flow_mode": "bi",
     "packets_per_flow": BYTE_PACKET_NUM,
@@ -41,16 +42,6 @@ NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_len_seq",
     "pkt_usec_seq",
 )
-
-
-def upstream_paths(root):
-    root = Path(root).resolve()
-    path = root / "dataset_scripts"
-    for module in ("dataset_mm_bi_common.py", "dataset_json_common.py"):
-        if not (path / module).is_file():
-            raise FileNotFoundError(path / module)
-    sys.path.insert(0, str(path))
-    return path
 
 
 def canonical_debias(value):
@@ -120,52 +111,35 @@ def _flow_reference_manifest(refs):
 
 
 def make_encoder(args):
-    upstream_paths(args.netmambaplus_root)
-    from dataset_mm_bi_common import get_packet_feature
-
-    debias = None
-    if canonical_debias(args.debias) == "zero_ip_port":
-        # This is the helper shipped in the official NetMamba+ dataset_scripts.
-        # It zeros IP addresses and TCP/UDP ports without recomputing checksums.
-        from dataset_json_common import zero_ip_port
-
-        debias = zero_ip_port
+    zero_ip_port = canonical_debias(args.debias) == "zero_ip_port"
 
     def encode(packets):
-        copies = PacketList([pkt.copy() for pkt in packets[:BYTE_PACKET_NUM]])
-        if debias is not None:
-            processed = debias(copies)
-            if processed is None or len(processed) != len(copies):
-                raise RuntimeError("zero_ip_port returned an invalid packet list")
-            copies = processed
-
-        byte_rows = np.zeros((BYTE_PACKET_NUM, BYTES_PER_PACKET), dtype=np.uint8)
-        for index, packet in enumerate(copies):
-            header, payload = get_packet_feature(
-                packet, HEADER_BYTES, PAYLOAD_BYTES, True
+        if not packets or len(packets) > BYTE_PACKET_NUM:
+            raise ValueError(
+                f"expected 1..{BYTE_PACKET_NUM} native packet views, got {len(packets)}"
             )
-            header = np.asarray(header)
-            payload = np.asarray(payload)
-            if header.shape != (HEADER_BYTES,) or payload.shape != (PAYLOAD_BYTES,):
-                raise ValueError("Unexpected upstream bidirectional packet byte layout")
-            values = np.concatenate((header, payload))
-            if (
-                not np.isfinite(values).all()
-                or ((values < 0) | (values > 255) | (values != np.floor(values))).any()
-            ):
-                raise ValueError("Invalid byte values from upstream encoder")
-            byte_rows[index] = values.astype(np.uint8)
-        return byte_rows.reshape(BYTE_LEN)
+        rows = np.zeros((BYTE_PACKET_NUM, BYTES_PER_PACKET), dtype=np.uint8)
+        for index, packet in enumerate(packets):
+            encoded = encode_packet_bytes(
+                packet,
+                header_bytes=BYTE_HEADER_BYTES,
+                payload_bytes=BYTE_PAYLOAD_BYTES,
+                ipv4_only=False,
+                zero_ip=zero_ip_port,
+                zero_ports=zero_ip_port,
+            )
+            rows[index] = np.frombuffer(encoded, dtype=np.uint8)
+        return rows.reshape(BYTE_LEN)
 
     return encode
 
 
 def replay_test_flows(path, database, wanted_ids, args, pc, encode):
-    """Replay exact Flow IDs for Scapy bytes and clean raw-flow sequences.
+    """Replay exact Flow IDs for DarkFlow native byte parser bytes and clean raw-flow sequences.
 
     In DarkFlow mode the raw sequence comes from the DarkFlow flow table, or
     from the native DarkFlow flow inventory recorded in the cache.
-    Byte prefixes are always decoded by Scapy in either replay path.
+    Byte prefixes are always decoded by DarkFlow native byte parser in either replay path.
     """
     def paired(flow, expected, prefix, lengths, times):
         if expected.shape[1] < args.min_flow_packets:
@@ -216,7 +190,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
                 or meta.get("support_augmented_samples") != 0
                 or meta.get("augmentation_protocol")
                 != "disabled_clean_support_clean_query"
-                or meta.get("byte_backend") != "scapy"
+                or meta.get("byte_backend") != "darkflow"
                 or meta.get("byte_encoding") != BYTE_ENCODING
                 or meta.get("byte_debias") != canonical_debias(args.debias)
                 or (
@@ -505,7 +479,7 @@ def prepare(args):
             "byte_encoding": BYTE_ENCODING,
             "byte_debias": canonical_debias(args.debias),
             "byte_backend": BYTE_BACKEND,
-            "byte_source": "scapy_frame_decoder",
+            "byte_source": "darkflow_frame_decoder",
             "length_definition": length_definition,
             "sequence_source": sequence_source,
             "iat_unit": "seconds",
@@ -606,7 +580,7 @@ def main():
         "--pcap-backend",
         choices=("darkflow",),
         default="darkflow",
-        help="PCAP parser for flow/sequence extraction; NetMamba+ byte decoding always uses Scapy",
+        help="PCAP parser for flow/sequence extraction; NetMamba+ byte decoding always uses DarkFlow native byte parser",
     )
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
@@ -650,6 +624,8 @@ def main():
         default=2026,
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
+    p.add_argument("--val-fraction", type=float, default=0.1)
+    p.add_argument("--val-fraction", type=float, default=0.1)
     p.add_argument("--k-shot", type=int, default=10)
     p.add_argument("--q-query", type=int, default=15)
     p.add_argument(

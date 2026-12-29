@@ -967,6 +967,24 @@ def main(argv):
         )
         with open(cost_path, "w") as f:
             json.dump(training_cost, f, indent=4)
+    _local_values = locals()
+    _result_fields = {
+        key: _local_values.get(key)
+        for key in ("metrics", "results", "summary", "best_val_accuracy", "best_validation_accuracy", "global_step")
+        if key in _local_values
+    }
+    log_result({
+        "method": "HyperTor training",
+        "dataset": str(FLAGS.train_dataset),
+        "train_log_dir": str(FLAGS.train_log_dir),
+        "train_flow_counts": {
+            int(label): len(values) for label, values in _local_values.get("clean_fit", {}).items()
+        },
+        "validation_flow_counts": {
+            int(label): len(values) for label, values in _local_values.get("val", {}).items()
+        },
+        **_result_fields,
+    })
 
 
 if __name__ == "__main__":
