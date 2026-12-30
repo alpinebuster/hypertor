@@ -630,8 +630,7 @@ def train(
                     raise RuntimeError(
                         f"Augmentation view shape mismatch for class {label}"
                     )
-            # Canonical ID order, shared with the episodic baseline partition.
-            order = np.argsort(clean_ids[label])
+            # Raw rows are ordered by original capture path and flow ordinal.
             a, b = validation_indices(
                 len(clean[label]),
                 label,
@@ -639,7 +638,6 @@ def train(
                 dataset_config.pcap_split_seed,
                 required,
             )
-            a, b = order[a], order[b]
             for array in (clean_ids[label], clean[label], a, b):
                 signature.update(str(array.shape).encode())
                 signature.update(array.tobytes())

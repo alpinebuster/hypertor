@@ -324,7 +324,7 @@ def prepare(args):
     if pc._inventory(root, options) != records:
         raise RuntimeError("PCAP inventory changed during raw extraction")
 
-    min_test_flows = required_test_flows(
+    min_test_flows = 1 if getattr(args, "supervised", False) else required_test_flows(
         args.k_shot,
         args.q_query,
         adaptive_k=getattr(args, "adaptive_query", False),
@@ -561,7 +561,7 @@ def prepare(args):
         return out
 
 
-def main():
+def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--netmambaplus-root", default=str(Path(__file__).resolve().parent))
     p.add_argument("--hypertor-root", required=True)
@@ -671,6 +671,11 @@ def main():
     p.add_argument("--max-rate", type=float, default=0.05)
     p.add_argument("--max-rtt", type=float, default=0.011)
     p.add_argument("--mss", type=int, default=1460)
+    return p
+
+
+def main():
+    p = parser()
     a = p.parse_args()
     if a.packet_limit is None:
         a.packet_limit = max(256, a.seqlen)

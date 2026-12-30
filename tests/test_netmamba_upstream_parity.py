@@ -100,7 +100,7 @@ def test_paired_cache_build_and_reuse(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pc, "_native_flow_reader", lambda path, opts: FakeFlowReader(records, opts))
     monkeypatch.setattr(pc, "_load_darkflow_flow_native", lambda: SimpleNamespace(FrameReader=lambda _: FakeFrameReader(dict(enumerate(frames)))))
-    args = nm.parser().parse_args(["--data-pcap-dir", str(root), "--cache-dir", str(tmp_path / "cache"), "--dataset", "sc", "--k-shot", "1", "--q-query", "1"])
+    args = nm.parser().parse_args(["--data-pcap-dir", str(root), "--cache-dir", str(tmp_path / "cache"), "--dataset", "sc", "--k-shot", "1", "--q-query", "1", "--capacity-val-fraction", "0", "--val-episodes", "0"])
     train, test, key, meta = nm.prepare_data(args)
     assert len(train[0]) == 8 and len(test[0]) == 2
     assert test[0].shape == (2, 1600)

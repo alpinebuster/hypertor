@@ -28,7 +28,7 @@ from typing import Any
 
 
 DEFAULT_PCAP_ROOT = Path(
-    "data/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+    "data/_traces/_raw/ISCX-Tor-NonTor-2017/TOR"
 )
 
 

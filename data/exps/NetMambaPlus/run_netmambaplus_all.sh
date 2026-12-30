@@ -20,7 +20,11 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${AUGS:=no_aug aug}"
 : "${SEEDS:=2026}"
 : "${HYPERTOR_PYTHON:=python}"
-: "${NETMAMBAPLUS_PYTHON:=${NETMAMBA_PYTHON:-python}}" # NETMAMBA_PYTHON remains a legacy alias.
+: "${NETMAMBAPLUS_PYTHON:=${PYENV_ROOT:-$HOME/.pyenv}/versions/netmambaplus/bin/python}"
+if ! command -v "$NETMAMBAPLUS_PYTHON" >/dev/null 2>&1; then
+  echo "NetMambaPlus interpreter not found or not executable: $NETMAMBAPLUS_PYTHON; set NETMAMBAPLUS_PYTHON or configure pyenv netmambaplus." >&2
+  exit 1
+fi
 : "${CUDA_VISIBLE_DEVICES:=0}"
 : "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=signed_sizes}"
@@ -122,7 +126,7 @@ case "$PCAP_DEDUPLICATE" in 0) include_udp_args+=(--no-deduplicate);; 1) include
 include_udp_args+=(--pcap-backend "$PCAP_BACKEND" --idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
 sequence_tag=""
 if [[ "$PCAP_BACKEND" == darkflow ]]; then sequence_tag="seqdarkflow_v5_"; fi
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_size${SIZE_KEY}_debias${DEBIAS}_${sequence_tag}flow_disjoint_support_query_val_v9_bibyte10x160_seqlen${SEQLEN}_packet${PACKET_LIMIT}"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_size${SIZE_KEY}_debias${DEBIAS}_${sequence_tag}flow_disjoint_support_query_val_v10_nominal_bibyte10x160_seqlen${SEQLEN}_packet${PACKET_LIMIT}"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 if [[ -n "${DATA_PCAP_DIR:-}${CLASS_LABELS:-}" ]]; then
@@ -136,7 +140,7 @@ for dataset in $DATASETS; do
         sc) data_pcap_dir="$DATA_ROOT/_traces/_raw/SC/TOR" ;;
         safesurf2025) data_pcap_dir="$DATA_ROOT/_traces/_raw/SafeSurf-Darknet-2025/Tor" ;;
         tcub) data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor" ;;
-        cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor" ;;
+        cicdarknet) data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/TOR" ;;
         *) echo "Unsupported dataset: $dataset" >&2; exit 2;;
     esac
     class_labels="${CLASS_LABELS:-$(experiment_global_labels "$dataset")}"

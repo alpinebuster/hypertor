@@ -11,6 +11,7 @@ from torch import nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.episode_capacity import count_for_class
 from hypertor.core.episode_capacity import apply_adaptive_query
 from hypertor.core.episode_capacity import required_test_flows
@@ -505,9 +506,10 @@ def run_episode(model, groups, initial, support, query, args, device):
                 for i in range(0, original_count, chunk)
             ]
         )
-    support_acc = 100 * (support_out.argmax(1) == clean_y).float().mean().item()
+    support_acc = 100 * class_balanced_accuracy(support_out, clean_y).item()
     return {
-        "accuracy_pct": 100 * (out.argmax(1) == qy).float().mean().item(),
+        "accuracy_pct": 100 * class_balanced_accuracy(out, qy).item(),
+        "micro_accuracy_pct": 100 * (out.argmax(1) == qy).float().mean().item(),
         "support_accuracy_pct": support_acc,
         "support_augmented_count": int(used_aug.sum().item()),
         "support_augmented_fraction": used_aug.float().mean().item(),
@@ -697,6 +699,7 @@ def evaluate(data, args, model, groups, device):
         additional_pretraining_gpu_hours=0 if device.type == "cuda" else None,
         adaptation_gpu_hours=ft_gpu_h,
         accuracy_pct=acc,
+        micro_accuracy_pct=summarize(rows, "micro_accuracy_pct", np.mean),
         support_accuracy_pct=summarize(rows, "support_accuracy_pct", np.mean),
         support_minus_query_accuracy_pct=summarize(
             rows, "support_accuracy_pct", np.mean
@@ -784,11 +787,8 @@ def main():
     p.add_argument(
         "--capacity-val-fraction",
         type=float,
-        default=0.0,
-        help=(
-            "Deprecated compatibility flag. Adaptation-validation episodes use the "
-            "full outer Train cache, so this must remain 0."
-        ),
+        default=0.1,
+        help="Fraction of outer Train reserved for disjoint adaptation validation",
     )
     p.add_argument("--val-episodes", type=int, default=16)
     p.add_argument(
@@ -878,10 +878,8 @@ def main():
         or a.ft_lr <= 0
     ):
         p.error("invalid experiment settings")
-    if a.val_episodes and a.capacity_val_fraction != 0:
-        p.error(
-            "--capacity-val-fraction must be 0: validation episodes use the full outer Train cache"
-        )
+    if a.val_episodes and not a.capacity_val_fraction:
+        p.error("Adaptation validation requires a positive validation fraction")
     if a.smoke_test:
         import tempfile
 
@@ -1012,9 +1010,7 @@ def main():
             a,
             {c: len(manifest["train"].get(str(c), [])) for c in labels},
             {c: int(np.sum(data["labels"] == c)) for c in labels},
-            # Adaptation-validation episodes draw from the complete outer
-            # Train cache; no inner Fit/Validation split is performed.
-            val_fraction=0.0,
+            val_fraction=a.capacity_val_fraction,
         )
 
     model, groups = official_model(a, n, data["meta"]["size_key"], device)
@@ -1038,6 +1034,15 @@ def main():
 
         k_by_class = getattr(a, "k_shot_by_class", None) or a.k_shot
         q_by_class = getattr(a, "q_query_by_class", None) or a.q_query
+        from hypertor.core.baseline_validation import validation_indices
+        chosen = []
+        for c in labels:
+            rows = np.flatnonzero(val["labels"] == c)
+            required = count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
+            _, vi = validation_indices(len(rows), c, a.capacity_val_fraction, a.split_seed if a.split_seed is not None else val["meta"]["split_seed"], required)
+            chosen.extend(rows[vi])
+        val = {k: v[chosen] if isinstance(v, np.ndarray) and v.ndim and len(v) == len(val["labels"]) else v for k, v in val.items()}
+        print("[ADAPTATION VALIDATION COUNTS]", {c: int(np.sum(val["labels"] == c)) for c in labels})
         if any(
             np.sum(val["labels"] == c)
             < count_for_class(k_by_class, c) + count_for_class(q_by_class, c)

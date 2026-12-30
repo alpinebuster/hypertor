@@ -26,7 +26,11 @@ fi
 : "${SHOTS:=5 10 20}"
 : "${SEEDS:=2026}"
 : "${CUDA_VISIBLE_DEVICES:=0}"
-: "${NETMAMBA_PYTHON:=${PYTHON:-python}}"
+: "${NETMAMBA_PYTHON:=${PYENV_ROOT:-$HOME/.pyenv}/versions/netmamba/bin/python}"
+if ! command -v "$NETMAMBA_PYTHON" >/dev/null 2>&1; then
+  echo "NetMamba interpreter not found or not executable: $NETMAMBA_PYTHON; set NETMAMBA_PYTHON or configure pyenv netmamba." >&2
+  exit 1
+fi
 PYTHON="$NETMAMBA_PYTHON" # Preserve the historical variable used below.
 : "${TRAIN_FRACTION:=0.8}"
 : "${VAL_FRACTION:=0.1}"
@@ -119,7 +123,7 @@ case "$RECURSIVE" in
   *) echo "RECURSIVE must be 0 or 1" >&2; exit 2;;
 esac
 include_udp_args+=(--idle-timeout "$IDLE_TIMEOUT" --active-timeout "$ACTIVE_TIMEOUT")
-split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v9"
+split_tag="samples${SAMPLES_PER_LABEL}_train${TRAIN_FRACTION//./p}_split${SPLIT_SEED}_backend${PCAP_BACKEND}_flowdarkflow_idle${IDLE_TIMEOUT//./p}_active${ACTIVE_TIMEOUT}_udp${INCLUDE_UDP}_dedup${PCAP_DEDUPLICATE}_heldout_val_v10_nominal"
 if [[ "$Q_QUERY" != 15 ]]; then split_tag="${split_tag}_q${Q_QUERY}"; fi
 if [[ "$ADAPTIVE_QUERY" == 1 ]]; then split_tag="${split_tag}_adaptivekq${Q_QUERY}_samples${SAMPLES_PER_LABEL}"; fi
 
@@ -142,7 +146,7 @@ for dataset in $DATASETS; do
       data_pcap_dir="$DATA_ROOT/_traces/_raw/darknet-dataset-2020/tor"
       ;;
     cicdarknet)
-      data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/Tor"
+      data_pcap_dir="$DATA_ROOT/_traces/_raw/ISCX-Tor-NonTor-2017/TOR"
       ;;
     *)
       echo "Unsupported dataset: $dataset" >&2

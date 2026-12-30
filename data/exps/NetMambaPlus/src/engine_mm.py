@@ -159,7 +159,6 @@ def train_one_epoch(model: torch.nn.Module, criterion,
 
     process_data = get_data_processors()[args.dataset_type]
     forward_model = get_model_forward_fn()[args.dataset_type]
-    criterion = torch.nn.CrossEntropyLoss(label_smoothing=args.smoothing)
 
     optimizer.zero_grad()
     if log_writer is not None:

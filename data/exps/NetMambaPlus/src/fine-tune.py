@@ -130,6 +130,9 @@ def main(args):
 
         # load pre-trained model
         msg = model.load_state_dict(checkpoint_model, strict=False)
+        missing_encoder = [k for k in msg.missing_keys if not k.startswith("head.")]
+        if missing_encoder:
+            raise ValueError(f"Incomplete pretrained encoder: {missing_encoder}")
         print(msg)
 
         # manually initialize fc layer
@@ -258,4 +261,7 @@ if __name__ == '__main__':
         raise SystemExit("--seq_len must be in [16, 1024]")
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+    if (Path(args.data_path) / "split_manifest.json").is_file():
+        from hypertor.core.experiment_logging import configure_experiment_logging
+        configure_experiment_logging(Path(args.output_dir) / "experiment.log", method="NetMambaPlus-supervised", dataset=str(args.data_path), config=vars(args))
     main(args)

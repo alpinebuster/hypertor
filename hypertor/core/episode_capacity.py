@@ -48,6 +48,18 @@ def split_counts(total, fraction, min_test_flows=0):
     return train, test
 
 
+def validation_counts(count, fraction):
+    """Round the nominal inner split once; never enlarge it to fit episodes."""
+    if not 0 <= fraction < 1:
+        raise ValueError("Validation fraction must be in [0, 1)")
+    if not fraction:
+        return int(count), 0
+    if count < 2:
+        raise ValueError("At least two original Train flows are needed for a validation split")
+    nval = min(count - 1, max(1, round(count * fraction)))
+    return count - nval, nval
+
+
 def _classwise_plan(
     train_counts, test_counts, k, q, train_fraction, val_fraction, fit_required=None
 ):
@@ -62,12 +74,8 @@ def _classwise_plan(
         if raw_label in train_counts:
             count = int(train_counts[raw_label])
             if val_fraction:
-                fit_minimum = (
-                    int(fit_required.get(raw_label, fit_required.get(str(raw_label), 1)))
-                    if isinstance(fit_required, dict)
-                    else (int(fit_required) if fit_required is not None else None)
-                )
-                capacity = count // 2 if fit_minimum is None else count - fit_minimum
+                fit, validation = validation_counts(count, val_fraction)
+                capacity = min(fit, validation)
             else:
                 capacity = count
             limits.append((capacity, "Fit/Validation" if val_fraction else "Fit"))

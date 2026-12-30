@@ -26,6 +26,7 @@ from torch.nn import functional as F
 from few_shot_learning_system import MAMLFewShotClassifier
 
 from hypertor.core import baseline_validation as validation
+from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
 from hypertor.core.baseline_validation import add_validation_flags
 from hypertor.core.episode_capacity import count_for_class
@@ -1104,6 +1105,7 @@ def _eval_episode(model, task, args, device, start):
     return (
         (middle - start) * 1000.0,
         (end - middle) * 1000.0,
+        class_balanced_accuracy(logits, yq).item() * 100.0,
         (logits.argmax(1) == yq).float().mean().item() * 100.0,
     )
 
@@ -1135,11 +1137,12 @@ def evaluate(model, episodes, args, device, reference=False):
         reset_peak(device)
         rows = [one() for _ in range(args.eval_episodes)]
 
-    a, q, acc = map(list, zip(*rows))
+    a, q, acc, micro = map(list, zip(*rows))
     std = statistics.stdev(acc) if len(acc) > 1 else 0.0
 
     return dict(
         accuracy_pct=statistics.mean(acc),
+        micro_accuracy_pct=statistics.mean(micro),
         episode_accuracy_std_pct=std,
         episode_accuracy_ci95_approx_pct=1.96 * std / math.sqrt(len(acc)),
         adaptation_ms=statistics.mean(a),

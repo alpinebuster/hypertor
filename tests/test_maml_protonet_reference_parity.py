@@ -316,9 +316,9 @@ def test_experiment_wrappers_use_reference_batch_norm_and_new_output_tags():
     maml_script = (ROOT / "data/exps/MAML/run_maml_all.sh").read_text()
     protonet_script = (ROOT / "data/exps/ProtoNet/run_protonet_all.sh").read_text()
     assert "--norm batch" in maml_script
-    assert "mamlref_v11_hypertransformer_batch_bn" in maml_script
+    assert "mamlref_v12_hypertransformer_batch_bn" in maml_script
     assert "--norm batch" in protonet_script
-    assert "protonetref_v11_hypertransformer_batch_bn" in protonet_script
+    assert "protonetref_v12_hypertransformer_batch_bn" in protonet_script
 
 def test_protonet_meta_step_uses_easyfsl_sample_mean_cross_entropy():
     torch.manual_seed(7)
@@ -440,7 +440,8 @@ def test_protonet_evaluation_accuracy_is_sample_weighted_like_easyfsl():
         LogitModel(), lambda: next(episodes), args, torch.device("cpu")
     )
     # First task: 4/5 correct; second task: 2/2 correct => 6/7 overall.
-    assert abs(result["accuracy_pct"] - (600.0 / 7.0)) < 1e-6
+    assert abs(result["micro_accuracy_pct"] - (600.0 / 7.0)) < 1e-6
+    assert abs(result["accuracy_pct"] - 93.75) < 1e-5
     assert abs(result["episode_accuracy_mean_pct"] - 90.0) < 1e-5
 
 
@@ -473,5 +474,6 @@ def test_maml_evaluation_accuracy_is_sample_weighted_like_reference():
     result = maml_tor.evaluate(
         nn.Identity(), lambda: next(episodes), args, torch.device("cpu")
     )
-    assert abs(result["accuracy_pct"] - (600.0 / 7.0)) < 1e-6
+    assert abs(result["micro_accuracy_pct"] - (600.0 / 7.0)) < 1e-6
+    assert abs(result["accuracy_pct"] - 93.75) < 1e-5
     assert abs(result["episode_accuracy_mean_pct"] - 90.0) < 1e-5

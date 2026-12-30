@@ -25,6 +25,7 @@ from scipy.stats import kurtosis
 
 from utils.model_loading import load_model
 
+from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.episode_capacity import (
     apply_adaptive_query,
     count_for_class,
@@ -227,7 +228,7 @@ def load_pool(args, augment):
         drop_seq_len=args.drop_seq_len,
         seed=None,
     )
-    min_test_flows = required_test_flows(
+    min_test_flows = 1 if getattr(args, "supervised", False) else required_test_flows(
         args.k_shot,
         args.q_query,
         adaptive_k=getattr(args, "adaptive_query", False),
@@ -811,26 +812,21 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
         )
         if device.type == "cuda":
             source_peak = max(source_peak, peak(device))
-        candidate = source_snapshot(model, labels)
-        candidate = dict(
-            candidate,
-            features={k: v.to(device) for k, v in candidate["features"].items()},
-            prototype_vectors=candidate["prototype_vectors"].to(device),
-            last_layer={
-                k: v.to(device) for k, v in candidate["last_layer"].items()
-            },
-        )
-        with torch.random.fork_rng(devices=devices):
-            score = float(
-                np.mean(
-                    [
-                        row["accuracy_pct"]
-                        for row in evaluate(
-                            opts, candidate, val, val_labels, n_way, device
-                        )
-                    ]
-                )
+        if getattr(args, "supervised", False):
+            score = direct_metrics(model, val, val_labels, device, args.source_batch_size)["accuracy_pct"]
+        else:
+            candidate = source_snapshot(model, labels)
+            candidate = dict(
+                candidate,
+                features={k: v.to(device) for k, v in candidate["features"].items()},
+                prototype_vectors=candidate["prototype_vectors"].to(device),
+                last_layer={k: v.to(device) for k, v in candidate["last_layer"].items()},
             )
+            with torch.random.fork_rng(devices=devices):
+                score = float(np.mean([
+                    row["accuracy_pct"]
+                    for row in evaluate(opts, candidate, val, val_labels, n_way, device)
+                ]))
         if not np.isfinite(score):
             raise FloatingPointError("Non-finite LEXNet validation accuracy")
         if device.type == "cuda":
@@ -874,6 +870,8 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
         if phase == "joint":
             scheduler.step()
 
+        if getattr(args, "supervised", False):
+            validate(epoch, phase)
         pushed = False
         grew = False
         if is_source_push_epoch(epoch, args):
@@ -914,6 +912,8 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
                         phase=f"push-head-{head_epoch}",
                     )
                     head_epochs += 1
+                    if getattr(args, "supervised", False):
+                        validate(epoch, f"push-head-{head_epoch}")
 
         if epoch == 1 or epoch % args.log_every == 0 or epoch == args.source_epochs:
             print(
@@ -922,7 +922,7 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
                 flush=True,
             )
 
-        if val is not None and (
+        if val is not None and not getattr(args, "supervised", False) and (
             epoch == 1
             or epoch % args.val_every == 0
             or epoch == args.source_epochs
@@ -983,6 +983,58 @@ def source_train(args, data, labels, device, val=None, val_labels=None, n_way=No
     }
 
     return state, stats
+
+
+def direct_metrics(model, data, labels, device, batch_size):
+    from sklearn.metrics import accuracy_score, balanced_accuracy_score, classification_report, confusion_matrix
+    x, _, y = source_arrays(data, labels)
+    was_training = model.training
+    model.eval()
+    pred = []
+    with torch.no_grad():
+        for start in range(0, len(y), batch_size):
+            logits, _ = model(tensor(x[start:start + batch_size], device))
+            pred.extend(logits.argmax(dim=1).cpu().tolist())
+    model.train(was_training)
+    ids = list(range(len(labels)))
+    return {"accuracy_pct": float(100 * accuracy_score(y, pred)),
+            "balanced_accuracy_pct": float(100 * balanced_accuracy_score(y, pred)),
+            "global_labels": list(labels),
+            "confusion_matrix": confusion_matrix(y, pred, labels=ids).tolist(),
+            "classification_report": classification_report(y, pred, labels=ids,
+                target_names=[str(c) for c in labels], output_dict=True, zero_division=0)}
+
+
+def supervised_run(args, outer_train, raw_test, labels, split_stats):
+    fit_raw, val_raw = {}, {}
+    for label in labels:
+        b, a = outer_train[label]
+        fi, vi = validation_indices(len(b), label, args.val_fraction, args.split_seed, 1, fit_required=1)
+        fit_raw[label] = (b[fi], a[fi])
+        val_raw[label] = (b[vi], a[vi])
+        split_stats[str(label)].update(fit_flows=len(fi), validation_flows=len(vi))
+    print("[SUPERVISED SPLIT] " + json.dumps(split_stats, sort_keys=True))
+    if args.prepare_only:
+        return
+    scalers = fit_scalers(fit_raw, labels)
+    fit, val, test = (normalized_pool(pool, scalers) for pool in (fit_raw, val_raw, raw_test))
+    device = torch.device(args.device)
+    state, stats = source_train(args, fit, labels, device, val, labels, len(labels))
+    model = build_model(len(labels), state["prototype_owners"], device)
+    model.features.load_state_dict(state["features"])
+    with torch.no_grad():
+        model.prototype_vectors.copy_(state["prototype_vectors"])
+    model.last_layer.load_state_dict(state["last_layer"])
+    result = {"protocol": "full_supervised_validation_selected", "split": split_stats,
+              "training": stats, "test": direct_metrics(model, test, labels, device, args.source_batch_size),
+              "config": vars(args)}
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    torch.save({"source_model": state, "global_labels": labels,
+                "scalers": [{"scale": sc.scale_.tolist(), "offset": sc.min_.tolist()} for sc in scalers]},
+               out / "checkpoint-best.pt")
+    (out / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False))
+    print(json.dumps(result, indent=2, allow_nan=False))
 
 
 def initialize_target_from_source(args, source_state, chosen_labels, n, device):
@@ -1215,11 +1267,13 @@ def evaluate(args, state, data, labels, n, device):
         sync(device)
         qt = (time.perf_counter() - start) * 1000
         qm = peak(device)
-        acc = float((logits.argmax(1) == yq).float().mean()) * 100
+        micro_acc = float((logits.argmax(1) == yq).float().mean()) * 100
+        acc = float(class_balanced_accuracy(logits, yq)) * 100
         row = dict(
             episode=i,
             global_classes=" ".join(map(str, chosen_labels)),
             accuracy_pct=acc,
+            micro_accuracy_pct=micro_acc,
             adaptation_ms=ad,
             query_ms_per_episode=qt,
             adaptation_peak_memory_gb=am,
@@ -1368,6 +1422,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
         source_prototype_transfer=args.source_prototype_transfer,
         source_prototypes_transferred_mean=avg("source_prototypes_transferred"),
         accuracy_pct=float(acc.mean()),
+        micro_accuracy_pct=avg("micro_accuracy_pct"),
         episode_accuracy_std_pct=std,
         accuracy_ci95_halfwidth_pct=1.96 * std / math.sqrt(len(acc)),
         adaptation_ms=avg("adaptation_ms"),
@@ -1486,6 +1541,7 @@ def parser():
     p.add_argument("--smoke-test", action="store_true")
     p.add_argument("--reference-smoke-test", action="store_true")
     p.add_argument("--prepare-only", action="store_true")
+    p.add_argument("--supervised", action="store_true", help="Full labeled Train; direct validation and Test, no episodic adaptation")
     for k, v in dict(
         n_way=0,
         k_shot=10,
@@ -1743,9 +1799,9 @@ def main():
         raise ValueError(
             f"--packet-limit must be between --seqlen ({T}) and {MAX_SEQLEN}"
         )
-    if not MIN_SEQLEN <= args.drop_seq_len <= T:
+    if not 1 <= args.drop_seq_len <= T:
         raise ValueError(
-            f"--drop-seq-len/--min-flow-packets must be between {MIN_SEQLEN} and --seqlen ({T})"
+            f"--drop-seq-len/--min-flow-packets must be between 1 and --seqlen ({T})"
         )
     sys.path.insert(0, str(Path(args.lexnet_root).resolve()))
     if args.hypertor_root:
@@ -1770,7 +1826,7 @@ def main():
         0 <= args.aug_probability <= 1
         and args.aug_variants >= 1
         and args.packet_limit >= T
-        and MIN_SEQLEN <= args.drop_seq_len <= T
+        and 1 <= args.drop_seq_len <= T
         and args.prototypes >= 1
         and args.max_prototypes >= 0
         and (args.max_prototypes == 0 or args.prototypes <= args.max_prototypes)
@@ -1810,7 +1866,7 @@ def main():
     ):
         raise ValueError("Invalid training/evaluation counts")
 
-    min_test_flows = required_test_flows(
+    min_test_flows = 1 if getattr(args, "supervised", False) else required_test_flows(
         args.k_shot,
         args.q_query,
         adaptive_k=getattr(args, "adaptive_query", False),
@@ -1831,12 +1887,16 @@ def main():
             "N-way must be at least 2 and no larger than both source and target class counts"
         )
 
+    if args.supervised:
+        if args.tcp_aug or train_labels != test_labels or not args.val_fraction:
+            raise ValueError("Native supervised mode requires clean data, identical class sets and a nonempty validation split")
+        return supervised_run(args, raw_train, raw_test, train_labels, split_stats)
+
     apply_adaptive_query(
         args,
         {k: len(raw_train[k][0]) for k in split_labels},
         {k: len(raw_test[k][0]) for k in test_labels},
         val_fraction=args.val_fraction,
-        fit_required=1,
     )
     k_by_class = args.k_shot_by_class or args.k_shot
     q_by_class = args.q_query_by_class or args.q_query
@@ -1862,7 +1922,6 @@ def main():
             args.val_fraction,
             args.split_seed,
             count_for_class(k_by_class, k) + count_for_class(q_by_class, k),
-            fit_required=1,
         )
         fit_raw[k] = (b[fi], a[fi])
         val_raw[k] = (b[vi], np.empty((len(vi), 0, T), dtype=np.float32))

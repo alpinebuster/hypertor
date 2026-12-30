@@ -71,7 +71,7 @@ def test_adaptive_episode_reduces_q_then_k_per_class_only_when_needed():
     )
     apply_adaptive_query(
         args,
-        {0: 80, 2: 30, 3: 80},
+        {0: 80, 2: 30, 3: 160},
         {0: 20, 2: 8, 3: 40},
         val_fraction=0.25,
     )
@@ -89,7 +89,7 @@ def test_adaptive_episode_reduces_q_then_k_per_class_only_when_needed():
 
     # Re-applying the planner must not overwrite the original request metadata.
     apply_adaptive_query(
-        args, {0: 80, 2: 30, 3: 80}, {0: 20, 2: 8, 3: 40}, val_fraction=0.25
+        args, {0: 80, 2: 30, 3: 160}, {0: 20, 2: 8, 3: 40}, val_fraction=0.25
     )
     assert args.episode_plan["requested_k_shot"] == 20
     assert args.episode_plan["requested_q_query"] == 15
@@ -271,7 +271,7 @@ def test_dry_run_gpu_pool_distribution(tmp_path, monkeypatch, auto):
     assert baseline_example["gpu"] == devices[1]
     assert baseline_example["run_dir"].endswith(
         "sc/5shot/no_aug/samples0_train0p8_split2026_backenddarkflow_flowdarkflow_"
-        "idle30p0_active120_udp0_dedup1_clean_support_query_val_mamlref_v11_hypertransformer_batch_bn_task32_steps10000_wd0_"
+        "idle30p0_active120_udp0_dedup1_clean_support_query_val_mamlref_v12_hypertransformer_batch_bn_task32_steps10000_wd0_"
         "seqlen32_packet256_adaptivekq15_samples0/seed2026"
     )
     plus = [row for row in matrix["records"] if row["model"] == "NetMambaPlus"]
@@ -436,9 +436,9 @@ def test_experiment_pcap_backend_forwarded_and_isolated():
         assert env["PCAP_BACKEND"] == "darkflow"
         if model in {"NetMamba", "NetMambaPlus"}:
             assert env["BYTE_BACKEND"] == "darkflow"
-        expected = ("120.0", "3600") if model == "LEXNet" else ("45.0", "240")
+        expected = ("45.0", "240")
         assert (env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == expected
-        assert env["MIN_FLOW_PACKETS"] == ("16" if model == "LEXNet" else "8")
+        assert env["MIN_FLOW_PACKETS"] == "8"
         assert "_backenddarkflow_flowdarkflow_" in launcher.comparison_split_tag(args, model)
 
 
@@ -706,7 +706,7 @@ def test_fewshot_python_environments_are_split_between_poetry_and_pyenv():
     assert envs["NetMambaPlus"]["NETMAMBAPLUS_PYTHON"].endswith(
         "/versions/netmambaplus/bin/python"
     )
-    assert envs["NetMambaPlus"]["NETMAMBA_PYTHON"] == envs["NetMambaPlus"]["NETMAMBAPLUS_PYTHON"]
+    assert "NETMAMBA_PYTHON" not in envs["NetMambaPlus"]
 
 
 def test_gpu_allocation_is_global_round_robin():
@@ -846,10 +846,12 @@ def test_native_hypertor_plans_per_class_from_realistic_flow_counts():
 
 def test_adaptive_kq_uses_full_train_pool_when_no_inner_validation_split():
     full = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.0, adapt_k=True)
-    reserved = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.1, adapt_k=True)
+    with pytest.raises(ValueError, match="capacity=1"):
+        plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.1, adapt_k=True)
+    reserved = plan_from_split_counts({0: 10}, {0: 20}, 5, 10, 0.5, 0.2, adapt_k=True)
     assert full["k_shot_by_class"] == {"0": 5}
     assert full["q_query_by_class"] == {"0": 5}
-    assert reserved["k_shot_by_class"] == {"0": 4}
+    assert reserved["k_shot_by_class"] == {"0": 1}
     assert reserved["q_query_by_class"] == {"0": 1}
 
 
@@ -897,12 +899,12 @@ def test_tcpaug_only_does_not_launch_baselines_or_sc_runs():
 def test_comparison_split_tags_match_method_launcher_layouts():
     args = launcher.parser().parse_args(["--tables", "main", "--datasets", "sc"])
     expected_suffixes = {
-        "MAML": "clean_support_query_val_mamlref_v11_hypertransformer_batch_bn_task32_steps10000_wd0_seqlen32_packet256_adaptivekq15_samples0",
-        "ProtoNet": "clean_support_query_val_protonetref_v11_hypertransformer_batch_bn_e200_ep500_task1_lr0p01_wd0p0005_mom0p9_ms120_160_g0p1_seqlen32_packet256_adaptivekq15_samples0",
-        "MetaRockETC": "clean_support_query_val_v8_seqlen32_packet256_adaptivekq15_samples0",
-        "LEXNet": "clean_support_query_val_v8_epoch_source_adaptivekq15_samples0",
-        "NetMamba": "heldout_val_v9_adaptivekq15_samples0",
-        "NetMambaPlus": "sizesigned_sizes_debiaszero_ip_port_seqdarkflow_v5_flow_disjoint_support_query_val_v9_bibyte10x160_seqlen32_packet256_adaptivekq15_samples0",
+        "MAML": "clean_support_query_val_mamlref_v12_hypertransformer_batch_bn_task32_steps10000_wd0_seqlen32_packet256_adaptivekq15_samples0",
+        "ProtoNet": "clean_support_query_val_protonetref_v12_hypertransformer_batch_bn_e200_ep500_task1_lr0p01_wd0p0005_mom0p9_ms120_160_g0p1_seqlen32_packet256_adaptivekq15_samples0",
+        "MetaRockETC": "clean_support_query_val_v9_seqlen32_packet256_adaptivekq15_samples0",
+        "LEXNet": "clean_support_query_val_v9_nominal_epoch_source_adaptivekq15_samples0",
+        "NetMamba": "heldout_val_v10_nominal_adaptivekq15_samples0",
+        "NetMambaPlus": "sizesigned_sizes_debiaszero_ip_port_seqdarkflow_v5_flow_disjoint_support_query_val_v10_nominal_bibyte10x160_seqlen32_packet256_adaptivekq15_samples0",
     }
     for model, suffix in expected_suffixes.items():
         assert launcher.comparison_split_tag(args, model).endswith(suffix)
@@ -971,15 +973,15 @@ def test_comparison_launchers_default_to_tcp_and_deduplicate():
         assert ': "${PCAP_DEDUPLICATE:=1}"' in source
 
 
-def test_min_flow_packets_is_one_shared_setting_with_lexnet_floor():
+def test_min_flow_packets_is_one_shared_setting():
     args = launcher.parser().parse_args(["--datasets", "sc"])
     args.min_flow_packets = 5
     args.min_flow_packets_explicit = False
     assert launcher.effective_min_flow_packets(args, "MAML") == 5
     assert launcher.effective_min_flow_packets(args, "NetMamba") == 5
-    assert launcher.effective_min_flow_packets(args, "LEXNet") == 16
+    assert launcher.effective_min_flow_packets(args, "LEXNet") == 5
 
     args.min_flow_packets = 8
     args.min_flow_packets_explicit = True
     assert launcher.effective_min_flow_packets(args, "MAML") == 8
-    assert launcher.effective_min_flow_packets(args, "LEXNet") == 16
+    assert launcher.effective_min_flow_packets(args, "LEXNet") == 8

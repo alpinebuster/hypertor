@@ -131,15 +131,23 @@ class ExperimentClassSelectionTests(unittest.TestCase):
             ],
         )
 
-    def test_cicdarknet_and_tcub_use_their_documented_pcap_roots(self):
-        self.assertEqual(
-            run_experiments.DATA_PATHS["cicdarknet"],
-            "ISCX-Tor-NonTor-2017/Tor",
-        )
-        self.assertEqual(
-            run_experiments.DATA_PATHS["tcub"],
-            "darknet-dataset-2020/tor",
-        )
+    def test_all_datasets_use_their_documented_pcap_roots(self):
+        expected = {
+            "cicdarknet": "ISCX-Tor-NonTor-2017/TOR",
+            "tcub": "darknet-dataset-2020/tor",
+            "safesurf2025": "SafeSurf-Darknet-2025/Tor",
+            "sc": "SC/TOR",
+        }
+        self.assertEqual(run_experiments.DATA_PATHS, expected)
+        args = run_experiments.parser().parse_args(["--dry-run"])
+        for dataset, relative_path in expected.items():
+            with self.subTest(dataset=dataset):
+                run = run_experiments.Run(dataset, 5, 32)
+                pcap, *_ = run_experiments.path_for(args, {}, run)
+                self.assertEqual(pcap, (ROOT / "data/_traces/_raw" / relative_path).resolve())
+                custom_path = ROOT / "custom-pcaps" / dataset
+                pcap, *_ = run_experiments.path_for(args, {dataset: {"pcap": str(custom_path)}}, run)
+                self.assertEqual(pcap, custom_path.resolve())
         for relative in (
             "data/exps/LEXNet/run_lexnet_all.sh",
             "data/exps/MAML/run_maml_all.sh",
@@ -149,10 +157,10 @@ class ExperimentClassSelectionTests(unittest.TestCase):
             "data/exps/NetMambaPlus/run_netmambaplus_all.sh",
         ):
             source = (ROOT / relative).read_text(encoding="utf-8")
-            self.assertIn("tcub)", source)
-            self.assertIn("darknet-dataset-2020/tor", source)
-            self.assertIn("cicdarknet)", source)
-            self.assertIn("ISCX-Tor-NonTor-2017/Tor", source)
+            for dataset, relative_path in expected.items():
+                with self.subTest(launcher=relative, dataset=dataset):
+                    self.assertIn(f"{dataset})", source)
+                    self.assertIn(f'$DATA_ROOT/_traces/_raw/{relative_path}"', source)
 
 
 if __name__ == "__main__":

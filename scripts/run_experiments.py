@@ -31,7 +31,7 @@ TABLES = (
     "auxiliary",
 )
 DATA_PATHS = {
-    "cicdarknet": "ISCX-Tor-NonTor-2017/Tor",
+    "cicdarknet": "ISCX-Tor-NonTor-2017/TOR",
     "tcub": "darknet-dataset-2020/tor",
     "safesurf2025": "SafeSurf-Darknet-2025/Tor",
     "sc": "SC/TOR",
@@ -497,7 +497,7 @@ def comparison_commands(args, cfg):
                     flags += [
                         "--val-episodes",
                         str(args.val_episodes if args.val_fraction else 0),
-                        "--capacity-val-fraction", "0.0",
+                        "--capacity-val-fraction", str(args.val_fraction),
                     ]
                     if model == "NetMambaPlus":
                         netmambaplus_python = pyenv_python("netmambaplus")
@@ -508,7 +508,6 @@ def comparison_commands(args, cfg):
                             PYTHON=hypertor_python,
                             HYPERTOR_PYTHON=hypertor_python,
                             NETMAMBAPLUS_PYTHON=netmambaplus_python,
-                            NETMAMBA_PYTHON=netmambaplus_python,  # legacy alias
                             SEQLEN=str(args.seq_len),
                             PACKET_LIMIT=str(effective_packet_limit(args)),
                         )
@@ -533,8 +532,6 @@ def comparison_commands(args, cfg):
                     if model == "LEXNet":
                         env["LEXNET_ROOT"] = str(model_root)
                         env["SEQLEN"] = str(effective_lexnet_seqlen(args))
-                        env["IDLE_TIMEOUT"] = str(args.lexnet_idle_timeout)
-                        env["ACTIVE_TIMEOUT"] = str(args.lexnet_active_timeout)
                         env["PACKET_LIMIT"] = str(
                             args.lexnet_packet_limit or effective_lexnet_seqlen(args)
                         )
@@ -637,10 +634,8 @@ def effective_packet_limit(args):
 
 
 def effective_min_flow_packets(args, model=None):
-    """Resolve the one shared minimum-flow setting, enforcing LEXNet's 16 floor."""
+    """Resolve the shared eligibility threshold, independent of input padding."""
     requested = int(getattr(args, "min_flow_packets", 5))
-    if model is not None and str(model).lower() == "lexnet":
-        requested = max(requested, int(getattr(args, "lexnet_min_flow_packets", 16)))
     return requested
 
 
@@ -658,8 +653,8 @@ def _launcher_setting(name, default):
 def comparison_split_tag(args, model):
     """Reconstruct the exact split tag emitted by each comparison launcher."""
     train = _tag_decimal(args.train_fraction)
-    idle_timeout = args.lexnet_idle_timeout if model == "LEXNet" else args.idle_timeout
-    active_timeout = args.lexnet_active_timeout if model == "LEXNet" else args.active_timeout
+    idle_timeout = args.idle_timeout
+    active_timeout = args.active_timeout
     idle = _tag_decimal(idle_timeout)
     backend = "darkflow" if model == "NetMamba" else args.pcap_backend
     if model == "MetaRockETC":
@@ -683,7 +678,7 @@ def comparison_split_tag(args, model):
 
     if model == "MAML":
         suffix = (
-            "clean_support_query_val_mamlref_v11_hypertransformer_batch_bn"
+            "clean_support_query_val_mamlref_v12_hypertransformer_batch_bn"
             f"_task{_launcher_setting('TASK_NUM', 32)}"
             f"_steps{_launcher_setting('TRAIN_STEPS', 10000)}"
             f"_wd{_tag_decimal(_launcher_setting('WEIGHT_DECAY', 0))}"
@@ -692,7 +687,7 @@ def comparison_split_tag(args, model):
     elif model == "ProtoNet":
         milestones = _launcher_setting("SCHEDULER_MILESTONES", "120 160").replace(" ", "_")
         suffix = (
-            "clean_support_query_val_protonetref_v11_hypertransformer_batch_bn"
+            "clean_support_query_val_protonetref_v12_hypertransformer_batch_bn"
             f"_e{_launcher_setting('EPOCHS', 200)}"
             f"_ep{_launcher_setting('EPISODES_PER_EPOCH', 500)}"
             f"_task{_launcher_setting('TASK_NUM', 1)}"
@@ -704,17 +699,17 @@ def comparison_split_tag(args, model):
             f"_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
         )
     elif model == "MetaRockETC":
-        suffix = f"clean_support_query_val_v8_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
+        suffix = f"clean_support_query_val_v9_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
     elif model == "LEXNet":
-        suffix = "clean_support_query_val_v8_epoch_source"
+        suffix = "clean_support_query_val_v9_nominal_epoch_source"
     elif model == "NetMamba":
-        suffix = "heldout_val_v9"
+        suffix = "heldout_val_v10_nominal"
     elif model == "NetMambaPlus":
         sequence_tag = "seqdarkflow_v5_" if args.pcap_backend == "darkflow" else ""
         suffix = (
             f"size{_launcher_setting('SIZE_KEY', 'signed_sizes')}"
             f"_debias{_launcher_setting('DEBIAS', 'zero_ip_port')}_"
-            f"{sequence_tag}flow_disjoint_support_query_val_v9_bibyte10x160"
+            f"{sequence_tag}flow_disjoint_support_query_val_v10_nominal_bibyte10x160"
             f"_seqlen{args.seq_len}_packet{effective_packet_limit(args)}"
         )
     else:
@@ -2219,13 +2214,12 @@ def parser():
         type=int,
         default=5,
         help=(
-            "Minimum packets per flow for the shared baselines; LEXNet applies "
-            "its separate minimum of at least 16 using this same setting."
+            "Minimum real packets per original flow, shared by all baselines."
         ),
     )
     p.add_argument(
-        "--lexnet-min-flow-packets", type=int, default=16,
-        help="Minimum real packets per LEXNet flow (16..--lexnet-seqlen)",
+        "--lexnet-min-flow-packets", type=int, default=None,
+        help="Deprecated: use --min-flow-packets (shared by all methods)",
     )
     p.add_argument(
         "--lexnet-seqlen", "--lexnet-seq-len", dest="lexnet_seqlen", type=int, default=None,
@@ -2277,8 +2271,8 @@ def parser():
     p.add_argument("--pcap-deduplicate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--idle-timeout", type=float, default=30.0)
     p.add_argument("--active-timeout", type=int, default=120)
-    p.add_argument("--lexnet-idle-timeout", type=float, default=120.0)
-    p.add_argument("--lexnet-active-timeout", type=int, default=3600)
+    p.add_argument("--lexnet-idle-timeout", type=float, default=None, help="Deprecated: use --idle-timeout")
+    p.add_argument("--lexnet-active-timeout", type=int, default=None, help="Deprecated: use --active-timeout")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--collect-only", action="store_true")
@@ -2335,7 +2329,7 @@ def main():
         or not 16 <= args.seq_len <= 1024
         or not 2 <= effective_min_flow_packets(args) <= args.seq_len
         or not args.seq_len <= args.packet_limit <= 1024
-        or not 16 <= effective_min_flow_packets(args, "LEXNet") <= effective_lexnet_seqlen(args)
+        or not 2 <= effective_min_flow_packets(args, "LEXNet") <= effective_lexnet_seqlen(args)
         or not 16 <= effective_lexnet_seqlen(args) <= 1024
         or not effective_lexnet_seqlen(args) <= (args.lexnet_packet_limit or effective_lexnet_seqlen(args)) <= 1024
         or (args.n_way is not None and args.n_way < 2)
@@ -2350,6 +2344,11 @@ def main():
         or len(set(args.comparison_models)) != len(args.comparison_models)
     ):
         p.error("Invalid experiment sizes or train fraction")
+    for old, shared in ((args.lexnet_min_flow_packets, args.min_flow_packets),
+                        (args.lexnet_idle_timeout, args.idle_timeout),
+                        (args.lexnet_active_timeout, args.active_timeout)):
+        if old is not None and old != shared:
+            p.error("LEXNet must use shared eligibility and flow timeout settings; remove conflicting --lexnet-* options")
     if min(args.seeds) < 0 or len(set(args.seeds)) != len(args.seeds):
         p.error("Seeds must be unique and nonnegative")
     for name in ("data_root", "cache_root", "result_root"):

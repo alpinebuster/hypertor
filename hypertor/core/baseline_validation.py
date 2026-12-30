@@ -105,6 +105,9 @@ def partition_training(data, groups, labels, fraction, seed, required):
     for label in labels:
         ids = np.asarray(groups[label]).astype(str)
         unique, first = np.unique(ids, return_index=True)
+        # Preserve capture-path/ordinal order from _select_flows, not raw-cache hash order.
+        order = np.argsort(first)
+        unique, first = unique[order], first[order]
         count = len(unique)
         class_required = _class_value(required, label)
         if fraction:
@@ -279,14 +282,15 @@ def validation_indices(count, label, fraction, seed, required, fit_required=None
     )
     if not fraction:
         return np.arange(count), np.empty(0, dtype=int)
-    if count < required + fit_required:
+    from hypertor.core.episode_capacity import validation_counts
+    nfit, nval = validation_counts(count, fraction)
+    if nfit < fit_required or nval < required:
         raise ValueError(
-            f"class {label}: {count} Train flows; fit and validation need "
+            f"class {label}: nominal split Fit={nfit}/Validation={nval}; fit and validation need "
             f"{fit_required} and {required} flows respectively. "
             "Reduce this class's K/Q, collect more eligible original flows, "
             "or choose a feasible split; never duplicate flows across partitions."
         )
-    nval = min(count - fit_required, max(required, round(count * fraction)))
     rng = np.random.default_rng(np.random.SeedSequence([seed, int(label), 7919]))
     chosen = rng.choice(count, nval, replace=False)
     mask = np.ones(count, dtype=bool)

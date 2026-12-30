@@ -795,10 +795,11 @@ def evaluate(net, episodes, args, device):
     # Match the reference test loop: concatenate Query predictions and compute
     # one sample-weighted accuracy. Keep episode/class-balanced summaries too.
     avg = 100.0 * sum(correct_counts) / sum(query_counts)
-    std = statistics.stdev(accs) if len(accs) > 1 else 0.0
+    std = statistics.stdev(class_balanced_accs) if len(class_balanced_accs) > 1 else 0.0
 
     return dict(
-        accuracy_pct=avg,
+        accuracy_pct=statistics.mean(class_balanced_accs),
+        micro_accuracy_pct=avg,
         episode_accuracy_mean_pct=statistics.mean(accs),
         class_balanced_accuracy_pct=statistics.mean(class_balanced_accs),
         episode_accuracy_std_pct=std,

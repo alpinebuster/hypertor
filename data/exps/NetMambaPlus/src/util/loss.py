@@ -18,8 +18,8 @@ class LDAMLoss(torch.nn.Module):
         self.label_smoothing = label_smoothing
 
     def forward(self, x, target):
-        index = torch.zeros_like(x, dtype=torch.uint8)
-        index.scatter_(1, target.data.view(-1, 1), 1)
+        index = torch.zeros_like(x, dtype=torch.bool)
+        index.scatter_(1, target.view(-1, 1), True)
         
         index_float = index.to(x.device).float()
         batch_m = torch.matmul(self.m_list[None, :], index_float.transpose(0,1))

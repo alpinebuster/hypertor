@@ -29,6 +29,7 @@ from torch import nn
 import torch.nn.functional as F
 
 
+from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.episode_capacity import count_for_class
 from hypertor.core.baseline_validation import select_adaptation_steps
 from hypertor.core.episode_capacity import apply_adaptive_query
@@ -400,17 +401,18 @@ def prepare_data(args, netmamba_root=None):
         selected = {c: selected[c] for c in requested_labels}
     if len(selected) < 2:
         raise ValueError(f"Fewer than two eligible classes: {selection_stats}")
-    minimum = required_test_flows(args.k_shot, args.q_query, args.adaptive_query)
+    minimum = 1 if getattr(args, "supervised", False) else required_test_flows(args.k_shot, args.q_query, args.adaptive_query)
     train_outer, test_selected, split_stats = pc.split_flow_references(
         selected, args.train_fraction, args.split_seed, minimum
     )
     outer_train_counts = {int(c): len(refs) for c, refs in train_outer.items()}
     test_counts = {int(c): len(refs) for c, refs in test_selected.items()}
-    # evaluate() uses the entire outer Train pool for validation episodes.
-    apply_adaptive_query(args, outer_train_counts, test_counts, val_fraction=0)
+    # Raw cache stores the outer Train; evaluation reserves a clean inner subset.
+    if not getattr(args, "supervised", False):
+        apply_adaptive_query(args, outer_train_counts, test_counts, val_fraction=args.capacity_val_fraction)
     fit_selected = train_outer
     val_selected = {c: [] for c in train_outer}
-    required_by_class = {
+    required_by_class = {} if getattr(args, "supervised", False) else {
         int(c): count_for_class(getattr(args, "k_shot_by_class", None) or args.k_shot, c)
         + count_for_class(getattr(args, "q_query_by_class", None) or args.q_query, c)
         for c in train_outer
@@ -441,7 +443,7 @@ def prepare_data(args, netmamba_root=None):
         },
         "split": {
             "train_fraction": float(args.train_fraction),
-            "val_fraction": 0.0,
+            "val_fraction": float(args.capacity_val_fraction),
             "split_seed": int(args.split_seed),
             "required_by_class": required_by_class,
             "minimum_test_flows": int(minimum),
@@ -533,7 +535,7 @@ def prepare_data(args, netmamba_root=None):
         "split_stats": split_stats,
         "eligible_flow_counts": selection_stats,
         "train_fraction": float(args.train_fraction),
-        "val_fraction": 0.0,
+        "val_fraction": float(args.capacity_val_fraction),
         "split_seed": int(args.split_seed),
         "minimum_test_flows": int(minimum),
         "outer_train_flow_counts": outer_train_counts,
@@ -737,7 +739,7 @@ def run_episode(model, source, episode, args, device, group_fn):
     if not torch.isfinite(logits).all():
         raise FloatingPointError("Non-finite query logits; check LR/checkpoint/CUDA")
     predictions = logits.argmax(1)
-    accuracy = (predictions == yq).float().mean().item() * 100
+    accuracy = class_balanced_accuracy(predictions, yq).item() * 100
 
     # Store an episode-local confusion matrix. evaluate() maps it back to the
     # sparse global class IDs so the aggregate diagnostics remain interpretable.
@@ -750,7 +752,7 @@ def run_episode(model, source, episode, args, device, group_fn):
         support_pred = torch.cat(
             [model(x) for x in xs.split(args.query_batch_size or len(xs))]
         ).argmax(1)
-    support_acc = 100 * (support_pred == ys).float().mean().item()
+    support_acc = 100 * class_balanced_accuracy(support_pred, ys).item()
     return (
         accuracy,
         adapt_ms,
@@ -869,6 +871,7 @@ def summary(
         gpu_hours_scope=args.gpu_hours_scope,
         adaptation_gpu_hours=ft_gpu_h,
         accuracy_pct=float(arr[:, 0].mean()),
+        micro_accuracy_pct=float(100 * np.trace(confusion) / confusion.sum()),
         support_accuracy_pct=float(np.mean([r[7] for r in records]))
         if len(records[0]) > 7
         else None,
@@ -1005,6 +1008,14 @@ def evaluate(
             split_info, episode_protocol="heldout_support_query_flow_disjoint"
         )
         if args.val_episodes:
+            from hypertor.core.baseline_validation import validation_indices
+            validation_data = {}
+            for c in labels:
+                required = count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
+                _, vi = validation_indices(len(train_data[c]), c, args.capacity_val_fraction, args.split_seed, required)
+                validation_data[c] = train_data[c][vi]
+            split_info["adaptation_validation_flow_counts"] = {c: len(v) for c, v in validation_data.items()}
+            train_data = validation_data
             if any(
                 len(train_data[c])
                 < count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
@@ -1243,11 +1254,8 @@ def parser():
     p.add_argument(
         "--capacity-val-fraction",
         type=float,
-        default=0.0,
-        help=(
-            "Deprecated compatibility flag. Validation episodes use the full outer "
-            "Train pool, so this must remain 0."
-        ),
+        default=0.1,
+        help="Fraction of outer Train reserved for disjoint adaptation validation",
     )
     p.add_argument(
         "--val-episodes",
@@ -1344,10 +1352,8 @@ def main():
         raise ValueError("Invalid preprocessing, split or optimizer configuration")
     if not 0 <= args.capacity_val_fraction < 1:
         raise ValueError("--capacity-val-fraction must be in [0, 1)")
-    if args.val_episodes and args.capacity_val_fraction != 0:
-        raise ValueError(
-            "--capacity-val-fraction must be 0: validation episodes use the full outer Train pool"
-        )
+    if args.val_episodes and not args.capacity_val_fraction:
+        raise ValueError("Adaptation validation requires a positive validation fraction")
 
     netmamba_root = setup_upstream(args.netmamba_root)
     if not args.cuda_smoke_test:
@@ -1358,7 +1364,7 @@ def main():
             sys.path.insert(0, str(hypertor_root))
 
     if args.checkpoint is None:
-        args.checkpoint = str(netmamba_root / "checkpoints" / "pre-train.pth")
+        args.checkpoint = str(netmamba_root / "pre-train.pth")
 
     if args.cuda_smoke_test:
         args.k_shot = 1

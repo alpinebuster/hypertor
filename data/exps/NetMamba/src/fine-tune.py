@@ -160,8 +160,8 @@ class LDAMLoss(torch.nn.Module):
         self.label_smoothing = label_smoothing
 
     def forward(self, x, target):
-        index = torch.zeros_like(x, dtype=torch.uint8)
-        index.scatter_(1, target.data.view(-1, 1), 1)
+        index = torch.zeros_like(x, dtype=torch.bool)
+        index.scatter_(1, target.view(-1, 1), True)
         
         index_float = index.to(x.device).float()
         batch_m = torch.matmul(self.m_list[None, :], index_float.transpose(0,1))
@@ -183,6 +183,10 @@ def build_dataset(data_split, args):
         transforms.Normalize(mean, std),
     ])
     assert data_split in ["train", "test", "valid"]
+    native = Path(args.data_path) / f"data-{data_split}.npz"
+    if native.is_file():
+        from hypertor.core.supervised_data import native_tensor_dataset
+        return native_tensor_dataset(native)
     root = os.path.join(args.data_path, data_split)
     dataset = datasets.ImageFolder(root, transform=transform)
     print(dataset)
@@ -278,6 +282,8 @@ def main(args):
         trainable_params, all_param, 100 * trainable_params / all_param
     ))
  
+    if not args.eval and not os.path.isfile(args.finetune):
+        raise FileNotFoundError(f"Pretrained checkpoint required: {args.finetune}")
     if os.path.exists(args.finetune) and not args.eval:
         checkpoint = torch.load(args.finetune, map_location='cpu')
         print("Load pre-trained checkpoint from: %s" % args.finetune)
@@ -293,6 +299,9 @@ def main(args):
 
         # load pre-trained model
         msg = model.load_state_dict(checkpoint_model, strict=False)
+        missing_encoder = [k for k in msg.missing_keys if not k.startswith("head.")]
+        if missing_encoder:
+            raise ValueError(f"Incomplete pretrained encoder: {missing_encoder}")
         print(msg)
 
         # manually initialize fc layer
@@ -363,8 +372,10 @@ def main(args):
     misc.load_model(args=args, model_without_ddp=model_without_ddp, optimizer=optimizer, loss_scaler=loss_scaler)
 
     if args.eval:
-        test_stats = evaluate(data_loader_val, model, device)
-        print(f"Accuracy of the network on the {len(dataset_val)} test images: {test_stats['acc1']:.1f}%")
+        if not args.resume:
+            raise ValueError("--eval requires --resume pointing to the selected checkpoint")
+        test_stats = evaluate(data_loader_test, model, device)
+        print(f"Accuracy of the network on the {len(dataset_test)} test images: {test_stats['acc1']:.1f}%")
         exit(0)
 
     print(f"Start training for {args.epochs} epochs")
@@ -451,4 +462,7 @@ if __name__ == '__main__':
     args = args.parse_args()
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+    if (Path(args.data_path) / "split_manifest.json").is_file():
+        from hypertor.core.experiment_logging import configure_experiment_logging
+        configure_experiment_logging(Path(args.output_dir) / "experiment.log", method="NetMamba-supervised", dataset=str(args.data_path), config=vars(args))
     main(args)

@@ -236,6 +236,12 @@ class ByteSizeIntervalDataset(Dataset):
 ##### data loader functions #####
 
 def build_dataset(args, data_path, ratio=1.0, class_idx=None):
+    native = os.path.splitext(data_path)[0] + ".npz"
+    if os.path.isfile(native):
+        if ratio != 1.0 or class_idx is not None:
+            raise ValueError("Native full-supervision data requires all original rows")
+        from hypertor.core.supervised_data import native_tensor_dataset
+        return native_tensor_dataset(native, multimodal=True, seq_len=args.seq_len)
     mean = [0.5]
     std = [0.5]
     transform = transforms.Compose([
