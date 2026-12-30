@@ -180,3 +180,84 @@ fixed at 3. HyperTor, MAML and ProtoNet share the signed length/elapsed-time/IAT
 view, while MeTaRockETC uses its original two-series representation. These
 choices are written into each adapter's cache signature/result metadata so
 stale arrays cannot be silently reused after a feature-view change.
+
+## Unified few-shot experiment runner
+
+Use `scripts/run_experiments.py` from the repository root for the paper's
+few-shot experiments. It now accepts the same method/dataset/output selection
+style as `scripts/run_supervised.py` (the latter remains the separate native
+full-supervision validation entry point).
+
+Run one baseline, with all five default seeds and both supported augmentation
+settings for the selected shot:
+
+```bash
+python scripts/run_experiments.py \
+    --method lexnet --dataset cicdarknet --shot 5 \
+    --gpu 0 --output-dir results/fewshot/lexnet_cicdarknet
+```
+
+Use `--seed 2026` for one seed, `--aug no_aug` for only the clean setting,
+`--model-python /path/to/python` to override one baseline's interpreter,
+`--data-pcap-dir` to override a single dataset's raw PCAP root, and `--python`
+for HyperTor/Poetry (including NetMamba+ data preparation). NetMamba and
+NetMamba+ still default to the named `netmamba` and `netmambaplus` pyenv
+virtualenvs. `--method` accepts `ours`/`hypertor`, `maml`, `protonet`,
+`metarocketc`, `lexnet`, `netmamba`, `netmambaplus` (or `netmamba+`), and
+`all`. Names are case-insensitive. A single baseline defaults to the main
+comparison table; `all` (the default) actually runs both HyperTor and the
+selected baselines. Use `--method ours` for the previous HyperTor-only
+execution behavior.
+
+Run one component-ablation cell (Aug=1, VP=0, FGUC=1, 10-shot):
+
+```bash
+python scripts/run_experiments.py \
+    --method ours --dataset sc --table component --case 101:10 \
+    --gpu 0 --output-dir results/fewshot/component_sc
+```
+
+`--table`/`--tables`, `--dataset`/`--datasets`, `--shot`/`--comparison-shots`,
+`--aug`/`--main-augs` and `--seed`/`--seeds` accept lists. `--case` selects
+an existing HyperTor table row or exact `row:column` (see generated scripts
+and the experiment matrix). `--k` is the support budget for TCP augmentation,
+VP, cost and auxiliary tables; component ablation retains its fixed 5/10/20
+shot grid. `--shot` and `--aug` select the main-table comparison columns.
+
+### Dry-run and collection
+
+```bash
+python scripts/run_experiments.py \
+    --method all --datasets cicdarknet tcub safesurf2025 sc \
+    --tables main tcpaug vp component auxiliary cost efficiency \
+    --gpus 0 1 --dry-run --output-dir results/fewshot/paper
+```
+
+No PCAP extraction, model loading or training is performed by dry-run. The
+printed command manifest under `_logs/` indexes:
+
+- `<timestamp>_<dataset>.commands.txt`: runnable dataset entry point.
+- `<timestamp>_commands/<dataset>/ours/<table>.sh`: one command per table
+  configuration, with all selected seeds grouped.
+- `<timestamp>_commands/<dataset>/baselines/<method>.sh`: one command per
+  shot, with compatible augmentation settings and all seeds grouped.
+- `run_all.sh` and `gpu_<id>.sh`: sequential all-experiment and per-GPU
+  queues. Run either the all-experiment script, selected dataset/group
+  scripts, or one queue per GPU; do not run overlapping selections.
+- `collect.sh`: collect the exact shared result directory after the runs finish.
+- `*.experiment_matrix.csv` and `*.experiment_matrix.json`: per-seed records,
+  result paths, corresponding group scripts, GPU assignment and unavailable
+  methods. HyperTransformer remains blocked because its adapter is absent;
+  NetMamba's byte-only input does not have an augmented setting.
+
+Each generated invocation is also independently copyable. All commands share
+one result namespace; per-case reports are isolated in `partial/` and the
+final collector writes the aggregate `results.csv` and selected TeX tables.
+The `--output-dir` option refers to the exact directory; `--result-root`
+retains the older timestamped `runs/<run-id>` convention. Baseline outputs
+are not overwritten if they already contain files; use a new output directory
+or select only missing shot/augmentation/seed combinations after a failure.
+Run the generated scripts in the same configured environment as dry-run,
+particularly when setting external checkpoint paths or launcher-specific
+hyperparameters through environment variables. The scripts do not implicitly
+start nohup jobs or create duplicate shell logs.

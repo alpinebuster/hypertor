@@ -12,7 +12,7 @@ _EXPERIMENT_LOG_ENV_VARS=(
   METHODS TRAIN_FRACTION VAL_FRACTION SPLIT_SEED INCLUDE_UDP PCAP_BACKEND PCAP_DEDUPLICATE
   LEXNET_DEVICE LEXNET_TRAIN_STEPS LEXNET_BATCH_SIZE LEXNET_VAL_EVERY LEXNET_VAL_PASSES LEXNET_VAL_PATIENCE LEXNET_VAL_MIN_PATIENCE_STEPS
   BATCH_LOG_EVERY LEXNET_BATCH_LOG_EVERY
-  RUN_ID
+  RUN_ID EXPERIMENT_RESULT_ROOT_EXACT
   NETMAMBA_EPOCHS NETMAMBA_BATCH_SIZE NETMAMBA_BLR
   NETMAMBAPLUS_EPOCHS NETMAMBAPLUS_BATCH_SIZE NETMAMBAPLUS_BLR
   Q_QUERY ADAPTIVE_QUERY DATA_PCAP_DIR CLASS_LABELS LABEL_MAP
@@ -57,7 +57,7 @@ _experiment_log_finish() {
 # not create a second nested run directory in that case.
 ensure_timestamped_result_root() {
   local root="${RESULT_ROOT:-./results}"
-  if [[ "$root" == */runs/* ]]; then
+  if [[ "${EXPERIMENT_RESULT_ROOT_EXACT:-0}" == "1" || "$root" == */runs/* ]]; then
     RESULT_ROOT="$root"
     export RESULT_ROOT
     return 0
@@ -75,7 +75,7 @@ init_experiment_logging() {
     stamp="$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$command_dir"
 
-    BATCH_COMMAND="${command_dir}/$(basename "${launcher%.*}")_${stamp}.command.sh"
+    BATCH_COMMAND="${command_dir}/$(basename "${launcher%.*}")_${stamp}_$$.command.sh"
     BATCH_LOG=""
     if [[ "${KEEP_BATCH_LOG:-0}" == "1" ]]; then
         BATCH_LOG="${command_dir}/$(basename "${launcher%.*}")_${stamp}.log"

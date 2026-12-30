@@ -100,76 +100,38 @@ def test_adaptive_episode_fails_only_when_one_support_and_query_cannot_fit():
         plan_from_split_counts({2: 2}, {2: 1}, 20, 15, 0.8, 0.25, adapt_k=True)
 
 
-def test_dry_run_writes_background_commands_per_dataset(tmp_path):
-    datasets = ("cicdarknet", "sc")
-    subprocess.run(
-        [
-            sys.executable,
-            str(launcher.ROOT / "scripts/run_experiments.py"),
-            "--tables",
-            "tcpaug",
-            "--datasets",
-            *datasets,
-            "--gpu",
-            "1",
-            "--adaptive-query",
-            "--comparison-shots",
-            "5",
-            "10",
-            "--dry-run",
-            "--result-root",
-            str(tmp_path),
-        ],
-        check=True,
-        capture_output=True,
-    )
+def _group_root(log_root):
+    (root,) = log_root.glob("*_commands")
+    return root
 
+
+def _planned_args(path):
+    subprocess.run(["bash", "-n", str(path)], check=True)
+    return [launcher.parser().parse_args(shlex.split(line)[2:])
+            for line in path.read_text().splitlines()
+            if "scripts/run_experiments.py" in line and not line.startswith("#")]
+
+
+def test_dry_run_writes_individual_cases_per_dataset(tmp_path):
+    subprocess.run([
+        sys.executable, str(launcher.ROOT / "scripts/run_experiments.py"),
+        "--table", "tcpaug", "--datasets", "cicdarknet", "sc", "--gpu", "1",
+        "--adaptive-query", "--comparison-shots", "5", "10", "--dry-run",
+        "--result-root", str(tmp_path), "--python", sys.executable,
+    ], check=True, capture_output=True)
     log_root = tmp_path / "_logs"
-    manifest_candidates = [
-        path
-        for path in log_root.glob("*.commands.txt")
-        if not any(
-            path.name.endswith(f"_{dataset}.commands.txt") for dataset in datasets
-        )
-    ]
-    assert len(manifest_candidates) == 1
-    manifest = manifest_candidates[0]
-    manifest_text = manifest.read_text()
-
-    for dataset in datasets:
-        (command_file,) = log_root.glob(f"*_{dataset}.commands.txt")
-        subprocess.run(["bash", "-n", str(command_file)], check=True)
-        lines = command_file.read_text().splitlines()
-        if dataset == "cicdarknet":
-            assert f"--datasets {dataset}" in "\n".join(lines)
-        else:
-            assert f"tcpaug: no experiments for {dataset}; not launched." in "\n".join(lines)
-
-        launch_lines = [
-            line
-            for line in lines
-            if line.startswith("nohup ") and line.rstrip().endswith("&")
-        ]
-        # TCP-Aug is a Results table only for CICDarknet, TCUB and SafeSurf;
-        # it must not start any baseline comparison launchers.
-        expected_launches = 1 if dataset == "cicdarknet" else 0
-        assert len(launch_lines) == expected_launches
-        assert all(' > "$LOG_DIR/' in line and " 2>&1 &" in line for line in launch_lines)
-        ablation_lines = [
-            line for line in launch_lines if "scripts/run_experiments.py" in line
-        ]
-        assert len(ablation_lines) == expected_launches
-        if ablation_lines:
-            assert "--gpu 1" in ablation_lines[0]
-            assert "CUDA_VISIBLE_DEVICES=1" in ablation_lines[0]
-            assert "--adaptive-query" in ablation_lines[0]
-            assert "--pcap-backend darkflow" in ablation_lines[0]
-        comparison_lines = [line for line in launch_lines if "bash " in line]
-        assert comparison_lines == []
-        if dataset == "sc":
-            assert "tcpaug: no experiments for sc; not launched." in "\n".join(lines)
-        assert all("--dry-run" not in line for line in launch_lines)
-        assert str(command_file) in manifest_text
+    root = _group_root(log_root)
+    cases = _planned_args(root / "cicdarknet/ours/tcpaug.sh")
+    assert len(cases) == len(launcher.AUGS)
+    assert {case.case for case in cases} == {f"{aug}:cicdarknet" for aug in launcher.AUGS}
+    assert all(case.method == "Ours" and case.datasets == ["cicdarknet"] for case in cases)
+    assert all(case.gpu == "1" and not case.dry_run and case.adaptive_query for case in cases)
+    assert not (root / "sc/ours/tcpaug.sh").exists()
+    (sc,) = log_root.glob("*_sc.commands.txt")
+    assert "No runnable experiments" in sc.read_text()
+    assert not list(root.glob("*/baselines/*.sh"))
+    assert not (tmp_path / "runs").exists()
+    assert "nohup" not in (root / "cicdarknet/ours/tcpaug.sh").read_text()
 
 
 @pytest.mark.parametrize("auto", [False, True])
@@ -192,39 +154,25 @@ def test_dry_run_gpu_pool_distribution(tmp_path, monkeypatch, auto):
         check=True,
         capture_output=True,
     )
-    (command_file,) = (tmp_path / "_logs").glob("*_sc.commands.txt")
-    subprocess.run(["bash", "-n", str(command_file)], check=True)
-    lines = command_file.read_text().splitlines()
-    launches = [line for line in lines if line.startswith("nohup ") and line.endswith("&")]
-    assert len(launches) == 1 + len(launcher.COMPARISON_LAUNCHERS)
-
-    ablation = next(line for line in launches if "scripts/run_experiments.py" in line)
-    assert f"--gpu {devices[0]}" in ablation
-    assert "--adaptive-query" in ablation
-    assert f"CUDA_VISIBLE_DEVICES={devices[0]}" in ablation
-
-    comparison = [line for line in launches if "bash " in line]
-    assert len(comparison) == len(launcher.COMPARISON_LAUNCHERS)
-    gpu_counts = {
-        gpu: sum(
-            f"CUDA_VISIBLE_DEVICES={gpu}" in shlex.split(line)
-            for line in launches
-        )
-        for gpu in devices
-    }
+    root = _group_root(tmp_path / "_logs")
+    groups = sorted(root.glob("sc/*/*.sh"))
+    assert len(groups) == 1 + len(launcher.COMPARISON_LAUNCHERS)
+    parsed = [_planned_args(group) for group in groups]
+    assert all(group and len({case.gpu for case in group}) == 1 for group in parsed)
+    gpu_counts = {gpu: sum(group[0].gpu == gpu for group in parsed) for gpu in devices}
     assert gpu_counts == {devices[0]: 4, devices[1]: 3}
-    assert all(
-        token not in command_file.read_text()
-        for token in ("GPU_LOCK_FILE", "flock", "--gpu-lock-file", "gpu_locks")
-    )
-    plus_fewshot = next(line for line in comparison if "run_netmambaplus_all.sh" in line)
-    assert "HYPERTOR_PYTHON=/poetry/env/bin/python" in plus_fewshot
-    assert "NETMAMBAPLUS_PYTHON=" in plus_fewshot
-    # The dry-run artifact is one independently runnable command file per
-    # dataset; individual jobs are background commands within that file.
-    table_command = ablation
-    assert "--datasets sc" in table_command and "--tables main" in table_command
-    assert "--adaptive-query" in table_command
+    ours = _planned_args(root / "sc/ours/main.sh")
+    assert len(ours) == 4
+    assert all(case.method == "Ours" and case.tables == ["main"] for case in ours)
+    plus = _planned_args(root / "sc/baselines/NetMambaPlus.sh")
+    assert [case.comparison_shots for case in plus] == [[5], [10]]
+    assert all(case.main_augs == ["no_aug", "aug"] and case.python == "/poetry/env/bin/python" for case in plus)
+    net = _planned_args(root / "sc/baselines/NetMamba.sh")
+    assert all(case.main_augs == ["no_aug"] for case in net)
+    for gpu in devices:
+        queue = root / f"gpu_{gpu}.sh"
+        subprocess.run(["bash", "-n", str(queue)], check=True)
+        assert sum(line.startswith("bash ") for line in queue.read_text().splitlines()) == gpu_counts[gpu]
 
     assert not (tmp_path / "runs").exists()
 
@@ -287,79 +235,139 @@ def test_dry_run_gpu_pool_distribution(tmp_path, monkeypatch, auto):
     assert all(row["status"] == "blocked" for row in blocked)
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [[], ["--tables", *launcher.TABLES], ["--tables=main"]],
-)
-def test_split_table_invocation_retains_other_flags(argv):
-    argv = [
-        *argv, "--datasets=sc", "--gpu", "1", "--q", "15",
-        "--comparison-shots", "5", "10", "20", "--dry-run",
-    ]
-    launcher.parser().parse_args(argv)
-    for table in launcher.TABLES:
-        command = launcher._invocation_for_dataset(argv, "sc", table)
-        parsed = launcher.parser().parse_args(command[2:])
-        assert parsed.tables == [table]
-        assert parsed.datasets == ["sc"]
-        assert parsed.gpu == "1" and parsed.q == 15
-        assert parsed.comparison_shots == [5, 10, 20]
-        assert not parsed.dry_run
-
-
-def test_dry_run_splits_every_table_and_isolates_reports(tmp_path):
-    argv = [
-        "--tables", *launcher.TABLES,
-        "--datasets", *launcher.DATASETS,
-        "--gpu", "1", "--q", "15", "--adaptive-query",
-        "--comparison-shots", "5", "10", "20",
-        "--result-root", str(tmp_path), "--dry-run",
-    ]
-    subprocess.run(
-        [sys.executable, str(launcher.ROOT / "scripts/run_experiments.py"), *argv],
-        check=True, capture_output=True,
-    )
-    base = {"main", "tcpaug", "vp"}
-    expected = {
-        "cicdarknet": base,
-        "tcub": base,
-        "safesurf2025": base,
-        "sc": {"main", "vp", "component", "cost", "efficiency", "auxiliary"},
-    }
+def test_dry_run_splits_every_table_and_preserves_exact_run_identity(tmp_path):
+    argv = ["--tables", *launcher.TABLES, "--datasets", *launcher.DATASETS,
+            "--gpu", "1", "--q", "15", "--adaptive-query", "--seed", "2026",
+            "--result-root", str(tmp_path), "--python", sys.executable, "--dryrun"]
+    subprocess.run([sys.executable, str(launcher.ROOT / "scripts/run_experiments.py"), *argv],
+                   check=True, capture_output=True)
+    log_root = tmp_path / "_logs"
+    root = _group_root(log_root)
+    (matrix_path,) = log_root.glob("*.experiment_matrix.json")
+    matrix = json.loads(matrix_path.read_text())
+    records = matrix["records"]
+    output = Path(matrix["protocol"]["result_root"])
     reports = set()
-    for dataset in launcher.DATASETS:
-        (path,) = (tmp_path / "_logs").glob(f"*_{dataset}.commands.txt")
-        subprocess.run(["bash", "-n", str(path)], check=True)
-        text = path.read_text()
-        launched = set()
-        represented = []
-        for line in text.splitlines():
-            if "scripts/run_experiments.py" not in line or "nohup " not in line:
-                continue
-            active = line.startswith("nohup ")
-            command = shlex.split(line.removeprefix("# ").split(' > ', 1)[0])
-            assert command[1:3] == ["env", "CUDA_VISIBLE_DEVICES=1"]
-            args = launcher.parser().parse_args(command[5:])
-            assert len(args.tables) == 1 and args.datasets == [dataset]
-            table = args.tables[0]
-            represented.append(table)
-            assert args.result_root == tmp_path and args.report_root not in reports
+    actual = set()
+    version = launcher.code_hash()
+    for group in root.glob("*/*/*.sh"):
+        for args in _planned_args(group):
+            assert args.output_dir == output
+            assert args.report_root not in reports
             reports.add(args.report_root)
             assert args.gpu == "1" and args.q == 15 and args.adaptive_query
-            assert args.comparison_shots == [5, 10, 20]
-            assert args.pcap_backend == "darkflow" and not args.dry_run
-            assert f'"$LOG_DIR/ablation_{table}.log"' in line
-            if active:
-                launched.add(table)
-                assert f'"$LOG_DIR/ablation_{table}.pid"' in text
-        assert represented == [table for table in launcher.TABLES if table in expected[dataset]]
-        assert launched == expected[dataset]
-        assert sum(line.startswith("nohup env ") and " bash " in line for line in text.splitlines()) == len(launcher.COMPARISON_LAUNCHERS)
+            assert not args.dry_run and args.seeds == [2026]
+            args.result_root = args.output_dir
+            if args.method == "Ours":
+                cells = launcher.plan(args)
+                assert len(cells) == 1
+                for (table, row, col), runs in cells.items():
+                    for run in runs:
+                        out = launcher.job(args, {}, run, version)[0]
+                        actual.add(("hypertor", run.dataset, table, row, col, run.seed, str(out), str(group)))
+            else:
+                assert not launcher.plan(args)
+                for dataset, model, env, _ in launcher.comparison_commands(args, {}):
+                    for shot in map(int, env["SHOTS"].split()):
+                        for aug in env["AUGS"].split():
+                            for seed in map(int, env["SEEDS"].split()):
+                                out = launcher.comparison_result_dir(args, model, dataset, shot, aug, seed)
+                                actual.add(("baseline", dataset, model, shot, aug, seed, str(out), str(group)))
+    expected = set()
+    for record in records:
+        if record["status"] != "scheduled":
+            continue
+        if record["kind"] == "hypertor":
+            expected.add(("hypertor", record["dataset"], record["table"], record["row"], record["column"], record["seed"], record["run_dir"], record["command_file"]))
+        else:
+            expected.add(("baseline", record["dataset"], record["model"], record["k"], record["aug"], record["seed"], record["run_dir"], record["command_file"]))
+    assert actual == expected
     assert not (tmp_path / "runs").exists()
-    (manifest,) = [path for path in (tmp_path / "_logs").glob("*.commands.txt")
-                   if not any(path.name.endswith(f"_{d}.commands.txt") for d in launcher.DATASETS)]
-    assert "--collect-only" in manifest.read_text()
+    (collect,) = _planned_args(root / "collect.sh")
+    assert collect.collect_only and collect.output_dir == output
+    assert collect.tables == list(launcher.TABLES)
 
+
+@pytest.mark.parametrize("method", ["lexnet", "netmamba", "netmambaplus"])
+def test_direct_method_runs_only_selected_baseline(tmp_path, monkeypatch, method):
+    calls = []
+    monkeypatch.setattr(launcher, "execute", lambda *a: pytest.fail("unexpected HyperTor training"))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda command, **kw: calls.append((command, kw)))
+    output = tmp_path / "explicit output"
+    monkeypatch.setattr(sys, "argv", ["run_experiments.py", "--method", method, "--dataset", "sc",
+                                     "--shot", "5", "--aug", "no_aug", "--seed", "2026",
+                                     "--gpu", "0", "--python", sys.executable,
+                                     "--model-python", "/model/env/bin/python", "--val-fraction", "0.2",
+                                     "--output-dir", str(output)])
+    launcher.main()
+    assert len(calls) == 1
+    command, kwargs = calls[0]
+    model = launcher.method_name(method)
+    env = kwargs["env"]
+    assert command[:2] == ["bash", str(launcher.ROOT / "data/exps" / model / launcher.COMPARISON_LAUNCHERS[model])]
+    assert env["RESULT_ROOT"] == str(output / "comparisons" / model)
+    assert env["EXPERIMENT_RESULT_ROOT_EXACT"] == "1"
+    assert env["VAL_FRACTION"] == "0.2"
+    assert env["SHOTS"] == "5" and env["DATASETS"] == "sc" and env["SEEDS"] == "2026"
+    assert env["AUGS"] == "no_aug"
+    key = "NETMAMBAPLUS_PYTHON" if model == "NetMambaPlus" else "PYTHON"
+    assert env[key] == "/model/env/bin/python"
+    assert (output / "main.tex").is_file() and (output / "results.csv").is_file()
+
+
+def test_dry_run_single_method_preserves_overrides_and_exact_collection(tmp_path):
+    output = tmp_path / "a directory with spaces"
+    subprocess.run([sys.executable, str(launcher.ROOT / "scripts/run_experiments.py"),
+                    "--method", "netmamba+", "--dataset", "sc", "--shot", "10", "--aug", "aug",
+                    "--seed", "2027", "--gpu", "0", "--python", sys.executable,
+                    "--model-python", "/env/custom/bin/python", "--data-pcap-dir", str(tmp_path / "pcaps"),
+                    "--output-dir", str(output), "--dryrun"], check=True, capture_output=True)
+    root = _group_root(output / "_logs")
+    (group,) = root.glob("sc/baselines/*.sh")
+    (case,) = _planned_args(group)
+    assert case.method == "NetMambaPlus" and case.tables == ["main"]
+    assert case.output_dir == output and case.model_python == "/env/custom/bin/python"
+    assert case.data_pcap_dir == tmp_path / "pcaps"
+    assert case.comparison_shots == [10] and case.main_augs == ["aug"]
+    (matrix_path,) = (output / "_logs").glob("*.experiment_matrix.json")
+    (record,) = json.loads(matrix_path.read_text())["records"]
+    assert record["model"] == "NetMambaPlus" and record["command_file"] == str(group)
+    assert not (output / "comparisons").exists()
+    subprocess.run(["bash", str(root / "collect.sh")], check=True, capture_output=True)
+    assert (output / "main.tex").is_file()
+
+
+
+def test_dry_run_efficiency_reuses_main_noaug_and_cpu_disables_mamba(tmp_path):
+    subprocess.run([sys.executable, str(launcher.ROOT / "scripts/run_experiments.py"),
+                    "--datasets", "sc", "--tables", "main", "efficiency", "--shot", "5", "10",
+                    "--aug", "aug", "--seed", "2026", "--gpu", "-1", "--dry-run",
+                    "--python", sys.executable, "--output-dir", str(tmp_path)], check=True, capture_output=True)
+    root = _group_root(tmp_path / "_logs")
+    cases = _planned_args(root / "sc/baselines/MAML.sh")
+    assert cases[0].tables == ["main"] and cases[0].main_augs == ["aug"]
+    assert cases[1].tables == ["main", "efficiency"] and cases[1].main_augs == ["aug"]
+    assert launcher.comparison_specs_for_model(cases[1], "MAML", "sc") == ((10, "aug"), (10, "no_aug"))
+    assert not (root / "sc/baselines/NetMambaPlus.sh").exists()
+    (matrix_path,) = (tmp_path / "_logs").glob("*.experiment_matrix.json")
+    records = json.loads(matrix_path.read_text())["records"]
+    assert all(r["status"] == "disabled" and not r["command_file"] for r in records if r["model"] == "NetMambaPlus")
+    reuse = [r for r in records if r["model"] == "MAML" and r["k"] == 10 and r["aug"] == "no_aug"]
+    assert len(reuse) == 1 and reuse[0]["reuse_efficiency"]
+
+
+def test_direct_all_dispatches_ours_and_baselines(tmp_path, monkeypatch):
+    runs, calls = [], []
+    monkeypatch.setattr(launcher, "execute", lambda args, cfg, run, spec: runs.append(run))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda command, **kw: calls.append((command, kw)))
+    monkeypatch.setattr(sys, "argv", ["run_experiments.py", "--method", "all", "--dataset", "sc", "--table", "main",
+                                     "--shot", "5", "--aug", "no_aug", "--seed", "2026", "--gpu", "0",
+                                     "--comparison-models", "MAML", "LEXNet", "--python", sys.executable,
+                                     "--output-dir", str(tmp_path)])
+    launcher.main()
+    assert len(runs) == 1 and runs[0].dataset == "sc" and runs[0].k == 5
+    assert len(calls) == 2
+    assert {Path(cmd[1]).parent.name for cmd, _ in calls} == {"MAML", "LEXNet"}
 
 def test_collect_can_write_independent_reports(tmp_path):
     args = launcher.parser().parse_args([
@@ -669,6 +677,10 @@ def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
         elif model != "NetMambaPlus":
             assert job[job.index("--pcap-backend") + 1] == "darkflow"
         assert "--adaptive-query" in job
+        if "--output-dir" in job:
+            actual_output = Path(job[job.index("--output-dir") + 1])
+            aug = "aug" if "--tcp-aug" in job else "no_aug"
+            assert actual_output == launcher.comparison_result_dir(args, model, "sc", 5, aug, 2026)
         assert job[job.index("--q-query") + 1] == "15"
         assert job[job.index("--k-shot") + 1] == "5"
         if model != "NetMambaPlus":
@@ -926,7 +938,8 @@ def test_comparison_commands_preserve_configured_mamba_python_and_checkpoint_pat
     assert envs["NetMamba"]["CHECKPOINT"] == "/models/pretrained-checkpoint.pth"
     assert envs["NetMambaPlus"]["CHECKPOINT"] == "/models/pretrained-checkpoint.pth"
     assert envs["NetMamba"]["NETMAMBA_ROOT"] == "/models/netmamba-source"
-    assert envs["NetMambaPlus"]["NETMAMBA_ROOT"] == "/models/netmamba-source"
+    assert envs["NetMambaPlus"]["NETMAMBAPLUS_ROOT"] == str(launcher.ROOT / "data/exps/NetMambaPlus")
+    assert "NETMAMBA_ROOT" not in envs["NetMambaPlus"]
 
 
 def test_model_specific_checkpoint_paths_take_precedence_over_shared_override(monkeypatch):

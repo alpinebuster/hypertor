@@ -1,3 +1,9 @@
+#!/usr/bin/env python3
+"""Run or plan the paper's few-shot experiments (not native supervised training).
+
+Select a method, dataset, table and optionally a single table cell. With
+--dry-run, write runnable, grouped commands and a per-seed experiment matrix.
+"""
 from __future__ import annotations
 
 import argparse
@@ -199,6 +205,36 @@ COMPARISON_LAUNCHERS = {
 }
 
 
+def method_name(value):
+    names = {name.lower(): name for name in (*COMPARISON_LAUNCHERS, "Ours", "all")}
+    names.update(hypertor="Ours", **{"netmamba+": "NetMambaPlus"})
+    try:
+        return names[value.lower()]
+    except KeyError:
+        if value.lower() == "hypertransformer":
+            raise argparse.ArgumentTypeError(COMPARISON_UNAVAILABLE["HyperTransformer"])
+        raise argparse.ArgumentTypeError(f"Unknown method: {value}")
+
+
+def selected_baselines(args):
+    method = getattr(args, "method", "all")
+    if method == "Ours":
+        return ()
+    if method == "all":
+        return args.comparison_models
+    return (method,)
+
+
+def model_python(args, model):
+    override = getattr(args, "model_python", None)
+    if override and args.method == model:
+        value = os.path.expanduser(override)
+        return os.path.abspath(value) if os.path.sep in value else value
+    if model in ("NetMamba", "NetMambaPlus"):
+        return pyenv_python(model.lower())
+    return args.python or sys.executable
+
+
 def pyenv_python(environment):
     """Return the named pyenv virtualenv interpreter without resolving symlinks."""
     env_names = {
@@ -368,13 +404,15 @@ def comparison_models_for_tables(args, dataset=None):
     """Baselines needed by the selected manuscript tables, in stable order."""
     return tuple(
         model
-        for model in args.comparison_models
+        for model in selected_baselines(args)
         if comparison_specs_for_model(args, model, dataset)
     )
 
 
 def comparison_commands(args, cfg):
     """Render only the baseline jobs required by the selected manuscript tables."""
+    if not any(comparison_models_for_tables(args, dataset) for dataset in args.datasets):
+        return
     path_specs = {}
     batchable = True
     label_maps = set()
@@ -428,6 +466,9 @@ def comparison_commands(args, cfg):
                     "DATA_ROOT": str(args.data_root),
                     "CACHE_ROOT": str(args.cache_root),
                     "RESULT_ROOT": str(args.result_root / "comparisons" / model),
+                    "EXPERIMENT_RESULT_ROOT_EXACT": "1",
+                    "VAL_FRACTION": str(args.val_fraction),
+                    "KEEP_BATCH_LOG": "0",
                     **({"LOG_ROOT": str(args.log_root)} if args.log_root else {}),
                     "DATASETS": dataset,
                     "DATA_PCAP_DIR": str(pcap),
@@ -438,7 +479,7 @@ def comparison_commands(args, cfg):
                     "SEEDS": " ".join(map(str, args.seeds)),
                     "AUGS": " ".join(augments),
                     "CUDA_VISIBLE_DEVICES": args.gpu or "0",
-                    "PYTHON": hypertor_python,
+                    "PYTHON": model_python(args, model),
                     "SAMPLES_PER_LABEL": str(args.samples_per_label),
                     "Q_QUERY": str(args.q),
                     "ADAPTIVE_QUERY": str(int(args.adaptive_query)),
@@ -476,9 +517,8 @@ def comparison_commands(args, cfg):
                     # already supplied one. Python and checkpoint paths are
                     # inherited from the user's configured environment/launcher.
                     env["BYTE_BACKEND"] = "darkflow"
-                    env["NETMAMBA_ROOT"] = os.environ.get(
-                        "NETMAMBA_ROOT", str(model_root)
-                    )
+                    root_var = "NETMAMBA_ROOT" if model == "NetMamba" else "NETMAMBAPLUS_ROOT"
+                    env[root_var] = os.environ.get(root_var, str(model_root))
                     env["PCAP_SAMPLING_SEED"] = str(args.sampling_seed)
                     checkpoint_names = (
                         ("NETMAMBA_CHECKPOINT", "CHECKPOINT")
@@ -500,7 +540,7 @@ def comparison_commands(args, cfg):
                         "--capacity-val-fraction", str(args.val_fraction),
                     ]
                     if model == "NetMambaPlus":
-                        netmambaplus_python = pyenv_python("netmambaplus")
+                        netmambaplus_python = model_python(args, model)
                         env.update(
                             # Cache preparation imports HyperTor and stays in
                             # Poetry; only the upstream model process uses its
@@ -512,7 +552,7 @@ def comparison_commands(args, cfg):
                             PACKET_LIMIT=str(effective_packet_limit(args)),
                         )
                     else:
-                        netmamba_python = pyenv_python("netmamba")
+                        netmamba_python = model_python(args, model)
                         env["PYTHON"] = netmamba_python
                         env["NETMAMBA_PYTHON"] = netmamba_python
                 else:
@@ -576,46 +616,65 @@ def comparison_commands(args, cfg):
                 yield dataset, model, env, command
 
 
-def _invocation_for_dataset(
-    argv, dataset, table, *, python=None, gpu=None
-):
-    """Keep launcher flags, selecting exactly one dataset, table and GPU."""
-    rewritten = []
-    index = 0
-    while index < len(argv):
-        value = argv[index]
-        option = value.split("=", 1)[0]
-        if value == "--dry-run":
-            index += 1
+def _strip_options(argv, options):
+    """Remove selected options, including aliases, =values and nargs+ values."""
+    result = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        name, eq, _ = token.partition("=")
+        i += 1
+        if name not in options:
+            result.append(token)
             continue
-        if option in ("--datasets", "--tables", "--gpus") or (
-            option == "--gpu" and gpu is not None
-        ) or (option == "--python" and python is not None):
-            index += 1
-            if "=" not in value and option not in ("--gpu", "--python"):
-                while index < len(argv) and not argv[index].startswith("-"):
-                    index += 1
-            elif "=" not in value:
-                index += 1
+        arity = options[name]
+        if eq or not arity:
             continue
-        rewritten.append(value)
-        index += 1
+        if arity == 1:
+            i += 1
+        else:
+            while i < len(argv) and not argv[i].startswith("--"):
+                i += 1
+    return result
 
-    rewritten.extend(("--tables", table, "--datasets", dataset))
-    if gpu is not None:
-        rewritten.extend(("--gpu", str(gpu)))
-    if python is not None:
-        rewritten.extend(("--python", str(python)))
-    if "--adaptive-query" not in rewritten and "--no-adaptive-query" not in rewritten:
-        rewritten.append("--adaptive-query")
-    return [python or sys.executable, str(Path(__file__).resolve()), *rewritten]
+
+_SELECTION_OPTIONS = {
+    "--dry-run": 0, "--dryrun": 0, "--collect-only": 0,
+    "--datasets": "+", "--dataset": "+", "--tables": "+", "--table": "+",
+    "--method": 1, "--case": 1, "--gpus": "+", "--gpu": 1, "--python": 1,
+    "--result-root": 1, "--output-dir": 1, "--run-id": 1,
+    "--report-root": 1, "--log-root": 1,
+}
+
+
+def planned_invocation(args, argv, *, datasets, tables, method, gpu, report_root,
+                       case=None, shot=None, augments=None, collect=False):
+    """Replay the same plan in its exact output namespace, not a new run ID."""
+    options = dict(_SELECTION_OPTIONS)
+    if method in COMPARISON_LAUNCHERS and not collect:
+        options["--model-python"] = 1
+    if shot is not None:
+        options.update({"--comparison-shots": "+", "--shot": "+",
+                        "--main-augs": "+", "--aug": "+"})
+    flags = _strip_options(argv, options)
+    flags += ["--method", method, "--datasets", *datasets, "--tables", *tables,
+              "--output-dir", str(args.result_root), "--report-root", str(report_root),
+              "--log-root", str(args.log_root), "--gpu", str(gpu), "--python", args.python]
+    if method in COMPARISON_LAUNCHERS and not collect:
+        flags += ["--model-python", model_python(args, method)]
+    if case is not None:
+        flags += ["--case", case]
+    if shot is not None:
+        flags += ["--comparison-shots", str(shot), "--main-augs", *augments]
+    if collect:
+        flags.append("--collect-only")
+    return [args.python, str(Path(__file__).resolve()), *flags]
 
 
 def _dataset_command_file(path, dataset):
-    """Return a stable per-dataset filename next to the command manifest."""
-    suffix = ".commands.txt"
-    stem = path.name[: -len(suffix)] if path.name.endswith(suffix) else path.stem
-    return path.with_name(f"{stem}_{dataset}{suffix}")
+    """Return the historical per-dataset entry point beside the manifest."""
+    stem = path.name.removesuffix(".commands.txt")
+    return path.with_name(f"{stem}_{dataset}.commands.txt")
 
 
 def _tag_decimal(value):
@@ -830,189 +889,127 @@ def collect_comparison_results(args):
     return values, rows
 
 
-def _append_background_job(lines, label, command):
-    """Append a nohup job with an isolated log and PID file."""
-    safe_label = "".join(
-        character if character.isalnum() or character in "-_" else "_"
-        for character in label
-    )
-    lines.extend(
-        [
-            f"# Start {label} in the background.",
-            f'export EXPERIMENT_BATCH_LOG="$LOG_DIR/{safe_label}.log"',
-            "export EXPERIMENT_BATCH_LOG_FROM_NOHUP=1",
-            f'nohup {shlex.join(command)} > "$LOG_DIR/{safe_label}.log" 2>&1 &',
-            "pid=$!",
-            f'echo "$pid" > "$LOG_DIR/{safe_label}.pid"',
-            f'printf \'[STARTED] {safe_label} pid=%s log=%s\\n\' "$pid" "$LOG_DIR/{safe_label}.log"',
-            "",
-        ]
-    )
+def _write_shell(path, lines):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join([
+        "#!/usr/bin/env bash", "set -euo pipefail",
+        f"cd -- {shlex.quote(str(Path.cwd()))}", "",
+        *lines, "",
+    ]), encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
-def save_dry_run_commands(path, args, cfg, jobs, argv):
-    """Write one independently runnable, background command file per dataset."""
-    comparison_runs = list(comparison_commands(args, cfg))
-    runs_by_dataset = {dataset: [] for dataset in args.datasets}
-    for scope, model, env, cmd in comparison_runs:
-        runs_by_dataset.setdefault(scope, []).append((model, env, cmd))
+def save_dry_run_commands(path, args, cfg, cells, argv):
+    """Split by dataset/table or dataset/baseline; one command per case/shot.
 
+    Seeds stay grouped. The scripts are sequential by default, with optional
+    per-GPU queues for safe parallel execution. Every command uses one result
+    namespace, and partial reports have distinct paths.
+    """
     batch_id = path.name.removesuffix(".commands.txt")
-    cells = plan(args)
+    root = path.with_name(f"{batch_id}_commands")
     gpu_assignments = command_gpu_plan(args, cells)
-    generated_paths = []
+    group_files = {}
+    dataset_files = []
+    queues = {gpu: [] for gpu in gpu_pool(args)}
+    # Do not build any run/checkpoint/cache directories in dry-run.
+    reports = args.report_root or args.result_root
+
     for dataset in args.datasets:
-        dataset_path = _dataset_command_file(path, dataset)
-        log_root = args.log_root / "background_runs" / batch_id / dataset
-        lines = [
-            "#!/usr/bin/env bash",
-            "set -euo pipefail",
-            "# Generated by --dry-run. No PCAPs or models were executed.",
-            "# Python/checkpoint paths are inherited from the configured environment or each method launcher.",
-            "# This file contains only the commands for this dataset.",
-            "# Original experiment flags, paths, seeds, shots and model launchers are retained.",
-            "# Comparison baselines and HyperTor native PCAP runs use per-class adaptive K/Q when enabled.",
-            "# Unlabeled ablation runs set --max_prob_remove_unlabeled=0.7.",
-            "# Every enabled experiment is started with nohup in the background.",
-            "# Check timestamped launcher logs and per-job .pid files under LOG_DIR.",
-            "# Partial CSV/TeX reports are isolated under LOG_DIR/reports/.",
-            "# GPU IDs are allocated round-robin across all generated dataset files.",
-            "# CUDA_VISIBLE_DEVICES selects one GPU per command; jobs on the same GPU run concurrently.",
-            f"# HyperTor/LEXNet Poetry interpreter: {args.python}",
-            f"# NetMamba pyenv interpreter: {pyenv_python('netmamba')}",
-            f"# NetMambaPlus pyenv interpreter: {pyenv_python('netmambaplus')}",
-            f"cd -- {shlex.quote(str(ROOT))}",
-            f"LOG_DIR={shlex.quote(str(log_root))}",
-            'mkdir -p "$LOG_DIR"',
-            'export LOG_ROOT="$LOG_DIR"',
-            "",
-            "# Ablation experiments (with manifests and collection)",
-        ]
-        # Some manuscript tables are defined only for SC or SafeSurf2025.
-        # Do not start commands that would fail with an empty experiment plan.
-        available = {
-            table
-            for (table, _, _), runs in cells.items()
-            if any(run.dataset == dataset for run in runs)
-        }
+        pcap, labels, label_map, _, _ = path_for(args, cfg, Run(dataset, args.k, args.seq_len))
+        dataset_lines = [f"# Dataset: {dataset} | global labels: {labels}",
+                         f"# PCAP: {pcap}", f"# Label map: {label_map}",
+                         "# Run all groups below in sequence, or run a group script separately.", ""]
         for table in dict.fromkeys(args.tables):
-            assigned_gpu = gpu_assignments.get(("ablation", dataset, table), args.gpu)
-            ablation_command = _invocation_for_dataset(
-                argv,
-                dataset,
-                table,
-                python=args.python,
-                gpu=assigned_gpu,
-            )
-            ablation_command = [
-                "env", f"CUDA_VISIBLE_DEVICES={assigned_gpu}", *ablation_command
-            ]
-            if not any(value == "--pcap-backend" or value.startswith("--pcap-backend=") for value in argv):
-                ablation_command.extend(("--pcap-backend", args.pcap_backend))
-            # Keep checkpoint identity shared, but isolate partial CSV/TeX reports.
-            ablation_command.extend(("--report-root", str(log_root / "reports" / table)))
-            if table not in available:
-                lines.append(f"# {table}: no experiments for {dataset}; not launched.")
-                lines.append("")
+            table_cells = [(key, runs) for key, runs in cells.items()
+                           if key[0] == table and runs and runs[0].dataset == dataset]
+            if not table_cells:
                 continue
-            table_cells = sum(
-                1 for (planned_table, _, _), runs in cells.items()
-                if planned_table == table
-                for run in runs if run.dataset == dataset
-            )
-            lines.append(
-                f"# TABLE={table} DATASET={dataset} HYPERTOR_RUNS={table_cells} "
-                f"SEEDS={' '.join(map(str, args.seeds))}"
-            )
-            _append_background_job(lines, f"ablation_{table}", ablation_command)
+            key = ("ablation", dataset, table)
+            gpu = gpu_assignments[key]
+            lines = [f"# HyperTor | {dataset} | {table} | GPU {gpu}",
+                     f"# {len(table_cells)} configurations; seeds: {' '.join(map(str, args.seeds))}", ""]
+            for i, ((_, row, col), runs) in enumerate(table_cells, 1):
+                run = runs[0]
+                case = f"{row}:{col}"
+                lines += [f"# {i}. {case} | K={run.k} T={run.t} aug={run.aug} VP={run.vp} aux={run.aux or 'none'} U={run.u} profile={run.profile}",
+                          shlex.join(planned_invocation(
+                              args, argv, datasets=[dataset], tables=[table], method="Ours", gpu=gpu,
+                              case=case, report_root=reports / "partial" / dataset / "ours" / table / f"{row}_{col}",
+                          )), ""]
+            group_files[key] = _write_shell(root / dataset / "ours" / f"{table}.sh", lines)
+            queues[gpu].append(group_files[key])
+            dataset_lines.append(shlex.join(["bash", str(group_files[key])]))
 
-        if runs_by_dataset.get(dataset):
-            lines.append("# Baseline comparison experiments")
-        for model, env, cmd in runs_by_dataset.get(dataset, []):
-            env = dict(env)
-            assigned_gpu = gpu_assignments.get(("baseline", dataset, model))
-            env["CUDA_VISIBLE_DEVICES"] = (
-                assigned_gpu if assigned_gpu is not None else "-1"
-            )
-            # Use env(1) so nohup receives a real executable.
-            env_command = [
-                "env", *(f"{name}={value}" for name, value in env.items()), *cmd
-            ]
-            job_label = (
-                f"{model}_shots{env['SHOTS'].replace(' ', '-')}_"
-                f"augs{env['AUGS'].replace(' ', '-')}"
-            )
-            if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
-                lines.append(
-                    f"# {job_label} requires CUDA and is disabled in this CPU plan."
-                )
-                lines.append("# " + shlex.join(["nohup", *env_command]))
-                lines.append("")
+        for model in comparison_models_for_tables(args, dataset):
+            key = ("baseline", dataset, model)
+            gpu = gpu_assignments[key]
+            if gpu is None:
+                dataset_lines.append(f"# DISABLED {model}: CUDA required.")
                 continue
-            lines.append(
-                f"# MODEL={model} DATASET={dataset} SHOTS={env['SHOTS']} "
-                f"AUGS={env['AUGS']} SEEDS={env['SEEDS']}"
-            )
-            _append_background_job(lines, job_label, env_command)
+            specs = comparison_specs_for_model(args, model, dataset)
+            lines = [f"# {model} | {dataset} | GPU {gpu}",
+                     f"# Model Python: {model_python(args, model)}",
+                     f"# Seeds: {' '.join(map(str, args.seeds))}", ""]
+            for shot in sorted({shot for shot, _ in specs}):
+                augments = [aug for aug in MAIN_AUGS if (shot, aug) in specs]
+                main = ("main" in args.tables and shot in args.comparison_shots
+                        and any(aug in args.main_augs for aug in augments))
+                efficiency = ("efficiency" in args.tables and dataset == "sc"
+                              and model in EFFICIENCY_BASELINES and shot == EFFICIENCY_SHOT)
+                tables = (["main"] if main else []) + (["efficiency"] if efficiency else [])
+                # Efficiency may add NoAug even if only Aug was requested for main.
+                main_augs = [aug for aug in augments if aug in args.main_augs] if main else ["no_aug"]
+                lines += [f"# {shot}-shot | {' / '.join(augments)} | {' + '.join(tables)}",
+                          shlex.join(planned_invocation(
+                              args, argv, datasets=[dataset], tables=tables, method=model, gpu=gpu,
+                              shot=shot, augments=main_augs,
+                              report_root=reports / "partial" / dataset / model / f"{shot}shot",
+                          )), ""]
+            group_files[key] = _write_shell(root / dataset / "baselines" / f"{model}.sh", lines)
+            queues[gpu].append(group_files[key])
+            dataset_lines.append(shlex.join(["bash", str(group_files[key])]))
+        if args.method == "all" and ("main" in args.tables or ("efficiency" in args.tables and dataset == "sc")):
+            dataset_lines.append("# BLOCKED HyperTransformer: no runnable adapter in this checkout.")
+        if not any(key[1] == dataset for key in group_files):
+            dataset_lines.append("# No runnable experiments for this dataset and selection.")
+        dataset_files.append(_write_shell(_dataset_command_file(path, dataset), dataset_lines))
 
-        if "main" in args.tables or "efficiency" in args.tables:
-            lines.extend(
-                [
-                    "# BLOCKED baseline (recorded in experiment_matrix.json):",
-                    "# HyperTransformer has no runnable adapter/launcher in this checkout.",
-                    "",
-                ]
-            )
-
-        dataset_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        generated_paths.append(dataset_path)
-
-    # Keep the historical aggregate .commands.txt path as a small index so
-    # existing log discovery remains useful while actual commands are split.
-    manifest = [
-        "# Generated per-dataset background command files.",
-        "# Run one file with: bash <file>",
-        "# Each file starts its jobs concurrently; GPU assignments are balanced globally.",
-        "# Avoid running too many memory-heavy jobs simultaneously on the same GPU.",
-        "",
-    ]
-    manifest.extend(str(item) for item in generated_paths)
-    collect_argv = []
-    index = 0
-    while index < len(argv):
-        value = argv[index]
-        option = value.split("=", 1)[0]
-        if value == "--dry-run":
-            index += 1
-            continue
-        if option == "--gpus":
-            index += 1
-            if "=" not in value:
-                while index < len(argv) and not argv[index].startswith("-"):
-                    index += 1
-            continue
-        collect_argv.append(value)
-        index += 1
-    collect_command = [
-        args.python or sys.executable,
-        str(Path(__file__).resolve()),
-        *collect_argv,
-        "--collect-only",
-    ]
-    manifest.extend(
-        [
-            "",
-            "# After all jobs finish, collect the combined CSV and TeX reports:",
-            "# " + shlex.join(collect_command),
-        ]
+    all_file = _write_shell(root / "run_all.sh", ["# Sequential execution (safe default)."] +
+                            [shlex.join(["bash", str(item)]) for item in dataset_files])
+    queue_files = []
+    for gpu, files in queues.items():
+        if files:
+            queue_files.append(_write_shell(root / f"gpu_{gpu}.sh", [f"# GPU {gpu}: sequential queue."] +
+                                            [shlex.join(["bash", str(item)]) for item in files]))
+    collect_cmd = planned_invocation(
+        args, argv, datasets=args.datasets, tables=args.tables, method=args.method,
+        gpu=args.gpu, report_root=reports, case=args.case, collect=True,
     )
-    path.write_text("\n".join(manifest) + "\n", encoding="utf-8")
-    return generated_paths
+    collect_file = _write_shell(root / "collect.sh", [shlex.join(collect_cmd)])
+    manifest = [
+        "# Few-shot experiment command index (no training or preprocessing performed).",
+        f"# Shared result directory: {args.result_root}",
+        "# Run EITHER run_all.sh, individual dataset/group scripts, OR one queue per GPU.",
+        "# Do not run overlapping selections simultaneously. No duplicate nohup logs are created.",
+        "# Individual cases retain all selected seeds; the experiment matrix lists each seed.",
+        "", "# All experiments", shlex.join(["bash", str(all_file)]),
+        "", "# Dataset entry points", *[shlex.join(["bash", str(item)]) for item in dataset_files],
+        "", "# Individual experiment groups",
+        *[shlex.join(["bash", str(item)]) for item in group_files.values()],
+        "", "# Optional parallel queues (one process per GPU)",
+        *[shlex.join(["bash", str(item)]) for item in queue_files],
+        "", "# After all selected experiments finish, collect results:",
+        shlex.join(["bash", str(collect_file)]), "# " + shlex.join(collect_cmd), "",
+    ]
+    path.write_text("\n".join(manifest), encoding="utf-8")
+    return group_files, dataset_files, all_file, collect_file, queue_files
 
 
 def save_experiment_matrix(path, args, cells, jobs, command_files):
     """Write an auditable per-run matrix for native, baseline and blocked jobs."""
-    command_by_dataset = dict(zip(args.datasets, command_files))
+    command_by_group = command_files
     gpu_assignments = command_gpu_plan(args, cells)
     records = []
 
@@ -1038,7 +1035,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                     "status": "scheduled",
                     "reason": "",
                     "run_dir": str(output),
-                    "command_file": str(command_by_dataset.get(run.dataset, "")),
+                    "command_file": str(command_by_group.get(("ablation", run.dataset, table), "")),
                     "gpu": gpu_assignments.get(("ablation", run.dataset, table)),
                     "reuse_efficiency": False,
                 }
@@ -1050,8 +1047,8 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
         else ([EFFICIENCY_SHOT] if "efficiency" in args.tables else [])
     )
     for dataset in args.datasets:
-        command_file = str(command_by_dataset.get(dataset, ""))
         for model in comparison_models_for_tables(args, dataset):
+            command_file = str(command_by_group.get(("baseline", dataset, model), ""))
             for shot, aug in comparison_specs_for_model(args, model, dataset):
                 is_main_cell = (
                     "main" in args.tables
@@ -1073,7 +1070,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                             "dataset": dataset,
                             "model": model,
                             "k": shot,
-                            "seq_len": args.seq_len,
+                            "seq_len": effective_lexnet_seqlen(args) if model == "LEXNet" else (5 if model == "NetMamba" else args.seq_len),
                             "aug": aug,
                             "vp": "native",
                             "aux": "",
@@ -1099,13 +1096,13 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
         # HyperTransformer is listed in the manuscript but has no runnable
         # adapter in this checkout. Keep the missing table cells explicit.
         blocked_cells = []
-        if "main" in args.tables:
+        if args.method == "all" and "main" in args.tables:
             blocked_cells.extend(
                 ("main", shot, aug)
                 for shot in args.comparison_shots
                 for aug in args.main_augs
             )
-        if "efficiency" in args.tables and dataset == "sc":
+        if args.method == "all" and "efficiency" in args.tables and dataset == "sc":
             blocked_cells.append(("efficiency", EFFICIENCY_SHOT, "no_aug"))
         for table, shot, aug in blocked_cells:
             records.append(
@@ -1127,7 +1124,7 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                     "status": "blocked",
                     "reason": COMPARISON_UNAVAILABLE["HyperTransformer"],
                     "run_dir": "",
-                    "command_file": command_file,
+                    "command_file": "",
                     "gpu": None,
                     "reuse_efficiency": False,
                 }
@@ -1156,11 +1153,13 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
             "drop_seq_len": effective_min_flow_packets(args),
             "include_udp": args.include_udp,
             "adaptive_kq": args.adaptive_query,
+            "method": args.method,
+            "result_root": str(args.result_root),
             "hypertor_python": args.python,
-            "netmamba_python": pyenv_python("netmamba"),
-            "netmambaplus_python": pyenv_python("netmambaplus"),
+            "netmamba_python": model_python(args, "NetMamba"),
+            "netmambaplus_python": model_python(args, "NetMambaPlus"),
             "gpu_pool": gpu_pool(args),
-            "gpu_allocation": "round_robin_across_all_dataset_table_and_baseline_commands",
+            "gpu_allocation": "round_robin_across_dataset_table_and_baseline_groups",
             "comparison_models": comparison_models_for_tables(args),
             "main_augs": args.main_augs,
             "comparison_pcap_policies": {
@@ -1379,9 +1378,13 @@ class Run:
 def plan(args):
     """Map only the manuscript's Results-section table cells to HyperTor runs."""
     cells = {}
+    if getattr(args, "method", "all") not in ("all", "Ours"):
+        return cells
 
     def add(table, row, col, dataset, k, t, **kw):
-        if table in args.tables and dataset in args.datasets:
+        case = getattr(args, "case", None)
+        if (table in args.tables and dataset in args.datasets
+                and (case is None or case in (row, f"{row}:{col}"))):
             cells[table, row, col] = tuple(
                 Run(dataset, k, t, seed=s, **kw) for s in args.seeds
             )
@@ -1838,6 +1841,33 @@ def _execute_locked(args, cfg, run, spec):
         )
 
 
+
+def execute_comparisons(args, commands):
+    """Execute the same baseline groups shown by dry-run, in the shared root."""
+    import fcntl
+
+    for dataset, model, env, command in commands:
+        if args.gpu == "-1" and model in ("NetMamba", "NetMambaPlus"):
+            print(f"[DISABLED] {model}/{dataset}: CUDA required", flush=True)
+            continue
+        env = dict(env, CUDA_VISIBLE_DEVICES=args.gpu,
+                   BATCH_COMMAND_DIR=str(args.log_root / "baselines" / dataset / model))
+        lock_dir = args.result_root / "comparisons" / model
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (lock_dir / f".{dataset}.lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            # Refuse overwrites in an explicitly shared namespace. Use a new
+            # output directory or select another shot/augmentation/seed.
+            for shot in map(int, env["SHOTS"].split()):
+                for aug in env["AUGS"].split():
+                    for seed in map(int, env["SEEDS"].split()):
+                        out = comparison_result_dir(args, model, dataset, shot, aug, seed)
+                        if out.exists() and any(out.iterdir()):
+                            raise RuntimeError(f"Baseline output already exists: {out}; use a new --output-dir or select missing cases.")
+            print(f"[BASELINE] {model}/{dataset} shots={env['SHOTS']} aug={env['AUGS']} seeds={env['SEEDS']}", flush=True)
+            print(shlex.join(["env", *(f"{k}={v}" for k, v in env.items()), *command]), flush=True)
+            subprocess.run(command, cwd=ROOT, env={**os.environ, **env}, check=True)
+
 def collect(args, cells, jobs):
     report_root = args.report_root or args.result_root
     report_root.mkdir(parents=True, exist_ok=True)
@@ -2095,12 +2125,21 @@ def collect(args, cells, jobs):
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--tables", nargs="+", choices=TABLES, default=list(TABLES))
-    p.add_argument("--datasets", nargs="+", choices=DATASETS, default=list(DATASETS))
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("--method", type=method_name, choices=("all", "Ours", *COMPARISON_LAUNCHERS),
+                   default="all", help="Few-shot method (case-insensitive; hypertor/ours or all)")
+    p.add_argument("--tables", "--table", nargs="+", choices=TABLES, default=list(TABLES))
+    p.add_argument("--datasets", "--dataset", nargs="+", choices=DATASETS, default=list(DATASETS))
+    p.add_argument("--case", help="For --method ours and one table: row or row:column (e.g. fixed3 or 101:10)")
     p.add_argument("--data-root", type=Path, default=ROOT / "data")
-    p.add_argument("--cache-root", type=Path, default=ROOT / "data")
-    p.add_argument("--result-root", type=Path, default=ROOT / "results/ablation")
+    p.add_argument("--cache-root", "--cache-dir", type=Path, default=ROOT / "data")
+    p.add_argument("--data-pcap-dir", type=Path, help="PCAP override for one dataset")
+    p.add_argument("--labels", help="Global class IDs override for one dataset")
+    p.add_argument("--label-map", type=Path, help="Label-map override for one dataset")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--result-root", type=Path, default=ROOT / "results/ablation",
+                        help="Base directory; creates runs/<run-id> for new invocations")
+    output.add_argument("--output-dir", type=Path, help="Exact shared run directory, without another timestamp")
     p.add_argument(
         "--run-id",
         help="Select a timestamped run under RESULT_ROOT/runs for --collect-only.",
@@ -2116,6 +2155,7 @@ def parser():
         help="Directory for the timestamped launcher log and concise command plan",
     )
     p.add_argument("--paths-config", type=Path)
+    p.add_argument("--model-python", help="Override the training interpreter for one baseline method")
     p.add_argument(
         "--python",
         default=None,
@@ -2150,7 +2190,7 @@ def parser():
     )
     p.add_argument("--q", type=int, default=15, help="query flows per class")
     p.add_argument(
-        "--comparison-shots",
+        "--comparison-shots", "--shot",
         type=int,
         nargs="+",
         choices=SHOTS,
@@ -2158,7 +2198,7 @@ def parser():
         help="Shots for the main table and its comparison commands (default: 5 10 20)",
     )
     p.add_argument(
-        "--main-augs",
+        "--main-augs", "--aug",
         nargs="+",
         choices=MAIN_AUGS,
         default=list(MAIN_AUGS),
@@ -2261,7 +2301,7 @@ def parser():
     )
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--sampling-seed", type=int, default=2026)
-    p.add_argument("--seeds", nargs="+", type=int, default=list(range(2026, 2031)))
+    p.add_argument("--seeds", "--seed", nargs="+", type=int, default=list(range(2026, 2031)))
     p.add_argument("--eval-seed", type=int, default=2027)
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
@@ -2274,7 +2314,7 @@ def parser():
     p.add_argument("--lexnet-idle-timeout", type=float, default=None, help="Deprecated: use --idle-timeout")
     p.add_argument("--lexnet-active-timeout", type=int, default=None, help="Deprecated: use --active-timeout")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--dry-run", "--dryrun", action="store_true")
     mode.add_argument("--collect-only", action="store_true")
     return p
 
@@ -2283,6 +2323,20 @@ def main():
     p = parser()
     argv = sys.argv[1:]
     args = p.parse_args(argv)
+    if args.method not in ("all", "Ours") and not any(
+        token.split("=", 1)[0] in ("--tables", "--table") for token in argv
+    ):
+        args.tables = ["main"]
+    if args.case and (args.method != "Ours" or len(args.tables) != 1):
+        p.error("--case requires --method ours and exactly one --table")
+    if args.model_python and args.method in ("all", "Ours"):
+        p.error("--model-python requires one baseline; use --python for HyperTor")
+    if (args.data_pcap_dir or args.labels or args.label_map) and len(args.datasets) != 1:
+        p.error("--data-pcap-dir/--labels/--label-map require exactly one dataset")
+    if len(set(args.datasets)) != len(args.datasets) or len(set(args.tables)) != len(args.tables):
+        p.error("Datasets and tables must not contain duplicates")
+    if args.output_dir and args.run_id:
+        p.error("--output-dir and --run-id are mutually exclusive")
     shared_seq_len_was_set = any(
         token in ("--seq-len", "--seqlen")
         or token.startswith("--seq-len=")
@@ -2355,9 +2409,13 @@ def main():
         setattr(args, name, getattr(args, name).expanduser().resolve())
     args.base_result_root = args.result_root
 
-    # Each invocation owns a separate result namespace; rerunning the same
-    # experiment can never overwrite checkpoints or metrics from an earlier run.
-    if not args.collect_only:
+    # New batch invocations are timestamped. An explicit output directory
+    # allows independently launched cases and collection to share a namespace.
+    if args.output_dir is not None:
+        args.result_root = args.output_dir.expanduser().resolve()
+        args.base_result_root = args.result_root
+        args.run_id = args.result_root.name
+    elif not args.collect_only:
         if args.run_id:
             p.error("--run-id is only valid with --collect-only")
         args.run_id = time.strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}"
@@ -2390,6 +2448,8 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
     args.gpu = devices[0]
+    if not (args.dry_run or args.collect_only) and args.gpu == "-1" and args.method in ("NetMamba", "NetMambaPlus"):
+        p.error(f"{args.method} requires CUDA")
     # Resolve once so command scripts and the experiment matrix agree.
     args.gpus = devices if args.dry_run and devices != ["-1"] else None
 
@@ -2405,22 +2465,32 @@ def main():
     log_context = start_batch_logging(args)
     try:
         cfg = read_config(args.paths_config)
+        if args.data_pcap_dir or args.labels or args.label_map:
+            cfg = dict(cfg)
+            dataset_cfg = dict(cfg.get(args.datasets[0], {}))
+            for name, value in (("pcap", args.data_pcap_dir), ("labels", args.labels), ("label_map", args.label_map)):
+                if value is not None:
+                    dataset_cfg[name] = str(value)
+            cfg[args.datasets[0]] = dataset_cfg
         cells = plan(args)
         version = code_hash()
         jobs = {r: job(args, cfg, r, version) for rs in cells.values() for r in rs}
-        if not cells:
-            p.error("No experiments match --tables/--datasets")
+        baseline_commands = list(comparison_commands(args, cfg))
+        if not cells and not baseline_commands:
+            p.error("No runnable experiments match --method/--tables/--datasets/--case/--aug")
 
-        print(f"{len(cells)} table cells / {len(jobs)} unique runs", flush=True)
+        print(f"{len(cells)} HyperTor table cells / {len(jobs)} unique HyperTor runs; "
+              f"{len(baseline_commands)} baseline launcher groups", flush=True)
+        print(f"[RESULT ROOT] {args.result_root}", flush=True)
         print(f"[LOG] command plan/log: {log_context[3]}", flush=True)
         if not args.collect_only:
             print(f"[GPU] selected devices: {','.join(gpu_pool(args))}", flush=True)
         if args.dry_run:
-            command_files = save_dry_run_commands(
-                log_context[3], args, cfg, jobs, sys.argv[1:]
+            groups, dataset_files, all_file, collect_file, queue_files = save_dry_run_commands(
+                log_context[3], args, cfg, cells, argv
             )
             matrix_json, matrix_csv, matrix_counts = save_experiment_matrix(
-                log_context[3], args, cells, jobs, command_files
+                log_context[3], args, cells, jobs, groups
             )
             print(f"[DRY-RUN] command manifest: {log_context[3]}", flush=True)
             print(
@@ -2432,14 +2502,19 @@ def main():
                 f"disabled={matrix_counts['disabled_records']})",
                 flush=True,
             )
-            for command_file in command_files:
+            for command_file in dataset_files:
                 print(f"[DRY-RUN] dataset commands: {command_file}", flush=True)
+            print(f"[DRY-RUN] {len(groups)} experiment group scripts; run all: bash {all_file}", flush=True)
+            for queue_file in queue_files:
+                print(f"[DRY-RUN] optional GPU queue: bash {queue_file}", flush=True)
+            print(f"[DRY-RUN] collect: bash {collect_file}", flush=True)
             return
 
         try:
             if not args.collect_only:
                 for run, spec in jobs.items():
                     execute(args, cfg, run, spec)
+                execute_comparisons(args, baseline_commands)
         finally:
             collect(args, cells, jobs)
     finally:
@@ -2447,12 +2522,4 @@ def main():
 
 
 if __name__ == "__main__":
-    """python scripts/run_experiments.py \
-        --tables main tcpaug vp component cost efficiency auxiliary \
-        --datasets cicdarknet tcub safesurf2025 sc \
-        --comparison-shots 5 10 20 \
-        --q 15 \
-        --adaptive-query \
-        --dry-run
-    """
     main()
