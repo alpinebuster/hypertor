@@ -6036,4 +6036,4 @@ gpu = ["onnx", "onnx-graphsurgeon", "onnxruntime", "onnxruntime-tools", "tensorr
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.15"
-content-hash = "15b98eea8acf18c429bfaef68dd5fdcd7cef2a766bb4fc85df1602f362225cc1"
+content-hash = "0951da1ccd6605196c8ef65c18cd74c5731bc33c02b1f746bdb7b745d2758cf8"

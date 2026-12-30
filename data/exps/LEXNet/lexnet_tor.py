@@ -1531,7 +1531,7 @@ def parser():
         help="Maximum raw packets stored per flow; defaults to --seqlen and must be >= it",
     )
 
-    p.add_argument("--active-timeout", type=int, default=120.0)
+    p.add_argument("--active-timeout", type=int, default=120)
     for k, v in dict(
         idle_timeout=120.0,
         train_fraction=0.8,

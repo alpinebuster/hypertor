@@ -715,6 +715,38 @@ def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
     assert len(parsed.read_text().splitlines()) == 2
 
 
+@pytest.mark.parametrize("augment_individually", [False, True])
+@pytest.mark.parametrize("random_config_enabled", [False, True])
+def test_disabled_image_augmentation_does_not_need_torchvision(
+    monkeypatch, augment_individually, random_config_enabled
+):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def without_torchvision(name, *args, **kwargs):
+        if name == "torchvision" or name.startswith("torchvision."):
+            raise AssertionError("Disabled image augmentation imported torchvision")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_torchvision)
+    from hypertor.core import datasets
+
+    random_config = (
+        datasets.RandomizedAugmentationConfig(
+            smooth_probability=0.0, negate_probability=0.0
+        )
+        if random_config_enabled
+        else None
+    )
+    augmentation = datasets.AugmentationConfig(random_config=random_config)
+    samples = torch.arange(24, dtype=torch.float32).reshape(2, 1, 3, 4)
+    result = augmentation.process(
+        samples, augment_individually=augment_individually
+    )
+    torch.testing.assert_close(result, samples, rtol=0, atol=0)
+
+
 def test_existing_task_generator_consumes_new_shape(setup_data):
     from hypertor.core import datasets
 

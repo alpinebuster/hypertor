@@ -7,8 +7,9 @@ window.  This module reproduces that byte layout directly from the original
 capture frames returned by DarkFlow's native FrameReader; no Scapy objects or
 per-packet Python dissection are required.
 
-Only link-layer formats accepted by DarkFlow's packet decoder are handled:
-Ethernet (including one 802.1Q tag) and Linux cooked capture v1.
+The native parser matches the ordinary IP/TCP/UDP byte layout without
+constructing packet objects. Application-specific dissectors may recognize a
+different Raw layer; this is not a general replacement for every dissector.
 """
 
 from __future__ import annotations
@@ -28,6 +29,10 @@ class NativePacketView:
     header: bytes
     payload: bytes
     transport_offset: int | None
+
+    @property
+    def source_ip(self) -> bytes:
+        return self.ip_packet[12:16] if self.ip_version == 4 else self.ip_packet[8:24]
 
 
 def _network_payload(frame: bytes, linktype: int) -> tuple[int, int] | None:
@@ -88,6 +93,61 @@ def _network_payload(frame: bytes, linktype: int) -> tuple[int, int] | None:
         return None
     return ether_type, offset
 
+def _complete_dns_message(data: bytes) -> bool:
+    """Recognize a complete ordinary DNS message (including compressed names)."""
+    if len(data) < 12:
+        return False
+    counts = [int.from_bytes(data[i:i + 2], "big") for i in (4, 6, 8, 10)]
+    if sum(counts) > len(data):
+        return False
+    offset = 12
+
+    def name_end(pos):
+        while pos < len(data):
+            n = data[pos]
+            pos += 1
+            if n == 0:
+                return pos
+            if n & 0xc0 == 0xc0:
+                if pos < len(data) and ((n & 0x3f) << 8 | data[pos]) < pos - 1:
+                    return pos + 1
+                return None
+            if n > 63 or pos + n > len(data):
+                return None
+            pos += n
+        return None
+
+    for count, question in ((counts[0], True), (sum(counts[1:]), False)):
+        for _ in range(count):
+            end = name_end(offset)
+            fixed = 4 if question else 10
+            if end is None or end + fixed > len(data):
+                return False
+            offset = end + fixed
+            if not question:
+                offset += int.from_bytes(data[end + 8:end + 10], "big")
+                if offset > len(data):
+                    return False
+    return offset == len(data)
+
+
+def _raw_transport_payload(packet, protocol, transport_offset, payload, padding=b""):
+    # DNS is one common application dissector loaded by the original encoder.
+    # Only classify a complete DNS message; truncated data remains Raw.
+    if transport_offset is not None and protocol in (6, 17):
+        ports = (int.from_bytes(packet[transport_offset:transport_offset + 2], "big"),
+                 int.from_bytes(packet[transport_offset + 2:transport_offset + 4], "big"))
+        if 53 in ports or (protocol == 17 and 5353 in ports):
+            if protocol == 6:
+                if len(payload) >= 2 and int.from_bytes(payload[:2], "big") == len(payload) - 2:
+                    if _complete_dns_message(payload[2:]):
+                        return b""
+            elif _complete_dns_message(payload):
+                return b""
+    # bytes(Raw) includes its descendant Padding layer, if present.
+    return payload + padding if payload else b""
+
+
 def _ipv4_view(
     packet: bytes,
     ordinal: int,
@@ -137,15 +197,15 @@ def _ipv4_view(
             wirelen,
             4,
             protocol,
-            ip_packet,
+            packet,
             ip_packet[:payload_offset],
-            raw_payload,
+            _raw_transport_payload(ip_packet, protocol, transport_offset, raw_payload, packet[payload_end:]),
             transport_offset,
         )
     elif protocol == 1:  # ICMPv4
         if len(ip_packet) < ihl + 8:
             return None
-        payload_offset = ihl + 8
+        payload_offset = min(len(ip_packet), ihl + (20 if ip_packet[ihl] in (13, 14) else 12 if ip_packet[ihl] in (17, 18) else 8))
     else:
         # For protocols without a decoded transport layer, Scapy's Raw layer
         # starts directly after the IPv4 header.
@@ -158,9 +218,10 @@ def _ipv4_view(
         wirelen,
         4,
         protocol,
-        ip_packet,
+        packet,
         ip_packet[:payload_offset],
-        ip_packet[payload_offset:],
+        _raw_transport_payload(ip_packet, protocol, transport_offset,
+                               ip_packet[payload_offset:], packet[len(ip_packet):]),
         transport_offset,
     )
 
@@ -265,9 +326,9 @@ def _ipv6_view(
             wirelen,
             6,
             next_header,
-            ip_packet,
+            packet,
             ip_packet[:payload_offset],
-            raw_payload,
+            _raw_transport_payload(ip_packet, next_header, transport_offset, raw_payload, packet[payload_end:]),
             transport_offset,
         )
     elif next_header == 58:  # ICMPv6
@@ -288,9 +349,12 @@ def _ipv6_view(
         wirelen,
         6,
         next_header,
-        ip_packet,
+        packet,
         ip_packet[:payload_offset],
-        ip_packet[payload_offset:],
+        _raw_transport_payload(ip_packet, next_header, transport_offset,
+                               b"" if next_header == 58 and not non_initial_fragment
+                               and ip_packet[offset] in (128, 129) else ip_packet[payload_offset:],
+                               packet[len(ip_packet):]),
         transport_offset,
     )
 
@@ -329,7 +393,7 @@ def encode_packet_bytes(
     if packet is None or (ipv4_only and packet.ip_version != 4):
         return bytes(total)
 
-    header = bytearray(packet.header)
+    header = bytearray(packet.ip_packet)
     if zero_ip:
         if packet.ip_version == 4 and len(header) >= 20:
             header[12:20] = b"\x00" * 8
@@ -345,6 +409,14 @@ def encode_packet_bytes(
         start = packet.transport_offset
         header[start : start + 4] = b"\x00" * 4
 
-    header_part = bytes(header[:header_bytes]).ljust(header_bytes, b"\x00")
+    # Match the original hex-string replace, not merely removing a suffix.
+    # Padding stays in the IP serialization unless it belongs to Raw.
+    # An identical payload pattern
+    # in a header is removed too. Checksums from the capture are preserved.
+    if packet.payload:
+        header_hex = header.hex().replace(packet.payload.hex(), "")
+        header_part = bytes.fromhex(header_hex[:2 * header_bytes].ljust(2 * header_bytes, "0"))
+    else:
+        header_part = bytes(header[:header_bytes]).ljust(header_bytes, b"\x00")
     payload_part = packet.payload[:payload_bytes].ljust(payload_bytes, b"\x00")
     return header_part + payload_part

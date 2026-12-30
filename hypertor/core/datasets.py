@@ -104,16 +104,20 @@ class AugmentationConfig:
 
         self.size.assign_uniform(1.0)
 
-    def _build_transform(self) -> T.Compose:
+    def _build_transform(self) -> Callable[[torch.Tensor], torch.Tensor]:
         cfg = self.random_config
-        transforms: list[Callable[[torch.Tensor], torch.Tensor]] = []
         if cfg is None:
-            return T.Compose(transforms)
+            return torch.nn.Identity()
 
-        if cfg.smooth_probability > 0.0 and self.smooth.value:
+        smooth = cfg.smooth_probability > 0.0 and self.smooth.value
+        negate = cfg.negate_probability > 0.0 and self.negate.value
+        if not (smooth or negate):
+            return torch.nn.Identity()
+
+        transforms: list[Callable[[torch.Tensor], torch.Tensor]] = []
+        if smooth:
             transforms.append(T.GaussianBlur(kernel_size=3))
-
-        if cfg.negate_probability > 0.0 and self.negate.value:
+        if negate:
             transforms.append(T.RandomInvert(p=1.0))
 
         return T.Compose(transforms)

@@ -10,12 +10,12 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from darkflow.plist import PacketList
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from hypertor.core.episode_capacity import required_test_flows
 from hypertor.core import pcap_cache as pc
-from hypertor.aug.tcp.netmambaplus import native_sequence_from_raw
+from hypertor.aug.tcp.netmambaplus import upstream_capture_sequence
+from hypertor.core.native_bytes import encode_packet_bytes
 from hypertor.core.episode_capacity import rebalance_split_counts
 
 NAMES = ("Browsing", "Chat", "Email", "File Transfer", "P2P", "Audio", "Video", "VoIP")
@@ -25,6 +25,7 @@ PAYLOAD_BYTES = 80
 BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
 BYTE_BACKEND = "darkflow"
+BYTE_SOURCE = "darkflow_frame_decoder"
 BYTE_ENCODING = {
     "packet_count": BYTE_PACKET_NUM,
     "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
@@ -36,7 +37,7 @@ BYTE_ENCODING = {
     "byte_length": BYTE_LEN,
     "merge_packet_bytes": True,
 }
-CACHE_SCHEMA = 14
+CACHE_SCHEMA = 15
 NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES = (
     "pkt_dir_seq",
     "pkt_len_seq",
@@ -122,8 +123,8 @@ def make_encoder(args):
         for index, packet in enumerate(packets):
             encoded = encode_packet_bytes(
                 packet,
-                header_bytes=BYTE_HEADER_BYTES,
-                payload_bytes=BYTE_PAYLOAD_BYTES,
+                header_bytes=HEADER_BYTES,
+                payload_bytes=PAYLOAD_BYTES,
                 ipv4_only=False,
                 zero_ip=zero_ip_port,
                 zero_ports=zero_ip_port,
@@ -145,9 +146,15 @@ def replay_test_flows(path, database, wanted_ids, args, pc, encode):
         if expected.shape[1] < args.min_flow_packets:
             raise RuntimeError(f"Selected flow {flow.identity} has insufficient packets")
         # Keep the exact capture-order time row for FT; encode IAT separately.
-        return encode(prefix), expected.copy(), int(flow.protocol)
+        sizes, iat = upstream_capture_sequence(
+            prefix, lengths, times, args.size_key,
+            zero_ip_port=canonical_debias(args.debias) == "zero_ip_port",
+            seq_len=args.seqlen,
+        )
+        return encode(prefix[:BYTE_PACKET_NUM]), expected.copy(), int(flow.protocol), sizes, iat
 
-    return pc._replay_selected_flows(path, database, wanted_ids, paired)
+    return pc._replay_selected_flows(path, database, wanted_ids, paired,
+                                     byte_packet_limit=max(BYTE_PACKET_NUM, args.seqlen))
 
 
 def expected_rows(manifest, pool="test"):
@@ -215,7 +222,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
             if (
                 protocols.shape != (m,)
                 or protocols.dtype != np.uint8
-                or not np.isin(protocols, [0, 6, 17]).all()
+                or not np.isin(protocols, [1, 6, 17, 58]).all()
             ):
                 return False
             raw, headers = z["raw_sequence"], z["tcp_headers"]
@@ -232,7 +239,7 @@ def read_valid_cache(path, key, manifest, args, signature=None):
             lim = 3000 if args.size_key == "signed_sizes" else 1500
             for name, shape, lower, upper in (
                 ("sizes", (m, args.seqlen), 0, lim),
-                ("intervals", (m, args.seqlen), 0.5, 1),
+                ("intervals", (m, args.seqlen), -np.inf, np.inf),
                 ("aug_sizes", (m, 0, args.seqlen), 0, lim),
                 ("aug_intervals", (m, 0, args.seqlen), 0.5, 1),
             ):
@@ -337,15 +344,17 @@ def prepare(args):
     pool = getattr(args, "pool", "test")
     active = tr if pool == "train" else te
     digest = pc._digest(manifest)
-    length_definition = "Raw pkt_len_seq (IP length), independent of byte replay"
-    encoder_root = upstream_paths(args.netmambaplus_root)
+    length_definition = "Captured frame length (len(packet)), signed after IP debias"
+    encoder_root = Path(args.netmambaplus_root).expanduser().resolve()
+    if not (encoder_root / "dataset_scripts" / "dataset_mm_bi_common.py").is_file():
+        raise FileNotFoundError(f"Not a NetMamba+ repository: {encoder_root}")
     encoder_files = {
         str(f.relative_to(encoder_root)): pc._file_sha256(f)
         for f in sorted(encoder_root.rglob("*.py"))
         if f.is_file()
     }
     signature = {
-        "schema": "netmambaplus-hypertor-clean-paired-v9-bi-byte-layout",
+        "schema": "netmambaplus-hypertor-clean-paired-v10-capture-layout",
         "pool": pool,
         "dataset": args.dataset,
         "root": str(root),
@@ -378,6 +387,7 @@ def prepare(args):
         "byte_encoding": BYTE_ENCODING,
         "byte_debias": canonical_debias(args.debias),
         "sequence_source_features": list(NETMAMBAPLUS_SEQUENCE_SOURCE_FEATURES),
+        "clean_sequence_source": "darkflow_frame_reader_captured_length_source_ip_timestamp_ns",
         "native_representation": {
             "flow_mode": "bi",
             "size_key": args.size_key,
@@ -396,6 +406,8 @@ def prepare(args):
         "query_augmentation": False,
         "encoder_files": encoder_files,
         "adapter_sha256": pc._file_sha256(Path(__file__)),
+        "native_byte_parser_sha256": pc._file_sha256(Path(pc.__file__).with_name("native_bytes.py")),
+        "capture_sequence_encoder_sha256": pc._file_sha256(Path(pc.__file__).parents[1] / "aug/tcp/netmambaplus.py"),
     }
     key = pc._digest(signature)
     out = (
@@ -431,9 +443,8 @@ def prepare(args):
         raw_sequences, tcp_headers = [], []
         for c, refs in sorted(active.items()):
             for db, identity, _ in refs:
-                b, raw, protocol = paired[Path(db)][int(identity)]
+                b, raw, protocol, s, t = paired[Path(db)][int(identity)]
                 raw_prefix = pc._fit(raw, args.seqlen)
-                s, t = native_sequence_from_raw(raw_prefix, args.size_key, seq_len=args.seqlen)
                 raw_sequences.append(raw_prefix)
                 headers = pc._load_tcp_headers(Path(db), int(identity))
                 if len(headers) != raw.shape[1]:
@@ -479,13 +490,14 @@ def prepare(args):
             "byte_encoding": BYTE_ENCODING,
             "byte_debias": canonical_debias(args.debias),
             "byte_backend": BYTE_BACKEND,
-            "byte_source": "darkflow_frame_decoder",
+            "byte_source": BYTE_SOURCE,
             "length_definition": length_definition,
             "sequence_source": sequence_source,
             "iat_unit": "seconds",
-            "raw_time_representation": "capture_order_relative_microseconds",
-            "iat_policy": "stable_chronological_difference_after_augmentation",
-            "direction_definition": "First-observed bidirectional endpoint",
+            "raw_time_representation": "capture_order_relative_microseconds (augmentation only)",
+            "clean_sequence_source": "darkflow_frame_reader_captured_length_source_ip_timestamp_ns",
+            "iat_policy": "capture_order_adjacent_ns_difference_rounded_6_decimals",
+            "direction_definition": "Source IP compared with first captured source IP after debias",
             "effective_capture_modes": capture_modes,
             "effective_parser_backends": sorted(
                 {str(row.get("parser_backend")) for row in capture_modes}
@@ -510,7 +522,7 @@ def prepare(args):
             "deduplicate": args.deduplicate,
             "protocol_counts": {
                 str(proto): int(np.sum(np.asarray(protocols) == proto))
-                for proto in (0, 6, 17)
+                for proto in (1, 6, 17, 58)
             },
             "tcp_config": None,
         }
@@ -624,7 +636,6 @@ def main():
         default=2026,
     )
     p.add_argument("--train-fraction", type=float, default=0.8)
-    p.add_argument("--val-fraction", type=float, default=0.1)
     p.add_argument("--val-fraction", type=float, default=0.1)
     p.add_argument("--k-shot", type=int, default=10)
     p.add_argument("--q-query", type=int, default=15)

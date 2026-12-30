@@ -33,6 +33,31 @@ def native_sequence(lengths, iat, size_key, seq_len=DEFAULT_SEQUENCE_LENGTH):
     return size, times
 
 
+def upstream_capture_sequence(packets, lengths, timestamps_ns, size_key, *, zero_ip_port, seq_len):
+    """Reproduce get_chunk_feature + process_bi_flow_data for clean replay."""
+    n = min(len(lengths), int(seq_len))
+    if not n or len(timestamps_ns) != len(lengths) or len(packets) < n:
+        raise ValueError("unaligned original frame metadata")
+    packets = packets[:n]
+    if any(p is None for p in packets):
+        raise ValueError("NetMamba+ requires an IP layer for every retained packet")
+    origin = packets[0].source_ip
+    signed = [int(lengths[i]) * (1 if zero_ip_port or p.source_ip == origin else -1)
+              for i, p in enumerate(packets)]
+    iat = [0.0] + [round((timestamps_ns[i] - timestamps_ns[i-1]) / 1e9, 6)
+                   for i in range(1, n)]
+    # Use upstream clipping and padding, and the exact upstream expression for
+    # capture-order IAT, including negative (out-of-order) timestamps.
+    size, times = native_sequence(signed, np.zeros(n), size_key, seq_len=seq_len)
+    try:
+        times[:n] = [1 / (1 + 1 / (1 + x)) for x in iat]
+    except ZeroDivisionError as exc:
+        raise ValueError("Capture IAT is singular in upstream NetMamba+ normalization") from exc
+    if not np.isfinite(times).all():
+        raise ValueError("Non-finite upstream IAT")
+    return size, times
+
+
 def native_sequence_from_raw(raw, size_key, seq_len=DEFAULT_SEQUENCE_LENGTH):
     """Encode size and IAT from raw timestamps, not an already encoded IAT."""
     seq, _ = chronological_sequence(raw)

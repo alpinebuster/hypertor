@@ -22,6 +22,7 @@ PROJECT_ROOT="$(cd -- "$HERE/../../.." && pwd)"
 : "${HYPERTOR_PYTHON:=python}"
 : "${NETMAMBAPLUS_PYTHON:=${NETMAMBA_PYTHON:-python}}" # NETMAMBA_PYTHON remains a legacy alias.
 : "${CUDA_VISIBLE_DEVICES:=0}"
+: "${FLOW_MODE:=bi}"
 : "${SIZE_KEY:=signed_sizes}"
 : "${DEBIAS:=zero_ip_port}"
 : "${AUG_VARIANTS:=0}"

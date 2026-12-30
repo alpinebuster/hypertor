@@ -38,6 +38,25 @@ from hypertor.core.transformer import (  # noqa: E402
 )
 
 
+def test_vendored_protonet_does_not_import_torchvision():
+    import subprocess
+
+    code = """
+import sys
+from importlib.abc import MetaPathFinder
+class NoVision(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'torchvision' or fullname.startswith('torchvision.'):
+            raise RuntimeError('unrelated torchvision import: ' + fullname)
+sys.meta_path.insert(0, NoVision())
+sys.path.insert(0, sys.argv[1])
+from easyfsl.methods import PrototypicalNetworks
+from easyfsl.methods.prototypical_networks import PrototypicalNetworks as Direct
+assert PrototypicalNetworks is Direct
+"""
+    subprocess.run([sys.executable, "-c", code, str(PROTONET_DIR)], check=True)
+
+
 def test_maml_support_and_query_losses_are_reference_cross_entropy():
     torch.manual_seed(3)
     net = nn.Linear(4, 3)

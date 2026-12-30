@@ -3,7 +3,7 @@ import math
 import torch
 from torch import nn
 
-from hypertor.core.common import OptimizerConfig
+from hypertor.core.common import OptimizerConfig, TrainConfig
 from hypertor.core.initialization import init_glorot_uniform
 from hypertor.core.transformer import EncoderDecoderModel, TransformerParams
 from hypertor.core.util import make_optimizer
@@ -13,57 +13,44 @@ def test_dense_layers_use_tensorflow_glorot_uniform_defaults():
     layer = nn.Linear(7, 5)
     init_glorot_uniform(layer)
     bound = math.sqrt(6.0 / (7 + 5))
-    assert float(layer.weight.abs().max()) <= bound + 1e-6
+    assert float(layer.weight.detach().abs().max()) <= bound + 1e-6
     assert torch.count_nonzero(layer.bias) == 0
 
 
-def test_transformer_dropout_remains_active_during_meta_evaluation():
+def test_transformer_dropout_follows_module_training_mode():
     params = TransformerParams(
-        d_model=8,
-        num_heads=2,
-        d_ff=16,
-        num_encoder_layers=1,
-        num_decoder_layers=1,
-        dropout_rate=0.5,
-        layer_dropout_prob=0.0,
+        query_key_dim=8, internal_dim=16, num_layers=1, heads=2, dropout_rate=0.5,
     )
-    model = EncoderDecoderModel(params).eval()
+    model = EncoderDecoderModel(params)
     inputs = torch.randn(2, 4, 8)
 
     torch.manual_seed(101)
-    _, stochastic_a = model(inputs, is_training=True)
-    _, stochastic_b = model(inputs, is_training=True)
+    model.train()
+    stochastic_a = model(inputs)
+    stochastic_b = model(inputs)
     assert not torch.allclose(stochastic_a, stochastic_b)
 
-    _, deterministic_a = model(inputs, is_training=False)
-    _, deterministic_b = model(inputs, is_training=False)
-    assert torch.allclose(deterministic_a, deterministic_b)
+    model.eval()
+    deterministic_a = model(inputs)
+    deterministic_b = model(inputs)
+    torch.testing.assert_close(deterministic_a, deterministic_b)
 
 
-def test_hypertransformer_optimizer_matches_reference_sgd_decay():
+def test_hypertor_optimizer_uses_adamw_with_warmup_cosine_decay():
     model = nn.Linear(2, 1)
     optimizer, scheduler = make_optimizer(
+        TrainConfig(train_steps=6),
+        OptimizerConfig(learning_rate=0.1, push_warmup_steps=2),
         model,
-        None,
-        OptimizerConfig(
-            learning_rate=0.1,
-            learning_rate_decay_steps=2,
-            learning_rate_decay_rate=0.5,
-        ),
     )
-
-    assert isinstance(optimizer, torch.optim.SGD)
-    assert optimizer.defaults["momentum"] == 0.0
-    assert optimizer.defaults["weight_decay"] == 0.0
-    assert optimizer.param_groups[0]["lr"] == 0.1
-
-    for _ in range(2):
+    assert isinstance(optimizer, torch.optim.AdamW)
+    for expected in (0.05, 0.1, 0.08535533905932738, 0.05, 0.01464466094067263, 0.0):
         optimizer.step()
         scheduler.step()
-    assert math.isclose(optimizer.param_groups[0]["lr"], 0.05, rel_tol=1e-7)
+        assert math.isclose(optimizer.param_groups[0]["lr"], expected, abs_tol=1e-8)
 
 
-def test_layerwise_deterministic_inference_inverts_cnn_training_flag():
+def test_layerwise_forward_preserves_cnn_training_flag():
     import inspect
 
     from hypertor.core.layerwise import LayerwiseModel
@@ -92,13 +79,13 @@ def test_layerwise_deterministic_inference_inverts_cnn_training_flag():
                 kwargs[parameter.name] = None
         dummy = DummyLayerwise()
         LayerwiseModel.forward(dummy, **kwargs)
-        assert dummy.cnn_training is (not deterministic)
+        assert dummy.cnn_training is deterministic
 
 
 def test_reference_batch_norm_uses_current_batch_statistics_in_eval():
     from hypertor.core.normalization import HyperTransformerBatchNorm2d
 
-    norm = HyperTransformerBatchNorm2d(1, eps=1e-3, momentum=0.01)
+    norm = HyperTransformerBatchNorm2d(1)
     norm.eval()
     first = norm(torch.tensor([[[[1.0, 3.0]]]]))
     second = norm(torch.tensor([[[[10.0, 14.0]]]]))
@@ -107,7 +94,7 @@ def test_reference_batch_norm_uses_current_batch_statistics_in_eval():
 
 
 def test_reference_transformer_dropout_and_optimizer_defaults():
-    assert TransformerParams().dropout_rate == 0.1
+    assert TransformerParams(query_key_dim=8, internal_dim=16, num_layers=1).dropout_rate == 0.1
     optimizer_config = OptimizerConfig()
     assert optimizer_config.learning_rate == 1e-3
-    assert optimizer_config.learning_rate_decay_rate == 1.0
+    assert optimizer_config.lr_decay_rate == 1.0

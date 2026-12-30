@@ -15,12 +15,13 @@ from hypertor.core import pcap_cache as pc
 
 def _native_module():
     if os.environ.get("DARKFLOW_REQUIRE_NATIVE") == "1":
-        return pc._load_darkflow_native()
+        return pc._load_darkflow_flow_native()
     return pytest.importorskip("darkflow_native")
 
 
 def _tcp(
-    reverse=False, flags=0x12, df=True, mf=False, options=False, seq=10, ack=0
+    reverse=False, flags=0x12, df=True, mf=False, options=False, seq=10, ack=0,
+    ttl=64, window=4096,
 ):
     src, dst = b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02"
     sport, dport = 12345, 443
@@ -35,7 +36,7 @@ def _tcp(
         ack,
         (5 + len(tcp_options) // 4) << 4,
         flags,
-        4096,
+        window,
         0,
         0,
     ) + tcp_options
@@ -46,7 +47,7 @@ def _tcp(
         20 + len(transport),
         0,
         (0x4000 if df else 0) | (0x2000 if mf else 0),
-        64,
+        ttl,
         6,
         0,
         src,
@@ -179,16 +180,11 @@ def _collect(reader):
     return flows, stats
 
 
-def _feature_matrix(flow):
-    n = min(int(flow[3]), 4096)
-    return np.frombuffer(flow[7], dtype="<f8").reshape(15, n)
-
-
 def test_binding_exposes_only_flow_and_frame_readers():
     module = _native_module()
     assert module.API_VERSION == pc.DARKFLOW_API_VERSION
     assert module.FLOW_API_VERSION == pc.DARKFLOW_FLOW_API_VERSION
-    assert list(module.FEATURE_NAMES) == pc.FEATURE_NAMES
+    assert tuple(module.FEATURE_NAMES) == pc.FEATURE_NAMES
     assert hasattr(module, "FlowReader")
     assert hasattr(module, "FrameReader")
     assert not hasattr(module, "PcapReader")
@@ -241,8 +237,9 @@ def test_protocol_filter_and_frame_reader_return_original_capture_bytes(tmp_path
         module.FlowReader(str(source), include_udp=False, packet_limit=8)
     )
     all_flows, all_stats = _collect(
-        module.FlowReader(str(source), include_udp=True, packet_limit=8)
+        module.FlowReader(str(source), packet_limit=8)
     )
+    # The native default must match the CLI: TCP, UDP, ICMP and ICMPv6.
     assert sum(flow[3] for flow in tcp_flows) == 1
     assert sum(flow[3] for flow in all_flows) == 4
     assert tcp_stats[1] == 1
@@ -260,7 +257,6 @@ def test_protocol_filter_and_frame_reader_return_original_capture_bytes(tmp_path
 
 def test_byte_replay_uses_darkflow_ordinals_and_frame_reader(tmp_path):
     _native_module()
-    pytest.importorskip("scapy.all")
     frames = _frames()
     source = _pcap(tmp_path / "byte-replay.pcap", frames)
     options = pc.PcapOptions(packet_limit=2, include_udp=True)
@@ -269,11 +265,11 @@ def test_byte_replay_uses_darkflow_ordinals_and_frame_reader(tmp_path):
 
     def encode(flow, raw, prefix, lengths, times):
         assert len(prefix) == flow.full_n == 4
-        assert bytes(prefix[0]) == frames[0][1]
+        assert prefix[0].ip_packet == frames[0][1][14:]
         assert lengths == [len(frames[0][1]), len(frames[1][1])]
         # Sequence timestamps are microsecond-based; raw-byte timestamps retain
         # the original nanosecond capture clock.
-        assert abs((times[1] - times[0]) - 0.0000004) < 1e-12
+        assert times[1] - times[0] == 400
         assert raw.shape == (15, 2)
         return raw.shape
 
@@ -315,12 +311,11 @@ def test_active_timeout_is_strict_and_starts_new_generation(tmp_path):
     assert [(flow[0], flow[3]) for flow in flows] == [(0, 2), (2, 2)]
 
 
-def test_native_reader_recovers_truncated_tail_and_frame_reader_keeps_prefix(tmp_path):
+def test_native_reader_reports_truncated_tail_and_frame_reader_keeps_prefix(tmp_path):
     module = _native_module()
     frames = [(0, _tcp(flags=2)), (1000, _tcp(flags=0x10)), (2000, _tcp(flags=4))]
     clean = _pcap(tmp_path / "clean.pcap", frames)
     source = _pcap(tmp_path / "tail.pcap", [*frames, (3000, _udp())])
-    offset = clean.stat().st_size
     source.write_bytes(source.read_bytes()[:-3])
 
     expected, expected_stats = _collect(module.FlowReader(str(clean), include_udp=True))
@@ -328,11 +323,17 @@ def test_native_reader_recovers_truncated_tail_and_frame_reader_keeps_prefix(tmp
     actual, stats = _collect(reader)
     assert actual == expected
     assert stats == expected_stats
-    assert reader.truncated_tail_offset == offset
+    assert reader.read_error is not None
 
     frame_reader = module.FrameReader(str(source))
     selected = frame_reader.read_selected([0, 1, 2])
     assert [row[0] for row in selected] == [0, 1, 2]
+
+    cache = tmp_path / "cache"
+    inventory_entry = {"path": source.name, **pc._stat(source)}
+    with pytest.raises(pc.PcapReadError):
+        pc._raw_cache(tmp_path, inventory_entry, cache, pc.PcapOptions())
+    assert not list(cache.rglob("*.sqlite3"))
 
 
 def test_corrupt_timestamp_fraction_is_fatal_and_cache_is_not_published(tmp_path):
@@ -342,8 +343,9 @@ def test_corrupt_timestamp_fraction_is_fatal_and_cache_is_not_published(tmp_path
     struct.pack_into("<I", data, 24 + 4, 1_000_000_000)
     source.write_bytes(data)
 
-    with pytest.raises(RuntimeError, match="timestamp fraction out of range"):
-        _collect(module.FlowReader(str(source), include_udp=True))
+    reader = module.FlowReader(str(source), include_udp=True)
+    _collect(reader)
+    assert "timestamp fraction out of range" in reader.read_error
     options = pc.PcapOptions()
     output = tmp_path / "raw.sqlite3"
     with pytest.raises(RuntimeError, match="timestamp fraction out of range"):
@@ -386,61 +388,17 @@ def test_pcapng_uses_the_same_rustiflow_link_decoder(tmp_path):
     assert tcp[3] == 3
 
 
-def test_python_binding_has_no_cic_or_legacy_flow_mode():
-    module = _native_module()
-    assert not hasattr(module, "PcapReader")
-    assert module.FLOW_API_VERSION = 6
-
-
-def test_flowreader_defaults_match_rustiflow_protocol_policy(tmp_path, native):
-    scapy = pytest.importorskip("scapy.all")
-    path = tmp_path / "tcp-and-udp.pcap"
-    tcp = (
-        scapy.Ether()
-        / scapy.IP(src="10.0.0.1", dst="10.0.0.2")
-        / scapy.TCP(sport=12345, dport=443, flags="PA")
-        / scapy.Raw(b"tcp")
-    )
-    udp = (
-        scapy.Ether()
-        / scapy.IP(src="10.0.0.3", dst="10.0.0.4")
-        / scapy.UDP(sport=23456, dport=53)
-        / scapy.Raw(b"udp")
-    )
-    scapy.wrpcap(str(path), [tcp, udp])
-
-    reader = native.FlowReader(str(path))
-    flows, _stats, done = reader.read_batch(32)
-    assert done
-    assert len(flows) == 2
-
-
-def test_flowreader_sequence_feature_schema_and_packet_timing(tmp_path, native):
-    import numpy as np
-    from decimal import Decimal
-
-    scapy = pytest.importorskip("scapy.all")
-    path = tmp_path / "sequence-schema.pcap"
-    forward = (
-        scapy.Ether()
-        / scapy.IP(src="10.0.0.1", dst="10.0.0.2", ttl=64, flags="DF")
-        / scapy.TCP(sport=12345, dport=443, flags="PA", window=4096)
-        / scapy.Raw(b"forward")
-    )
-    reverse = (
-        scapy.Ether()
-        / scapy.IP(src="10.0.0.2", dst="10.0.0.1", ttl=128, flags="MF")
-        / scapy.TCP(sport=443, dport=12345, flags="S", window=2048)
-        / scapy.Raw(b"reverse")
-    )
-    forward.time = Decimal("1700000000.000000")
-    reverse.time = Decimal("1700000000.001000")
-    scapy.wrpcap(str(path), [forward, reverse])
+def test_flowreader_sequence_feature_schema_and_packet_timing(tmp_path):
+    native = _native_module()
+    path = _pcap(tmp_path / "sequence-schema.pcap", [
+        (0, _tcp(flags=0x18)),
+        (1_000_000, _tcp(reverse=True, flags=2, df=False, mf=True, ttl=128, window=2048)),
+    ])
 
     reader = native.FlowReader(str(path), include_udp=False)
     flows, _stats, done = reader.read_batch(32)
     assert done and len(flows) == 1
-    sequence = np.frombuffer(flows[0].sequence, dtype="<f8").reshape(15, -1)
+    sequence = np.frombuffer(flows[0][7], dtype="<f8").reshape(15, -1)
     assert sequence.shape == (15, 2)
     assert sequence[0].tolist() == [1.0, -1.0]
     assert sequence[2].tolist() == [0.0, 1000.0]
@@ -449,35 +407,3 @@ def test_flowreader_sequence_feature_schema_and_packet_timing(tmp_path, native):
     assert sequence[12].tolist() == [64.0, 128.0]
     assert sequence[13].tolist() == [1.0, 0.0]
     assert sequence[14].tolist() == [0.0, 1.0]
-
-
-def test_pcap_cache_rejects_valid_prefix_when_final_record_is_truncated(tmp_path):
-    import struct
-
-    import pytest
-    from hypertor.core import pcap_cache as pc
-
-    pytest.importorskip("darkflow_native")
-    frame = (
-        b"\x00" * 12
-        + b"\x08\x00"
-        + b"\x45\x00\x00\x28\x00\x01\x00\x00\x40\x06\x00\x00"
-        + b"\x0a\x00\x00\x01\x0a\x00\x00\x02"
-        + b"\x30\x39\x01\xbb\x00\x00\x00\x01\x00\x00\x00\x00"
-        + b"\x50\x10\x10\x00\x00\x00\x00\x00"
-    )
-    complete = struct.pack("<IIII", 1, 0, len(frame), len(frame)) + frame
-    truncated = struct.pack("<IIII", 2, 0, 60, 60) + frame[:12]
-    pcap = (
-        b"\xd4\xc3\xb2\xa1"
-        + struct.pack("<HHIIII", 2, 4, 0, 0, 65535, 1)
-        + complete
-        + truncated
-    )
-    path = tmp_path / "truncated.pcap"
-    path.write_bytes(pcap)
-
-    options = pc.PcapOptions()
-    sources = pc._collect_raw_sources(tmp_path, options)
-    with pytest.raises(pc.PcapReadError):
-        pc._raw_cache(sources, options, tmp_path / "cache")

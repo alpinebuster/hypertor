@@ -1,6 +1,5 @@
 """Byte-modality replay must consume ordinals assigned by native DarkFlow."""
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -52,8 +51,8 @@ def build(tmp_path, monkeypatch, options=None):
     )
     monkeypatch.setattr(
         pc,
-        "_scapy_packet_from_frame",
-        lambda linktype, frame, timestamp_ns: BytePacket(
+        "decode_frame_byte_view",
+        lambda ordinal, timestamp_ns, linktype, wirelen, frame: BytePacket(
             int.from_bytes(frame[:8], "little"), timestamp_ns, len(frame)
         ),
     )
@@ -74,7 +73,7 @@ def test_byte_replay_uses_darkflow_flow_ids_and_original_frames(tmp_path, monkey
         assert raw.shape == (15, 2)
         assert [packet.index for packet in prefix] == [0, 1, 3]
         assert lengths == [100, 101]
-        assert times == [0.0, 0.000001]
+        assert times == [0, 1000]
         return flow.identity, flow.protocol, flow.full_n, raw.shape[1]
 
     assert pc._replay_selected_flows(
@@ -124,15 +123,3 @@ def test_hypertor_exposes_only_darkflow_for_flow_extraction():
             "parser_backend": "darkflow",
             "fallback_reason": None,
         }])
-
-
-def test_scapy_is_declared_only_for_the_two_byte_modalities():
-    root = Path(__file__).resolve().parents[1]
-    netmamba = (root / "data/exps/NetMamba/netmamba_byte_tor.py").read_text()
-    netmambaplus = (root / "data/exps/NetMambaPlus/prepare_netmambaplus_tor.py").read_text()
-    assert '"pcap_backend": "darkflow"' in netmamba
-    assert '"byte_backend": "scapy"' in netmamba
-    assert '"byte_source": "scapy_frame_decoder"' in netmamba
-    assert 'BYTE_BACKEND = "scapy"' in netmambaplus
-    assert '"byte_backend": BYTE_BACKEND' in netmambaplus
-    assert '"byte_source": "scapy_frame_decoder"' in netmambaplus

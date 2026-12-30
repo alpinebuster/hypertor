@@ -37,6 +37,7 @@ import numpy as np
 
 
 from hypertor.sequence_time import chronological_sequence, packet_iat_us
+from hypertor.core.native_bytes import decode_frame_byte_view
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "hypertor-pcap"
@@ -585,7 +586,7 @@ def _load_darkflow_native():
         raise DarkFlowUnavailableError(
             "DarkFlow Python extension is required for PCAP extraction. "
             "Run scripts/install_darkflow_binding.sh from the HyperTor checkout; "
-            "there is no Scapy flow-extraction fallback."
+            "there is no alternative flow-extraction fallback."
         ) from exc
     if (
         getattr(darkflow_native, "API_VERSION", None) != DARKFLOW_API_VERSION
@@ -1039,16 +1040,18 @@ def _replay_darkflow_selected(
                 )
             fid, position = requests.pop(ordinal)
             raw, prefix, lengths, times, total, full_n, protocol, first, last = pending[fid]
-            timestamp_us = (
-                timestamp_ns // 1000
-                if timestamp_ns >= 0
-                else -((-timestamp_ns) // 1000)
-            )
+            timestamp_us = timestamp_ns // 1000
             if position < raw.shape[1]:
                 lengths.append(len(frame_bytes))
-                times.append(timestamp_ns / 1_000_000_000.0)
-                expected_elapsed = max(0, timestamp_us - first)
-                if int(raw[2, position]) != expected_elapsed:
+                # Retain integer nanoseconds to avoid cancellation when
+                # subtracting epoch timestamps in the model-specific encoder.
+                times.append(timestamp_ns)
+                origin_ns = times[0]
+                origin_us = origin_ns // 1000
+                # BasicFlow.first is the minimum observed timestamp, whereas
+                # PacketSequence is relative to the first capture-order packet.
+                expected_elapsed = max(-(2**63), min(2**63 - 1, timestamp_us - origin_us))
+                if not first <= timestamp_us <= last or raw[2, position] != float(expected_elapsed):
                     raise RuntimeError(f"DarkFlow frame timestamp mismatch: {fid}")
             if position < byte_packet_limit:
                 prefix.append(
@@ -1089,7 +1092,7 @@ def _replay_selected_flows(
     path, database, wanted_ids, encode, *, progress_interval: float = 5.0,
     byte_packet_limit: int = 5,
 ):
-    """Encode byte prefixes for flow IDs already selected by the native cache."""
+    """Replay byte prefixes; callback receives captured lengths and integer ns times."""
     del progress_interval  # Kept as a source-compatible keyword for callers.
     wanted = {int(i) for i in wanted_ids}
     if not wanted:

@@ -2,6 +2,7 @@ import json
 import random
 import os
 import binascii
+from functools import partial
 import numpy as np
 import scapy.all as scapy
 from tqdm import tqdm

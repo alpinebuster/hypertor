@@ -450,6 +450,7 @@ def test_darkflow_multilayer_shared_features_match_shared_head_input_dim():
         real_class_max=6,
     )
     config = common_ht.LayerwiseModelConfig(
+        use_shared_head=True,
         shared_feature_extractor="3-layer-bn",
         shared_input_dim=3,
         shared_features_dim=8,

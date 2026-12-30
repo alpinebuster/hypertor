@@ -55,7 +55,7 @@ def feature_row(flow: _Flow, packet: PacketRecord) -> list[float]:
     return [
         1 if (packet.src, packet.sport) == flow.origin else -1,
         packet.length,
-        max(0, now - flow.sequence_first_us),
+        now - flow.sequence_first_us,
         *(int(bool(packet.flags & mask)) for mask in (1, 2, 4, 8, 16, 32, 64, 128)),
         packet.window,
         packet.ttl,
@@ -196,8 +196,8 @@ def make_native_batches(records, options):
             [feature_row(flow, packet) for packet in retained],
             dtype="<f8",
         ).T
-        first_us = flow.sequence_first_us
-        last_us = packets[-1].time_ns // 1000
+        first_us = flow.first_ns // 1000
+        last_us = flow.last_ns // 1000
         # Packet sequence storage is capped by packet_limit, but raw replay
         # retains at least the first five capture ordinals for byte models.
         all_ordinals = [
@@ -244,7 +244,7 @@ def make_native_batches(records, options):
     frames = {}
     for ordinal, packet in enumerate(records):
         actual_ordinal = packet.ordinal if packet.ordinal is not None else ordinal
-        timestamp_ns = (packet.time_ns // 1000) * 1000
+        timestamp_ns = packet.time_ns
         # First eight bytes encode the ordinal for test-only Scapy-frame fakes.
         frame = int(actual_ordinal).to_bytes(8, "little") + bytes(
             [actual_ordinal & 0xFF]

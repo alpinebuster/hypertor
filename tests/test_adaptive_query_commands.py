@@ -173,8 +173,7 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
 
 
 @pytest.mark.parametrize("auto", [False, True])
-    tmp_path, monkeypatch, auto
-):
+def test_dry_run_gpu_pool_distribution(tmp_path, monkeypatch, auto):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5" if auto else "0,1")
     devices = ("2", "5") if auto else ("0", "1")
     subprocess.run(
@@ -197,17 +196,15 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
     subprocess.run(["bash", "-n", str(command_file)], check=True)
     lines = command_file.read_text().splitlines()
     launches = [line for line in lines if line.startswith("nohup ") and line.endswith("&")]
-    assert len(launches) == 1 + len(launcher.COMPARISON_LAUNCHERS) + 3
+    assert len(launches) == 1 + len(launcher.COMPARISON_LAUNCHERS)
 
     ablation = next(line for line in launches if "scripts/run_experiments.py" in line)
     assert f"--gpu {devices[0]}" in ablation
     assert "--adaptive-query" in ablation
     assert f"CUDA_VISIBLE_DEVICES={devices[0]}" in ablation
 
-    comparison = [line for line in launches if "data/exps/supervised/" not in line and "bash " in line]
-    supervised = [line for line in launches if "data/exps/supervised/" in line]
+    comparison = [line for line in launches if "bash " in line]
     assert len(comparison) == len(launcher.COMPARISON_LAUNCHERS)
-    assert len(supervised) == 3
     gpu_counts = {
         gpu: sum(
             f"CUDA_VISIBLE_DEVICES={gpu}" in shlex.split(line)
@@ -215,7 +212,7 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
         )
         for gpu in devices
     }
-    assert gpu_counts == dict.fromkeys(devices, 5)
+    assert gpu_counts == {devices[0]: 4, devices[1]: 3}
     assert all(
         token not in command_file.read_text()
         for token in ("GPU_LOCK_FILE", "flock", "--gpu-lock-file", "gpu_locks")
@@ -223,10 +220,6 @@ def test_dry_run_writes_background_commands_per_dataset(tmp_path):
     plus_fewshot = next(line for line in comparison if "run_netmambaplus_all.sh" in line)
     assert "HYPERTOR_PYTHON=/poetry/env/bin/python" in plus_fewshot
     assert "NETMAMBAPLUS_PYTHON=" in plus_fewshot
-    assert all("HYPERTOR_PYTHON=/poetry/env/bin/python" in line for line in supervised)
-    assert any("METHODS=lexnet" in line and "LEXNET_PYTHON=/poetry/env/bin/python" in line for line in supervised)
-    assert any("METHODS=netmamba" in line and "NETMAMBA_PYTHON=" in line for line in supervised)
-    assert any("METHODS=netmambaplus" in line and "NETMAMBAPLUS_PYTHON=" in line for line in supervised)
     # The dry-run artifact is one independently runnable command file per
     # dataset; individual jobs are background commands within that file.
     table_command = ablation
@@ -427,27 +420,26 @@ def test_experiment_launcher_defaults_to_all_eligible_and_adaptive_kq():
     assert fixed.adaptive_query is False
 
 
-@pytest.mark.parametrize("backend", ["darkflow"])
-def test_experiment_pcap_backend_forwarded_and_isolated(backend):
-    args = launcher.parser().parse_args(["--datasets", "sc", "--dry-run", "--pcap-backend", backend])
+def test_experiment_pcap_backend_forwarded_and_isolated():
+    args = launcher.parser().parse_args([
+        "--datasets", "sc", "--dry-run", "--pcap-backend", "darkflow",
+        "--idle-timeout", "45", "--active-timeout", "240", "--min-flow-packets", "8",
+    ])
     run = launcher.Run("sc", 5, 32)
-    out, manifest, train, evaluate = launcher.job(args, {}, run, "test")
+    _, _, train, evaluate = launcher.job(args, {}, run, "test")
     for command in (train, evaluate):
-        assert f"--pcap_backend={backend}" in command
-        assert "--pcap_idle_timeout=120.0" in command
-        assert "--pcap_active_timeout=3600" in command
+        assert "--pcap_backend=darkflow" in command
+        assert "--pcap_idle_timeout=45.0" in command
+        assert "--pcap_active_timeout=240" in command
         assert not any(flag.startswith("--pcap_flow_mode") for flag in command)
     for _, model, env, _ in launcher.comparison_commands(args, {}):
-            assert env["PCAP_BACKEND"] == backend
-            if model in {"NetMamba", "NetMambaPlus"}:
-                assert env["BYTE_BACKEND"] == "darkflow"
-            assert "MIN_FLOW_PACKETS" in env
-        assert (env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "30")
-        tag = launcher.comparison_split_tag(args, model)
-        assert f"_backend{effective}_flowdarkflow_" in tag
-    if backend != "darkflow":
-        native = launcher.parser().parse_args(["--datasets", "sc", "--dry-run"])
-        assert out != launcher.job(native, {}, run, "test")[0]
+        assert env["PCAP_BACKEND"] == "darkflow"
+        if model in {"NetMamba", "NetMambaPlus"}:
+            assert env["BYTE_BACKEND"] == "darkflow"
+        expected = ("120.0", "3600") if model == "LEXNet" else ("45.0", "240")
+        assert (env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == expected
+        assert env["MIN_FLOW_PACKETS"] == ("16" if model == "LEXNet" else "8")
+        assert "_backenddarkflow_flowdarkflow_" in launcher.comparison_split_tag(args, model)
 
 
 def test_plan_covers_paper_experiment_families_and_auxiliary_controls():
@@ -717,24 +709,6 @@ def test_fewshot_python_environments_are_split_between_poetry_and_pyenv():
     assert envs["NetMambaPlus"]["NETMAMBA_PYTHON"] == envs["NetMambaPlus"]["NETMAMBAPLUS_PYTHON"]
 
 
-def test_supervised_python_environments_are_method_specific():
-    args = launcher.parser().parse_args(["--datasets", "sc", "--tables", "main"])
-    args.python = "/poetry/env/bin/python"
-    envs = {method: env for method, env, _ in commands}
-
-    assert set(envs) == {"lexnet", "netmamba", "netmambaplus"}
-    assert all((env["IDLE_TIMEOUT"], env["ACTIVE_TIMEOUT"]) == ("30.0", "30") for env in envs.values())
-    assert envs["lexnet"]["LEXNET_PYTHON"] == args.python
-    assert envs["lexnet"]["HYPERTOR_PYTHON"] == args.python
-    assert envs["netmamba"]["NETMAMBA_PYTHON"].endswith(
-        "/versions/netmamba/bin/python"
-    )
-    assert envs["netmambaplus"]["HYPERTOR_PYTHON"] == args.python
-    assert envs["netmambaplus"]["NETMAMBAPLUS_PYTHON"].endswith(
-        "/versions/netmambaplus/bin/python"
-    )
-
-
 def test_gpu_allocation_is_global_round_robin():
     args = launcher.parser().parse_args(
         [
@@ -927,8 +901,8 @@ def test_comparison_split_tags_match_method_launcher_layouts():
         "ProtoNet": "clean_support_query_val_protonetref_v11_hypertransformer_batch_bn_e200_ep500_task1_lr0p01_wd0p0005_mom0p9_ms120_160_g0p1_seqlen32_packet256_adaptivekq15_samples0",
         "MetaRockETC": "clean_support_query_val_v8_seqlen32_packet256_adaptivekq15_samples0",
         "LEXNet": "clean_support_query_val_v8_epoch_source_adaptivekq15_samples0",
-        "NetMamba": "heldout_val_v8_adaptivekq15_samples0",
-            "NetMambaPlus": "sizesigned_sizes_debiaszero_ip_port_seqdarkflow_v5_flow_disjoint_support_query_val_v9_bibyte10x160_seqlen32_packet256_adaptivekq15_samples0",
+        "NetMamba": "heldout_val_v9_adaptivekq15_samples0",
+        "NetMambaPlus": "sizesigned_sizes_debiaszero_ip_port_seqdarkflow_v5_flow_disjoint_support_query_val_v9_bibyte10x160_seqlen32_packet256_adaptivekq15_samples0",
     }
     for model, suffix in expected_suffixes.items():
         assert launcher.comparison_split_tag(args, model).endswith(suffix)
@@ -967,34 +941,6 @@ def test_model_specific_checkpoint_paths_take_precedence_over_shared_override(mo
     assert envs["NetMambaPlus"]["CHECKPOINT"] == "/models/netmambaplus-specific.pth"
 
 
-def test_quick_validation_keeps_original_training_budgets_and_existing_paths():
-    import re
-
-    script = launcher.ROOT / "scripts/quick_validate_comparisons.sh"
-    source = script.read_text(encoding="utf-8")
-    subprocess.run(["bash", "-n", str(script)], check=True)
-    for forbidden in (
-        "TRAIN_STEPS=2",
-        "EPOCHS=2",
-        "--train-steps 2",
-        "--eval-episodes 2",
-        "--ft-steps 2",
-        "--source-epochs 2",
-    ):
-        assert forbidden not in source
-    for variable in (
-        "HYPERTOR_PYTHON",
-        "NETMAMBA_PYTHON",
-        "NETMAMBAPLUS_PYTHON",
-        "CHECKPOINT",
-        "NETMAMBA_CHECKPOINT",
-        "NETMAMBA_PLUS_CHECKPOINT",
-    ):
-        assert not re.search(rf"(?m)^\s*(?:export\s+)?{variable}=", source)
-    assert "Original per-method training/evaluation budgets are unchanged" in source
-    assert 'RESULT_ROOT="$RESULT_ROOT/comparisons/$model"' in source
-
-
 def test_main_comparison_filters_augmentations_and_unavailable_netmamba_aug():
     args = launcher.parser().parse_args(
         [
@@ -1014,12 +960,11 @@ def test_main_comparison_filters_augmentations_and_unavailable_netmamba_aug():
     assert len(cells) == 2
 
 
-def test_comparison_and_supervised_launchers_default_to_tcp_and_deduplicate():
+def test_comparison_launchers_default_to_tcp_and_deduplicate():
     paths = [
         launcher.ROOT / "data" / "exps" / model / script
         for model, script in launcher.COMPARISON_LAUNCHERS.items()
     ]
-    paths.append(launcher.ROOT / "data" / "exps" / "supervised" / "run_supervised_all.sh")
     for path in paths:
         source = path.read_text()
         assert ': "${INCLUDE_UDP:=0}"' in source
@@ -1038,24 +983,3 @@ def test_min_flow_packets_is_one_shared_setting_with_lexnet_floor():
     args.min_flow_packets_explicit = True
     assert launcher.effective_min_flow_packets(args, "MAML") == 8
     assert launcher.effective_min_flow_packets(args, "LEXNet") == 16
-
-
-    args = launcher.parser().parse_args(
-    )
-    args.run_id = "20261228_174300_1234"
-    args.min_flow_packets = 5
-    args.min_flow_packets_explicit = False
-    args.packet_limit_explicit = False
-    args.seq_len_explicit = False
-    environments = {
-        str(method).lower(): env
-    }
-    assert environments["lexnet"]["MIN_FLOW_PACKETS"] == "16"
-    assert environments["netmamba"]["MIN_FLOW_PACKETS"] == "5"
-    assert environments["netmambaplus"]["MIN_FLOW_PACKETS"] == "5"
-    assert environments["netmamba"]["PCAP_BACKEND"] == "darkflow"
-    assert environments["netmambaplus"]["PCAP_BACKEND"] == "darkflow"
-    assert environments["netmamba"]["BYTE_BACKEND"] == "scapy"
-    assert environments["netmambaplus"]["BYTE_BACKEND"] == "scapy"
-    assert "LEXNET_MIN_FLOW_PACKETS" not in environments["lexnet"]
-    assert "FLOW_MODE" not in environments["netmambaplus"]

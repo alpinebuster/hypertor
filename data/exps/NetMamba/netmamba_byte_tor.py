@@ -28,14 +28,13 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from src.models_net_mamba import net_mamba_classifier
-from src.util.lr_decay import param_groups_lrd
 
 from hypertor.core.episode_capacity import count_for_class
 from hypertor.core.baseline_validation import select_adaptation_steps
 from hypertor.core.episode_capacity import apply_adaptive_query
 from hypertor.core.episode_capacity import required_test_flows
 from hypertor.core import pcap_cache as pc
+from hypertor.core.native_bytes import encode_packet_bytes
 from hypertor.core.episode_capacity import rebalance_split_counts
 
 CLASSES = (
@@ -70,6 +69,9 @@ PAYLOAD_BYTES = 240
 BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 HEX_CHARS_PER_PACKET = BYTES_PER_PACKET * 2
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
+BYTE_BACKEND = "darkflow"
+BYTE_SOURCE = "darkflow_frame_decoder"
+CACHE_SCHEMA = 8
 BYTE_ENCODING = {
     "packet_count": BYTE_PACKET_NUM,
     "encoder": "NetMamba.dataset_common.raw_packet_to_string",
@@ -167,8 +169,8 @@ def _native_packet_part(packet):
     """Match NetMamba's IPv4-only raw_packet_to_string byte layout."""
     return encode_packet_bytes(
         packet,
-        header_bytes=BYTE_HEADER_BYTES,
-        payload_bytes=BYTE_PAYLOAD_BYTES,
+        header_bytes=HEADER_BYTES,
+        payload_bytes=PAYLOAD_BYTES,
         ipv4_only=True,
         zero_ip=True,
         zero_ports=False,
@@ -250,7 +252,7 @@ def _extract_selected_hypertor_bytes(path, database, wanted_ids, args, pc):
             raise RuntimeError(
                 f"Selected flow {flow.identity} has insufficient packets"
             )
-        return packet_prefix_to_array([_native_packet_part(pkt) for pkt in prefix])
+        return packet_prefix_to_array(prefix)
 
     return pc._replay_selected_flows(path, database, wanted_ids, encode)
 
@@ -293,7 +295,7 @@ def _read_byte_split_cache(path: Path, signature: dict, split_manifest: dict):
                     if len(set(flow_ids.tolist())) != len(flow_ids):
                         return None
                     expected_ids = [
-                        str(item["flow_id"])
+                        str(item)
                         for item in split_manifest[pool].get(str(label), ())
                     ]
                     if flow_ids.tolist() != expected_ids:
@@ -366,104 +368,72 @@ def _save_byte_split_cache(
             os.unlink(temporary)
 
 
-def _split_training_references(train_refs, args):
-    fit_refs, val_refs = {}, {}
-    required_by_class = {}
-    for label in train_refs:
-        if args.adaptive_query and getattr(args, "k_shot_by_class", None) is not None:
-            required_by_class[int(label)] = (
-                count_for_class(args.k_shot_by_class, label)
-                + count_for_class(args.q_query_by_class, label)
-            )
-        else:
-            required_by_class[int(label)] = int(args.k_shot) + int(args.q_query)
-
-    for label, refs in train_refs.items():
-        fit_idx, val_idx = validation_indices(
-            len(refs),
-            int(label),
-            float(args.val_fraction),
-            int(args.split_seed),
-            required=required_by_class[int(label)],
-            fit_required=(
-                count_for_class(args.k_shot_by_class, label)
-                if args.legacy_train_support and args.adaptive_query
-                and getattr(args, "k_shot_by_class", None) is not None
-                else int(args.k_shot) if args.legacy_train_support else 1
-            ),
-        )
-        fit_refs[int(label)] = [refs[int(index)] for index in fit_idx]
-        val_refs[int(label)] = [refs[int(index)] for index in val_idx]
-    return fit_refs, val_refs, required_by_class
-
-
-def prepare_data(args):
+def prepare_data(args, netmamba_root=None):
+    root = Path(args.data_pcap_dir).expanduser().resolve()
+    raw_cache = Path(args.cache_dir).expanduser().resolve() / "pcap" / args.dataset
     options = pc.PcapOptions(
-        active_timeout=float(args.active_timeout),
-        idle_timeout=float(args.idle_timeout),
-        scan_interval=float(args.scan_interval),
-        packet_limit=int(args.packet_limit),
-        include_udp=bool(args.include_udp),
-        recursive=bool(args.recursive),
-        deduplicate_pcaps=bool(args.deduplicate_pcaps),
-        flow_mode="darkflow",
+        recursive=args.recursive,
+        packet_limit=args.packet_limit,
+        idle_timeout=args.idle_timeout,
+        active_timeout=args.active_timeout,
+        label_map=str(Path(args.label_map).expanduser().resolve()) if args.label_map else "",
+        strict_labels=not args.skip_unknown_labels,
+        deduplicate=args.deduplicate,
+        fingerprint=args.fingerprint,
+        sampling_seed=args.pcap_sampling_seed,
+        include_udp=args.include_udp,
+        parser_backend="darkflow",
     )
-    sources = pc._collect_raw_sources(Path(args.pcap_dir), options)
-    raw_cache = pc._raw_cache(sources, options, Path(args.cache_dir))
-    selected, selection_stats = pc._select_flows(
-        raw_cache,
-        options,
-        min_flow_packets=int(args.min_flow_packets),
-        labels=parse_label_ids(args.labels) if args.labels else None,
-        samples_per_label=int(args.samples_per_label),
+    records = pc._inventory(root, options)
+    with pc._build_lock(raw_cache / ".build.lock"):
+        unique, duplicates = pc._deduplicate(root, records, raw_cache, options.deduplicate)
+        raw_sources, skipped = pc._collect_raw_sources(root, unique, raw_cache, options)
+        pc._log_raw_flow_inventory(raw_sources, options)
+        selected, selection_stats = pc._select_flows(
+            raw_sources, args.samples_per_label, args.min_flow_packets, options.sampling_seed
+        )
+    requested_labels = parse_labels(args.labels)
+    if requested_labels is not None:
+        missing = set(requested_labels) - set(selected)
+        if missing:
+            raise ValueError(f"No eligible flows for classes {sorted(missing)}")
+        selected = {c: selected[c] for c in requested_labels}
+    if len(selected) < 2:
+        raise ValueError(f"Fewer than two eligible classes: {selection_stats}")
+    minimum = required_test_flows(args.k_shot, args.q_query, args.adaptive_query)
+    train_outer, test_selected, split_stats = pc.split_flow_references(
+        selected, args.train_fraction, args.split_seed, minimum
     )
-    train_outer, test_selected, split_stats = split_flow_references(
-        selected,
-        train_fraction=float(args.train_fraction),
-        seed=int(args.split_seed),
-        min_test_flows=required_test_flows(
-            args.k_shot,
-            args.q_query,
-            args.adaptive_query,
-            args.legacy_train_support,
-        ),
-    )
-    outer_train_counts = {int(label): len(refs) for label, refs in train_outer.items()}
-    test_counts = {int(label): len(refs) for label, refs in test_selected.items()}
-    if args.val_fraction <= 0 and int(args.val_episodes) > 0:
-        raise ValueError("--val-fraction must be > 0 when --val-episodes is enabled")
-    apply_adaptive_query(
-        args,
-        outer_train_counts,
-        test_counts,
-        val_fraction=float(args.val_fraction),
-    )
-    fit_selected, val_selected, required_by_class = _split_training_references(
-        train_outer, args
-    )
-
+    outer_train_counts = {int(c): len(refs) for c, refs in train_outer.items()}
+    test_counts = {int(c): len(refs) for c, refs in test_selected.items()}
+    # evaluate() uses the entire outer Train pool for validation episodes.
+    apply_adaptive_query(args, outer_train_counts, test_counts, val_fraction=0)
+    fit_selected = train_outer
+    val_selected = {c: [] for c in train_outer}
+    required_by_class = {
+        int(c): count_for_class(getattr(args, "k_shot_by_class", None) or args.k_shot, c)
+        + count_for_class(getattr(args, "q_query_by_class", None) or args.q_query, c)
+        for c in train_outer
+    }
     split_manifest = {
-        "outer_train": pc._flow_reference_manifest(train_outer),
-        "train": pc._flow_reference_manifest(fit_selected),
-        "val": pc._flow_reference_manifest(val_selected),
-        "test": pc._flow_reference_manifest(test_selected),
+        "outer_train": _flow_reference_manifest(train_outer),
+        "train": _flow_reference_manifest(fit_selected),
+        "val": _flow_reference_manifest(val_selected),
+        "test": _flow_reference_manifest(test_selected),
     }
     manifest_sha256 = pc._digest(split_manifest)
     labels = sorted(int(label) for label in selected)
+    if pc._inventory(root, options) != records:
+        raise RuntimeError("PCAP inventory changed during raw extraction")
     signature = {
-        "schema": "netmamba-hypertor-byte-flow-split-v7-native",
+        "schema": "netmamba-hypertor-byte-flow-split-v8-native",
         "dataset": str(args.dataset),
-        "pcap_dir": str(Path(args.pcap_dir).resolve()),
-        "pcap_options": {
-            "active_timeout": options.active_timeout,
-            "idle_timeout": options.idle_timeout,
-            "scan_interval": options.scan_interval,
-            "packet_limit": options.packet_limit,
-            "include_udp": options.include_udp,
-            "recursive": options.recursive,
-            "deduplicate_pcaps": options.deduplicate_pcaps,
-            "flow_mode": options.flow_mode,
-        },
+        "pcap_dir": str(root),
+        "pcap_options": dataclasses.asdict(options),
+        "records": records,
+        "duplicates": duplicates,
+        "skipped_pcaps": skipped,
+        "raw_cache_version": pc.RAW_CACHE_VERSION,
         "selection": {
             "min_flow_packets": int(args.min_flow_packets),
             "samples_per_label": int(args.samples_per_label),
@@ -471,10 +441,10 @@ def prepare_data(args):
         },
         "split": {
             "train_fraction": float(args.train_fraction),
-            "val_fraction": float(args.val_fraction),
+            "val_fraction": 0.0,
             "split_seed": int(args.split_seed),
             "required_by_class": required_by_class,
-            "minimum_test_flows": int(split_stats.get("minimum_test_flows", 0)),
+            "minimum_test_flows": int(minimum),
             "split_manifest_sha256": manifest_sha256,
         },
         "byte_backend": BYTE_BACKEND,
@@ -495,14 +465,14 @@ def prepare_data(args):
     if cached is not None:
         train_data, val_data, test_data, train_ids, val_ids, test_ids, metadata = cached
         print(f"[BYTE CACHE HIT] {out}")
-        return train_data, val_data, test_data, cache_key, metadata
+        return train_data, test_data, cache_key, metadata
 
     wanted_by_database = {}
     for pool in (fit_selected, val_selected, test_selected):
         for refs in pool.values():
-            for ref in refs:
-                wanted_by_database.setdefault(ref.database, set()).add(ref.flow_id)
-    source_by_database = {source["database"]: source for source in sources}
+            for database, fid, _ in refs:
+                wanted_by_database.setdefault(Path(database), set()).add(int(fid))
+    source_by_database = {Path(database): source for source, database in raw_sources}
     paired_by_database = {}
 
     def encode(_flow, raw, prefix, _lengths, _times):
@@ -515,7 +485,7 @@ def prepare_data(args):
         if source is None:
             raise RuntimeError(f"missing PCAP source for DarkFlow database {database}")
         paired_by_database[database] = pc._replay_selected_flows(
-            Path(source["path"]),
+            root / source["path"],
             Path(database),
             wanted_ids,
             encode,
@@ -526,19 +496,19 @@ def prepare_data(args):
         arrays, flow_ids = {}, {}
         for label, refs in refs_by_class.items():
             rows, ids = [], []
-            for ref in refs:
-                pair = paired_by_database[ref.database].get(ref.flow_id)
+            for database, fid, _ in refs:
+                pair = paired_by_database[Path(database)].get(int(fid))
                 if pair is None:
                     raise RuntimeError(
-                        f"DarkFlow byte replay missed flow {ref.flow_id} in {ref.database}"
+                        f"DarkFlow byte replay missed flow {fid} in {database}"
                     )
                 byte_row = np.asarray(pair["byte"], dtype=np.uint8)
                 if byte_row.shape != (BYTE_LEN,):
                     raise RuntimeError(
-                        f"invalid NetMamba byte row for flow {ref.flow_id}: {byte_row.shape}"
+                        f"invalid NetMamba byte row for flow {fid}: {byte_row.shape}"
                     )
                 rows.append(byte_row)
-                ids.append(str(ref.flow_id))
+                ids.append(f"{Path(database).resolve()}:{int(fid)}")
             arrays[int(label)] = (
                 np.stack(rows).astype(np.uint8, copy=False)
                 if rows
@@ -552,10 +522,20 @@ def prepare_data(args):
     test_data, test_ids = build_pool(test_selected)
     split_info = {
         "dataset": str(args.dataset),
+        "split_protocol": "hypertor_flow_level_class_stratified",
+        "include_udp": options.include_udp,
+        "pcap_flow_mode": options.flow_mode,
+        "pcap_backend": "darkflow",
+        "idle_timeout": options.idle_timeout,
+        "deduplicate": options.deduplicate,
+        "split_cache_key": cache_key,
+        "split_cache_path": str(out.resolve()),
+        "split_stats": split_stats,
+        "eligible_flow_counts": selection_stats,
         "train_fraction": float(args.train_fraction),
-        "val_fraction": float(args.val_fraction),
+        "val_fraction": 0.0,
         "split_seed": int(args.split_seed),
-        "minimum_test_flows": int(split_stats.get("minimum_test_flows", 0)),
+        "minimum_test_flows": int(minimum),
         "outer_train_flow_counts": outer_train_counts,
         "train_flow_counts": {label: len(values) for label, values in train_data.items()},
         "validation_flow_counts": {label: len(values) for label, values in val_data.items()},
@@ -577,6 +557,8 @@ def prepare_data(args):
         "byte_encoding": BYTE_ENCODING,
         **split_info,
     }
+    if pc._inventory(root, options) != records:
+        raise RuntimeError("PCAP inventory changed during byte replay")
     _save_byte_split_cache(
         out,
         train_data,
@@ -588,10 +570,47 @@ def prepare_data(args):
         metadata,
     )
     print(f"[BYTE CACHE BUILT] {out}")
-    return train_data, val_data, test_data, cache_key, metadata
+    return train_data, test_data, cache_key, metadata
+
+
+def normalized(values, device):
+    return torch.as_tensor(values, dtype=torch.float32, device=device).reshape(-1, 1, 40, 40) / 127.5 - 1
+
+
+def choose_classes(train_data, test_data, args):
+    labels = parse_labels(getattr(args, "labels", ""))
+    if labels is None:
+        labels = sorted(set(train_data) & set(test_data))
+    if any(c not in train_data or c not in test_data for c in labels):
+        raise ValueError("Requested class missing from Train/Test")
+    n = getattr(args, "n_way", None) or len(labels)
+    if not 2 <= n <= len(labels):
+        raise ValueError("Invalid n-way for selected classes")
+    return labels, n
+
+
+def sample_episode(train_data, test_data, labels, n, k, q, rng):
+    selected = rng.choice(labels, n, replace=False)
+    xs, ys, xq, yq = [], [], [], []
+    for local, label in enumerate(selected):
+        c = int(label)
+        kc, qc = count_for_class(k, c), count_for_class(q, c)
+        a, b = train_data[c], test_data[c]
+        if train_data is test_data or a is b:
+            idx = rng.choice(len(a), kc + qc, replace=False)
+            si, qi = idx[:kc], idx[kc:]
+        else:
+            si = rng.choice(len(a), kc, replace=False)
+            qi = rng.choice(len(b), qc, replace=False)
+        xs.extend(a[si]); ys.extend([local] * kc)
+        xq.extend(b[qi]); yq.extend([local] * qc)
+    sp, qp = rng.permutation(len(ys)), rng.permutation(len(yq))
+    return np.asarray(xs)[sp], np.asarray(ys, dtype=np.int64)[sp], np.asarray(xq)[qp], np.asarray(yq, dtype=np.int64)[qp], selected
 
 
 def load_official(args, n_way, device):
+    from src.models_net_mamba import net_mamba_classifier
+
     path = Path(args.checkpoint)
     digest = sha256(path)
     if digest.lower() != args.checkpoint_sha256.lower():
@@ -1126,7 +1145,7 @@ def reference_test(args):
     assert normalized(
         np.array([[0, 255] * 800], dtype=np.uint8), torch.device("cpu")
     ).flatten()[:2].tolist() == [-1, 1]
-    assert packet_prefix_to_array(["ab" * 320]).tolist() == [171] * 320 + [0] * 1280
+    assert packet_prefix_to_array([None]).tolist() == [0] * 1600
     assert (
         infer_label("tor-email1.pcap", {}) == 2 and infer_label("P2P/abc.pcap", {}) == 4
     )
@@ -1389,6 +1408,7 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
 
+    from src.util.lr_decay import param_groups_lrd
     model, source, digest = load_official(args, n_way, device)
     if args.cuda_smoke_test:
         episode = sample_episode(

@@ -23,7 +23,7 @@ HEADER_BYTES = 80
 PAYLOAD_BYTES = 80
 BYTES_PER_PACKET = HEADER_BYTES + PAYLOAD_BYTES
 BYTE_LEN = BYTE_PACKET_NUM * BYTES_PER_PACKET
-CACHE_SCHEMA = 14
+CACHE_SCHEMA = 15
 BYTE_ENCODING = {
     "packet_count": BYTE_PACKET_NUM,
     "encoder": "NetMambaPlus.dataset_mm_bi_common.get_packet_feature",
@@ -192,7 +192,7 @@ def load_data(path, pool="test", expected_seqlen=DEFAULT_SEQLEN):
         or ids.shape != (m,)
         or protocols.shape != (m,)
         or protocols.dtype != np.uint8
-        or not np.isin(protocols, [0, 6, 17]).all()
+        or not np.isin(protocols, [1, 6, 17, 58]).all()
         or len(set(ids.tolist())) != m
         or y.shape != (m,)
         or not np.isin(y, range(8)).all()
@@ -202,9 +202,7 @@ def load_data(path, pool="test", expected_seqlen=DEFAULT_SEQLEN):
         raise ValueError("non-finite inputs")
 
     lim = 3000 if meta["size_key"] == "signed_sizes" else 1500
-    if any(((a < 0) | (a > lim)).any() for a in [s, sa]) or any(
-        ((a < 0.5) | (a > 1)).any() for a in [t, ta]
-    ):
+    if any(((a < 0) | (a > lim)).any() for a in [s, sa]):
         raise ValueError("invalid native normalization")
 
     return dict(

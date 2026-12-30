@@ -1,10 +1,14 @@
 from pathlib import Path
 
+from hypertor.core import pcap_cache as pc
+
 
 def test_active_byte_adapters_do_not_import_scapy():
+    assert pc.PcapOptions().flow_mode == "darkflow"
     root = Path(__file__).resolve().parents[1]
     paths = [
         root / "hypertor/core/pcap_cache.py",
+        root / "hypertor/core/native_bytes.py",
         root / "data/exps/NetMamba/netmamba_byte_tor.py",
         root / "data/exps/NetMambaPlus/prepare_netmambaplus_tor.py",
         root / "data/exps/NetMambaPlus/netmambaplus_tor.py",

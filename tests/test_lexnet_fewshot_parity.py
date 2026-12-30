@@ -36,12 +36,15 @@ def test_fewshot_source_defaults_follow_official_lexnet_epoch_schedule(monkeypat
     assert args.val_patience == 0
 
 
-def test_lexnet_flow_reader_defaults_match_darkflow_rustiflow_contract(monkeypatch):
+def test_lexnet_flow_reader_defaults_and_timeout_override(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["lexnet_tor.py"])
     args = lexnet_tor.parser().parse_args()
 
     assert args.idle_timeout == 120.0
-    assert args.active_timeout == 3600
+    assert args.active_timeout == 120
+    assert isinstance(args.active_timeout, int)
+    override = lexnet_tor.parser().parse_args(["--idle-timeout", "120", "--active-timeout", "3600"])
+    assert (override.idle_timeout, override.active_timeout) == (120.0, 3600)
     assert args.batch_log_every == 1
     assert lexnet_tor.pc.DARKFLOW_EXPIRATION_CHECK_INTERVAL == 60
 

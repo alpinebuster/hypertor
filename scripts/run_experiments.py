@@ -111,6 +111,9 @@ class Tee:
 
 def start_batch_logging(args):
     args.log_root.mkdir(parents=True, exist_ok=True)
+    inherited_log = os.environ.get("EXPERIMENT_BATCH_LOG")
+    inherited_command = os.environ.get("EXPERIMENT_BATCH_COMMAND")
+    reuse_nohup = os.environ.get("EXPERIMENT_BATCH_LOG_FROM_NOHUP") == "1"
     stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
     suffix = 0
     while True:
@@ -120,6 +123,14 @@ def start_batch_logging(args):
         if command_path.exists():
             suffix += 1
             continue
+        if reuse_nohup:
+            if inherited_log:
+                log_path = Path(inherited_log)
+            if inherited_command:
+                command_path = Path(inherited_command)
+                command_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = None
+            break
         try:
             handle = log_path.open("x", encoding="utf-8", buffering=1)
         except FileExistsError:
@@ -128,8 +139,9 @@ def start_batch_logging(args):
             break
 
     old_stdout, old_stderr = sys.stdout, sys.stderr
-    sys.stdout = Tee(old_stdout, handle)
-    sys.stderr = Tee(old_stderr, handle)
+    if handle is not None:
+        sys.stdout = Tee(old_stdout, handle)
+        sys.stderr = Tee(old_stderr, handle)
 
     invocation = shlex.join(
         [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
@@ -150,15 +162,16 @@ def start_batch_logging(args):
     ):
         if name in os.environ:
             environment_lines.append(f"export {name}={shlex.quote(os.environ[name])}")
-    command_path.write_text(
-        "HyperTor experiment launcher command:\n"
-        + invocation
-        + "\n\nRelevant environment:\n"
-        + ("\n".join(environment_lines) if environment_lines else "(none recorded)")
-        + "\n\nTraining/evaluation subcommands are executed internally.\n",
-        encoding="utf-8",
-    )
-    print(f"[LOG] batch log: {log_path}", flush=True)
+    if not (reuse_nohup and inherited_command and command_path.exists()):
+        command_path.write_text(
+            "HyperTor experiment launcher command:\n"
+            + invocation
+            + "\n\nRelevant environment:\n"
+            + ("\n".join(environment_lines) if environment_lines else "(none recorded)")
+            + "\n\nTraining/evaluation subcommands are executed internally.\n",
+            encoding="utf-8",
+        )
+    print(f"[LOG] batch log: {log_path if not reuse_nohup or inherited_log else 'external stdout/stderr'}", flush=True)
     print(f"[LOG] launcher command: {invocation}", flush=True)
     print(f"[LOG] cwd={Path.cwd()} host={socket.gethostname()}", flush=True)
     print(
@@ -172,7 +185,8 @@ def stop_batch_logging(context):
     sys.stdout.flush()
     sys.stderr.flush()
     sys.stdout, sys.stderr = old_stdout, old_stderr
-    handle.close()
+    if handle is not None:
+        handle.close()
 
 
 COMPARISON_LAUNCHERS = {
@@ -323,10 +337,6 @@ def command_gpu_plan(args, cells):
                 assigned[("baseline", dataset, model)] = None
             else:
                 allocate(("baseline", dataset, model))
-                if args.gpu == "-1" and method in ("netmamba", "netmambaplus"):
-                    assigned[("supervised", dataset, method)] = None
-                else:
-                    allocate(("supervised", dataset, method))
     return assigned
 
 
@@ -460,10 +470,12 @@ def comparison_commands(args, cfg):
                     flags += ["--device", "cpu"]
 
                 min_flow_packets = effective_min_flow_packets(args, model)
+                env["MIN_FLOW_PACKETS"] = str(min_flow_packets)
                 if model in ("NetMamba", "NetMambaPlus"):
                     # Keep the adapter's default model root unless the caller
                     # already supplied one. Python and checkpoint paths are
                     # inherited from the user's configured environment/launcher.
+                    env["BYTE_BACKEND"] = "darkflow"
                     env["NETMAMBA_ROOT"] = os.environ.get(
                         "NETMAMBA_ROOT", str(model_root)
                     )
@@ -485,7 +497,7 @@ def comparison_commands(args, cfg):
                     flags += [
                         "--val-episodes",
                         str(args.val_episodes if args.val_fraction else 0),
-                        "0.0",
+                        "--capacity-val-fraction", "0.0",
                     ]
                     if model == "NetMambaPlus":
                         netmambaplus_python = pyenv_python("netmambaplus")
@@ -520,7 +532,6 @@ def comparison_commands(args, cfg):
                         flags += ["--drop-seq-len", str(min_flow_packets)]
                     if model == "LEXNet":
                         env["LEXNET_ROOT"] = str(model_root)
-                        env["MIN_FLOW_PACKETS"] = str(min_flow_packets)
                         env["SEQLEN"] = str(effective_lexnet_seqlen(args))
                         env["IDLE_TIMEOUT"] = str(args.lexnet_idle_timeout)
                         env["ACTIVE_TIMEOUT"] = str(args.lexnet_active_timeout)
@@ -577,7 +588,7 @@ def _invocation_for_dataset(
     while index < len(argv):
         value = argv[index]
         option = value.split("=", 1)[0]
-        if value in ("--dry-run", "--include-supervised"):
+        if value == "--dry-run":
             index += 1
             continue
         if option in ("--datasets", "--tables", "--gpus") or (
@@ -697,9 +708,9 @@ def comparison_split_tag(args, model):
     elif model == "LEXNet":
         suffix = "clean_support_query_val_v8_epoch_source"
     elif model == "NetMamba":
-        suffix = "heldout_val_v8"
+        suffix = "heldout_val_v9"
     elif model == "NetMambaPlus":
-        sequence_tag = "seqdarkflow_v4_" if args.pcap_backend == "darkflow" else ""
+        sequence_tag = "seqdarkflow_v5_" if args.pcap_backend == "darkflow" else ""
         suffix = (
             f"size{_launcher_setting('SIZE_KEY', 'signed_sizes')}"
             f"_debias{_launcher_setting('DEBIAS', 'zero_ip_port')}_"
@@ -949,24 +960,6 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
             )
             _append_background_job(lines, job_label, env_command)
 
-            lines.append("# Standard supervised baselines (not few-shot/adaptive-KQ experiments)")
-                assigned_gpu = gpu_assignments.get(("supervised", dataset, method))
-                env = dict(env)
-                env["CUDA_VISIBLE_DEVICES"] = (
-                    assigned_gpu if assigned_gpu is not None else "-1"
-                )
-                if assigned_gpu is None:
-                    lines.append(
-                        f"# {method} requires CUDA and is disabled in this CPU plan."
-                    )
-                    lines.append("# " + shlex.join(["nohup", "env", *(f"{k}={v}" for k, v in env.items()), *cmd]))
-                    lines.append("")
-                    continue
-                env_command = [
-                    "env", *(f"{name}={value}" for name, value in env.items()), *cmd
-                ]
-                _append_background_job(lines, f"supervised_{method}", env_command)
-
         if "main" in args.tables or "efficiency" in args.tables:
             lines.extend(
                 [
@@ -994,7 +987,7 @@ def save_dry_run_commands(path, args, cfg, jobs, argv):
     while index < len(argv):
         value = argv[index]
         option = value.split("=", 1)[0]
-        if value in ("--dry-run", "--include-supervised"):
+        if value == "--dry-run":
             index += 1
             continue
         if option == "--gpus":
@@ -1144,33 +1137,6 @@ def save_experiment_matrix(path, args, cells, jobs, command_files):
                     "reuse_efficiency": False,
                 }
             )
-
-                gpu = gpu_assignments.get(("supervised", dataset, method))
-                status = "disabled" if gpu is None else "scheduled"
-                records.append(
-                    {
-                        "kind": "supervised_baseline",
-                        "table": "supervised",
-                        "row": method,
-                        "column": dataset,
-                        "dataset": dataset,
-                        "model": method,
-                        "k": None,
-                        "seq_len": args.seq_len,
-                        "aug": "none",
-                        "vp": "none",
-                        "aux": "",
-                        "u": 0,
-                        "profile": False,
-                        "seed": " ".join(map(str, args.seeds)),
-                        "status": status,
-                        "reason": "This supervised baseline requires CUDA." if status == "disabled" else "",
-                        "run_dir": str(args.result_root / "supervised" / dataset / method),
-                        "command_file": command_file,
-                        "gpu": gpu,
-                        "reuse_efficiency": False,
-                    }
-                )
 
     records.sort(
         key=lambda item: (
@@ -2179,14 +2145,6 @@ def parser():
         ),
     )
     p.add_argument(
-        "--include-supervised",
-        action="store_true",
-        help=(
-            "Also generate one supervised LEXNet, NetMamba and NetMambaPlus "
-            "command per dataset with their method-specific Python environments."
-        ),
-    )
-    p.add_argument(
         "--n-way",
         type=int,
         default=None,
@@ -2351,7 +2309,6 @@ def main():
         p.error("Use --gpu -1 for CPU runs; do not combine it with --gpus")
     if args.gpus and not (args.dry_run or args.collect_only):
         p.error("--gpus is for --dry-run command allocation; direct runs use --gpu")
-        p.error("--include-supervised is a dry-run command-generation option")
     if not args.adaptive_query:
         p.error(
             "These experiments require adaptive K/Q. Do not use --no-adaptive-query."
