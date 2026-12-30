@@ -167,4 +167,21 @@ def main():
 
 
 if __name__ == "__main__":
+    """
+    python scripts/run_supervised.py \
+        --method netmamba \
+        --dataset cicdarknet \
+        --output-dir results/supervised/netmamba/cicdarknet
+
+    python scripts/run_supervised.py \
+        --method netmambaplus \
+        --dataset cicdarknet \
+        --output-dir results/supervised/netmambaplus/cicdarknet \
+        --lda
+
+    python scripts/run_supervised.py \
+        --method lexnet \
+        --dataset cicdarknet \
+        --output-dir results/supervised/lexnet/cicdarknet
+    """
     main()
