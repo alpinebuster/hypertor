@@ -2522,4 +2522,13 @@ def main():
 
 
 if __name__ == "__main__":
+    """
+    python scripts/run_experiments.py \
+        --method all \
+        --datasets cicdarknet tcub safesurf2025 sc \
+        --tables main tcpaug vp component auxiliary cost efficiency \
+        --gpus 0 1 \
+        --output-dir results/fewshot/paper \
+        --dry-run
+    """
     main()
