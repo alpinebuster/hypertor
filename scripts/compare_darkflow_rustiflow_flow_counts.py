@@ -325,11 +325,11 @@ def main() -> int:
         help="Output directory; a timestamped directory is used if omitted.",
     )
     parser.add_argument(
-        "--active-timeout", type=positive_int, default=120.0,
+        "--active-timeout", type=positive_int, default=120,
         help="Active timeout in seconds (default: 3600).",
     )
     parser.add_argument(
-        "--idle-timeout", type=nonnegative_int, default=30.0,
+        "--idle-timeout", type=nonnegative_int, default=30,
         help="Idle timeout in seconds (default: 120).",
     )
     parser.add_argument(
