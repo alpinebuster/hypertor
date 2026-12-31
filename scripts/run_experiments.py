@@ -163,6 +163,7 @@ def start_batch_logging(args):
         "PYTHONPATH",
         "OMP_NUM_THREADS",
         "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
         "NUMBA_NUM_THREADS",
         "CUBLAS_WORKSPACE_CONFIG",
     ):
@@ -1272,6 +1273,7 @@ def write_run_commands(out, train, evaluate, env):
         "CUDA_HOME",
         "CONDA_PREFIX",
         "VIRTUAL_ENV",
+        "PYENV_ROOT",
         "PYTHONUNBUFFERED",
         "CUDA_VISIBLE_DEVICES",
         "PYTHONPATH",
@@ -1301,7 +1303,8 @@ def write_run_commands(out, train, evaluate, env):
 
 def run_phase(phase, command, out, env):
     phase_path = out / f"{phase}.log"
-    combined_path = out / "run.log"
+    combined_path = out / "run.log"  # legacy combined log name
+    experiment_path = out / "experiment.log"
     command_line = shlex.join(command)
     start = datetime.now().astimezone().isoformat(timespec="seconds")
     started = time.monotonic()
@@ -1312,11 +1315,14 @@ def run_phase(phase, command, out, env):
     with (
         phase_path.open("w", encoding="utf-8") as phase_log,
         combined_path.open("a", encoding="utf-8") as combined_log,
+        experiment_path.open("a", encoding="utf-8") as experiment_log,
     ):
+        combined_logs = (combined_log, experiment_log)
         phase_log.write(header)
         phase_log.flush()
-        combined_log.write(header)
-        combined_log.flush()
+        for log in combined_logs:
+            log.write(header)
+            log.flush()
         print(header, end="", flush=True)
         try:
             process = subprocess.Popen(
@@ -1334,16 +1340,19 @@ def run_phase(phase, command, out, env):
             for line in process.stdout:
                 phase_log.write(line)
                 phase_log.flush()
-                combined_log.write(line)
-                combined_log.flush()
+                for log in combined_logs:
+                    log.write(line)
+                    log.flush()
                 sys.stdout.write(line)
             return_code = process.wait()
         except BaseException as exc:
             failure = f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {phase.upper()} ERROR: {exc!r}\n"
             phase_log.write(failure)
-            combined_log.write(failure)
+            for log in combined_logs:
+                log.write(failure)
             phase_log.flush()
-            combined_log.flush()
+            for log in combined_logs:
+                log.flush()
             print(failure, end="", flush=True)
             raise
 
@@ -1353,9 +1362,11 @@ def run_phase(phase, command, out, env):
             f"{phase.upper()} FINISH exit_code={return_code} elapsed_seconds={elapsed:.3f}\n"
         )
         phase_log.write(footer)
-        combined_log.write(footer)
+        for log in combined_logs:
+            log.write(footer)
         phase_log.flush()
-        combined_log.flush()
+        for log in combined_logs:
+            log.flush()
         print(footer, end="", flush=True)
 
     if return_code:
@@ -1712,7 +1723,46 @@ def code_hash():
 
 def job(args, cfg, run, version):
     flags = base_flags(args, cfg, run)
-    manifest = {"run": dataclasses.asdict(run), "flags": flags, "code_sha256": version}
+    pcap, labels, label_map, aux_train, aux_test = path_for(args, cfg, run)
+    model_input = {
+        "feature_names": ["pkt_dir_seq", "pkt_len_seq", "pkt_usec_seq"],
+        "representation": "packet_direction_size_and_relative_time_sequence",
+        "layout": "NCHW",
+        "channels": 3,
+        "sequence_length": run.t,
+        "packet_limit": max(effective_packet_limit(args), run.t),
+        "minimum_flow_packets": effective_min_flow_packets(args),
+    }
+    data_identity = {
+        "pcap_root": str(pcap),
+        "label_map": label_map or None,
+        "labels": parse_label_spec(labels),
+        "aux_train_root": aux_train or None,
+        "aux_test_root": aux_test or None,
+    }
+    split_config = {
+        "protocol": "original_flow_train_validation_test_and_episode_disjoint",
+        "train_fraction": args.train_fraction,
+        "validation_fraction": args.val_fraction,
+        "split_seed": args.split_seed,
+        "pcap_backend": args.pcap_backend,
+        "pcap_flow_mode": "darkflow",
+        "idle_timeout": args.idle_timeout,
+        "active_timeout": args.active_timeout,
+        "include_udp": args.include_udp,
+    }
+    manifest = {
+        "schema": "hypertor.experiment-manifest",
+        "schema_version": 1,
+        "method": "HyperTor",
+        "dataset": run.dataset,
+        "run": dataclasses.asdict(run),
+        "flags": flags,
+        "code_sha256": version,
+        "model_input": model_input,
+        "data": data_identity,
+        "split": split_config,
+    }
     # Prevent two incompatible configurations from sharing checkpoints.
     tag = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:16]
     out = (
@@ -1806,7 +1856,12 @@ def _execute_locked(args, cfg, run, spec):
     )
     commands_path = write_run_commands(out, train, evaluate, env)
     metadata = {
+        "schema": "hypertor.run-metadata",
+        "schema_version": 1,
+        "status": "started",
         "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "method": "HyperTor",
+        "dataset": run.dataset,
         "cwd": str(ROOT),
         "host": socket.gethostname(),
         "python": train[0],
@@ -1816,25 +1871,79 @@ def _execute_locked(args, cfg, run, spec):
         "environment": {
             name: env[name]
             for name in (
+                "PATH",
+                "LD_LIBRARY_PATH",
+                "CUDA_HOME",
+                "CONDA_PREFIX",
+                "VIRTUAL_ENV",
+                "PYENV_ROOT",
                 "CUDA_VISIBLE_DEVICES",
                 "PYTHONPATH",
+                "PYTHONUNBUFFERED",
                 "OMP_NUM_THREADS",
                 "MKL_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
                 "NUMBA_NUM_THREADS",
                 "CUBLAS_WORKSPACE_CONFIG",
             )
             if name in env
         },
-        "commands_file": str(commands_path),
+        "command": {"train": train, "evaluate": evaluate},
+        "commands_file": "commands.sh",
+        "manifest_file": "manifest.json",
+        "data_metadata_file": "data_metadata.json",
+        "config": {"run": manifest["run"], "flags": manifest["flags"]},
+    }
+    data_metadata = {
+        "schema": "hypertor.data-metadata",
+        "schema_version": 1,
+        "method": "HyperTor",
+        "dataset": run.dataset,
+        "data_status": "available",
+        **manifest["data"],
+        "model_input": manifest["model_input"],
+        "split": manifest["split"],
     }
     (out / "run_metadata.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+    (out / "data_metadata.json").write_text(
+        json.dumps(data_metadata, indent=2) + "\n", encoding="utf-8"
     )
     print(f"[RUN] {out}", flush=True)
     run_phase("train", train, out, env)
     run_phase("evaluate", evaluate, out, env)
     if read_result(out, manifest) is None:
         raise RuntimeError(f"Missing/invalid result: {out}")
+    result_payload = json.loads((out / "eval/results.json").read_text(encoding="utf-8"))
+    data_metadata["observed_splits"] = {
+        name: {
+            key: value
+            for key, value in payload.items()
+            if key in ("count", "num_flows", "num_samples", "class_counts", "labels")
+        }
+        for name, payload in result_payload.get("datasets", {}).items()
+        if isinstance(payload, dict)
+    }
+    data_metadata["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    (out / "data_metadata.json").write_text(
+        json.dumps(data_metadata, indent=2) + "\n", encoding="utf-8"
+    )
+    metadata.update(
+        {
+            "status": "completed",
+            "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "result_files": ["eval/results.json", "training_cost.json"],
+            "result_sha256": {
+                name: hashlib.sha256((out / name).read_bytes()).hexdigest()
+                for name in ("eval/results.json", "training_cost.json")
+                if (out / name).is_file()
+            },
+        }
+    )
+    (out / "run_metadata.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
     with (out / "run.log").open("a", encoding="utf-8") as log:
         log.write(
             f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] RUN COMPLETE\n"

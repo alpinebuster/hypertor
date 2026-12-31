@@ -115,6 +115,9 @@ def test_supervised_resolves_dataset_without_explicit_pcap_dir(monkeypatch, tmp_
     assert len(commands) == 1
     cmd = commands[0]
     assert cmd[cmd.index('--data-pcap-dir') + 1] == str(expected.resolve())
+    command_file = tmp_path / 'output' / 'commands.sh'
+    assert command_file.is_file()
+    assert 'run_supervised.py' in command_file.read_text()
 
 
 @pytest.mark.parametrize('explicit', [False, True])

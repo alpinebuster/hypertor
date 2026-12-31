@@ -36,7 +36,12 @@ from hypertor.core.episode_capacity import (
 from hypertor.core.baseline_validation import validation_indices
 from hypertor.aug.tcp import tor
 from hypertor.core import pcap_cache as pc
-from hypertor.core.experiment_logging import configure_experiment_logging, log_dataset_splits, log_result
+from hypertor.core.experiment_artifacts import (
+    finish_experiment,
+    start_experiment,
+    update_experiment_data,
+)
+from hypertor.core.experiment_logging import log_dataset_splits, log_result
 from hypertor.aug.tcp.tor import TCPAugmentationConfig, TCPSequenceSimulator
 
 
@@ -1013,6 +1018,22 @@ def supervised_run(args, outer_train, raw_test, labels, split_stats):
         fit_raw[label] = (b[fi], a[fi])
         val_raw[label] = (b[vi], a[vi])
         split_stats[str(label)].update(fit_flows=len(fi), validation_flows=len(vi))
+    update_experiment_data(
+        args.output_dir,
+        {
+            "split": {
+                "protocol": "full_supervised_validation_selected",
+                "train_fraction": args.train_fraction,
+                "validation_fraction": args.val_fraction,
+                "split_seed": args.split_seed,
+                "statistics": split_stats,
+                "fit_flows": {str(c): len(fit_raw[c][0]) for c in labels},
+                "validation_flows": {str(c): len(val_raw[c][0]) for c in labels},
+                "test_flows": {str(c): len(raw_test[c][0]) for c in labels},
+                "labels": list(labels),
+            }
+        },
+    )
     print("[SUPERVISED SPLIT] " + json.dumps(split_stats, sort_keys=True))
     if args.prepare_only:
         return
@@ -1785,12 +1806,6 @@ def smoke(args, reference=False):
 
 def main():
     args = parser().parse_args()
-    configure_experiment_logging(
-        Path(args.output_dir) / "experiment.log",
-        method="LEXNet",
-        dataset=args.dataset,
-        config=vars(args),
-    )
     configure_batch_logging(args.batch_log_every)
     configure_sequence_length(args.seqlen)
     if args.packet_limit is None:
@@ -1816,6 +1831,20 @@ def main():
         return smoke(args, args.reference_smoke_test)
     if not all((args.data_pcap_dir, args.cache_dir, args.output_dir)):
         raise ValueError("Specify --data-pcap-dir --cache-dir --output-dir")
+    start_experiment(
+        args.output_dir,
+        method="LEXNet",
+        dataset=args.dataset,
+        config=vars(args),
+        model_input={
+            "feature_names": list(LEXNET_SOURCE_FEATURES),
+            "representation": "absolute_packet_size_plus_direction",
+            "layout": "NCHW",
+            "channels": len(LEXNET_SOURCE_FEATURES),
+            "sequence_length": args.seqlen,
+            "packet_limit": args.packet_limit,
+        },
+    )
     if not 0.0 < args.train_fraction < 1.0:
         raise ValueError("--train-fraction must be strictly between 0 and 1")
     if args.samples_per_label < 0:
@@ -1890,7 +1919,37 @@ def main():
     if args.supervised:
         if args.tcp_aug or train_labels != test_labels or not args.val_fraction:
             raise ValueError("Native supervised mode requires clean data, identical class sets and a nonempty validation split")
-        return supervised_run(args, raw_train, raw_test, train_labels, split_stats)
+        update_experiment_data(
+            args.output_dir,
+            {
+                "pcap_root": str(Path(args.data_pcap_dir).expanduser().resolve()),
+                "cache_dir": str(Path(args.cache_dir).expanduser().resolve()),
+                "pcap_backend": args.pcap_backend,
+                "pcap_flow_mode": pc.FLOW_MODE,
+                "include_udp": bool(args.include_udp),
+                "idle_timeout": args.idle_timeout,
+                "active_timeout": getattr(args, "active_timeout", 120),
+                "deduplicate": bool(args.deduplicate),
+                "split": {
+                    "protocol": "full_supervised_validation_selected",
+                    "train_fraction": args.train_fraction,
+                    "validation_fraction": args.val_fraction,
+                    "split_seed": args.split_seed,
+                    "statistics": split_stats,
+                    "outer_train_flows": {str(c): len(raw_train[c][0]) for c in train_labels},
+                    "test_flows": {str(c): len(raw_test[c][0]) for c in test_labels},
+                    "train_labels": train_labels,
+                    "test_labels": test_labels,
+                },
+            },
+        )
+        result = supervised_run(args, raw_train, raw_test, train_labels, split_stats)
+        finish_experiment(
+            args.output_dir,
+            result_file=None if args.prepare_only else "result.json",
+            status="prepared" if args.prepare_only else "completed",
+        )
+        return result
 
     apply_adaptive_query(
         args,
@@ -1938,9 +1997,34 @@ def main():
         raise RuntimeError(
             "Clean Test invariant violated: Test contains augmentation views"
         )
+    update_experiment_data(
+        args.output_dir,
+        {
+            "pcap_root": str(Path(args.data_pcap_dir).expanduser().resolve()),
+            "cache_dir": str(Path(args.cache_dir).expanduser().resolve()),
+            "pcap_backend": args.pcap_backend,
+            "pcap_flow_mode": pc.FLOW_MODE,
+            "include_udp": bool(args.include_udp),
+            "idle_timeout": args.idle_timeout,
+            "active_timeout": getattr(args, "active_timeout", 120),
+            "deduplicate": bool(args.deduplicate),
+            "split": {
+                "protocol": "original_flow_train_test_and_episode_disjoint",
+                "train_fraction": args.train_fraction,
+                "validation_fraction": args.val_fraction,
+                "split_seed": args.split_seed,
+                "statistics": split_stats,
+                "train_labels": train_labels,
+                "test_labels": test_labels,
+                "outer_train_flows": {str(c): len(raw_train[c][0]) for c in train_labels},
+                "test_flows": {str(c): len(raw_test[c][0]) for c in test_labels},
+            },
+        },
+    )
     if args.prepare_only:
         print(json.dumps({"data_split": split_stats}, indent=2))
         print("Data prepared")
+        finish_experiment(args.output_dir, result_file=None, status="prepared")
         return
 
     device = torch.device(args.device)
@@ -2045,6 +2129,7 @@ def main():
     }
     rows = evaluate(args, state, test, test_labels, n, device)
     summarize(rows, stats, args, n, train_labels, test_labels, split_stats, device)
+    finish_experiment(args.output_dir)
     _local_values = locals()
     _split_counts = {}
     for _split_name, _candidates in (

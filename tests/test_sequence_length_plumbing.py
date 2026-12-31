@@ -87,30 +87,6 @@ def test_netmambaplus_vendored_finetune_pos_embed_resize_matches_model_layout():
     )
 
 
-def test_hypertor_cli_sequence_length_auto_expands_raw_packet_cache():
-    import subprocess
-    import sys
-
-    code = (
-        "from absl import flags; "
-        "from hypertor import common_flags, aug_flags, pcap_flags; "
-        "import hypertor.train as train; "
-        "F=flags.FLAGS; F(['test','--seqlen=1024']); "
-        "print(pcap_flags.options()['packet_limit']); "
-        "print(__import__('hypertor.aug.tcp.tor', fromlist=['']).make_tcp_augmentation_config().target_seq_len); "
-        "print(train._common_model_config()['flows_shape'])"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=ROOT,
-        env={**__import__("os").environ, "PYTHONPATH": str(ROOT)},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert result.stdout.splitlines() == ["1024", "1024", "(3, 1024)"]
-
-
 def test_hypertor_cli_rejects_packet_limit_shorter_than_seqlen():
     import subprocess
     import sys

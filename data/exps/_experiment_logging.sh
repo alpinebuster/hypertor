@@ -3,13 +3,14 @@
 # Source this file from a run_*_all.sh script after its environment is set.
 
 _EXPERIMENT_LOG_ENV_VARS=(
-  PATH LD_LIBRARY_PATH CUDA_HOME CONDA_PREFIX VIRTUAL_ENV OMP_NUM_THREADS MKL_NUM_THREADS
-  DATA_ROOT CACHE_ROOT RESULT_ROOT LOG_ROOT DATASETS SHOTS AUGS SEEDS PYTHON
+  PATH LD_LIBRARY_PATH CUDA_HOME CONDA_PREFIX VIRTUAL_ENV PYENV_ROOT PYTHONPATH PYTHONUNBUFFERED
+  CUDA_VISIBLE_DEVICES OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS NUMBA_NUM_THREADS
+  CUBLAS_WORKSPACE_CONFIG DATA_ROOT CACHE_ROOT RESULT_ROOT LOG_ROOT DATASETS SHOTS AUGS SEEDS PYTHON
   HYPERTOR_ROOT LEXNET_ROOT LEXNET_ADAPTER_ROOT METAROCKETC_ROOT
   NETMAMBA_ROOT NETMAMBA_ADAPTER_ROOT NETMAMBAPLUS_ROOT NETMAMBAPLUS_ADAPTER_ROOT EASYFSL_ROOT
   CHECKPOINT NETMAMBA_CHECKPOINT NETMAMBAPLUS_CHECKPOINT
-  HYPERTOR_PYTHON LEXNET_PYTHON NETMAMBA_PYTHON NETMAMBAPLUS_PYTHON CUDA_VISIBLE_DEVICES NUMBA_THREADS
-  METHODS TRAIN_FRACTION VAL_FRACTION SPLIT_SEED INCLUDE_UDP PCAP_BACKEND PCAP_DEDUPLICATE
+  HYPERTOR_PYTHON LEXNET_PYTHON NETMAMBA_PYTHON NETMAMBAPLUS_PYTHON NUMBA_THREADS
+  METHODS TRAIN_FRACTION VAL_FRACTION SPLIT_SEED DATA_SEED INCLUDE_UDP PCAP_BACKEND PCAP_DEDUPLICATE
   LEXNET_DEVICE LEXNET_TRAIN_STEPS LEXNET_BATCH_SIZE LEXNET_VAL_EVERY LEXNET_VAL_PASSES LEXNET_VAL_PATIENCE LEXNET_VAL_MIN_PATIENCE_STEPS
   BATCH_LOG_EVERY LEXNET_BATCH_LOG_EVERY
   RUN_ID EXPERIMENT_RESULT_ROOT_EXACT
@@ -19,6 +20,10 @@ _EXPERIMENT_LOG_ENV_VARS=(
   IDLE_TIMEOUT ACTIVE_TIMEOUT LABEL_MAP_ROOT FLOW_MODE SIZE_KEY DEBIAS AUG_VARIANTS AUG_SEED
   SAMPLES_PER_LABEL MIN_FLOW_PACKETS PCAP_SAMPLING_SEED PACKET_LIMIT RECURSIVE
   FINGERPRINT REBUILD_CACHE
+  TASK_NUM TRAIN_STEPS WEIGHT_DECAY EPOCHS EPISODES_PER_EPOCH LEARNING_RATE MOMENTUM
+  SCHEDULER_MILESTONES SCHEDULER_GAMMA NUM_FEATURES CHANNELS INNER_STEPS INNER_LR META_LR
+  VAL_EVERY VAL_PATIENCE VAL_EPISODES EVAL_EPISODES BATCH_SIZE FT_STEPS FT_BATCH_SIZE
+  FT_LR LAYER_DECAY
 )
 
 _experiment_log_write_exports() {
@@ -75,7 +80,7 @@ init_experiment_logging() {
     stamp="$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$command_dir"
 
-    BATCH_COMMAND="${command_dir}/$(basename "${launcher%.*}")_${stamp}_$$.command.sh"
+    BATCH_COMMAND="${command_dir}/$(basename "${launcher%.*}")_${stamp}_$$.commands.sh"
     BATCH_LOG=""
     if [[ "${KEEP_BATCH_LOG:-0}" == "1" ]]; then
         BATCH_LOG="${command_dir}/$(basename "${launcher%.*}")_${stamp}.log"
@@ -89,17 +94,7 @@ init_experiment_logging() {
     export EXPERIMENT_BATCH_LOG="$BATCH_LOG"
     export EXPERIMENT_BATCH_COMMAND="$BATCH_COMMAND"
 
-    {
-        printf '#!/usr/bin/env bash
-'
-        printf 'cd %q
-' "$PWD"
-        printf 'exec %q' "$launcher"
-        printf ' %q' "$@"
-        printf '
-'
-    } > "$BATCH_COMMAND"
-    chmod +x "$BATCH_COMMAND"
+    _experiment_log_write_command_file "$BATCH_COMMAND" bash "$launcher" "$@"
 
     printf '[BATCH START] launcher=%s
 ' "$launcher"
@@ -111,13 +106,40 @@ init_experiment_logging() {
 ' "$*"
 }
 
+record_experiment_command() {
+    if (($# < 3)); then
+        echo "record_experiment_command requires an output directory, a label and a command" >&2
+        return 2
+    fi
+    local output_dir="$1"
+    local label="$2"
+    shift 2
+    mkdir -p "$output_dir"
+    local command_file="$output_dir/commands.sh"
+    if [[ ! -f "$command_file" ]]; then
+        {
+            printf '#!/usr/bin/env bash\n'
+            printf 'set -euo pipefail\n'
+            printf 'cd -- %q\n' "$PWD"
+            _experiment_log_write_exports
+        } > "$command_file"
+    fi
+    {
+        printf '\n# %s\n' "$label"
+        printf '%q' "$1"
+        shift
+        printf ' %q' "$@"
+        printf '\n'
+    } >> "$command_file"
+    chmod +x "$command_file"
+}
+
 run_logged() {
-    # Python owns the per-experiment experiment.log. The launcher only writes
-    # to the single batch log configured by init_experiment_logging.
-    local _legacy_log_path="$1"
+    # One replayable command file is retained beside every experiment result.
+    local output_dir="$1"
     shift
-    printf '[RUN] %s
-' "$*"
+    record_experiment_command "$output_dir" "experiment command" "$@"
+    printf '[RUN] %s\n' "$*"
     "$@"
 }
 

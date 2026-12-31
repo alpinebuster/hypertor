@@ -29,6 +29,11 @@ from torch import nn
 import torch.nn.functional as F
 
 
+from hypertor.core.experiment_artifacts import (
+    finish_experiment,
+    start_experiment,
+    update_experiment_data,
+)
 from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.episode_capacity import count_for_class
 from hypertor.core.baseline_validation import select_adaptation_steps
@@ -1366,6 +1371,27 @@ def main():
     if args.checkpoint is None:
         args.checkpoint = str(netmamba_root / "pre-train.pth")
 
+    if not args.cuda_smoke_test:
+        start_experiment(
+            args.output_dir,
+            method="NetMamba",
+            dataset=args.dataset,
+            config=vars(args),
+            model_input={
+                "feature_names": ["native_packet_bytes"],
+                "representation": "native_5_packet_prefix_bytes",
+                "layout": "NCHW",
+                "shape_per_flow": [1, 40, 40],
+                "packet_count": BYTE_PACKET_NUM,
+                "header_bytes_per_packet": HEADER_BYTES,
+                "payload_bytes_per_packet": PAYLOAD_BYTES,
+                "byte_length": BYTE_LEN,
+                "byte_backend": BYTE_BACKEND,
+                "byte_source": BYTE_SOURCE,
+                "byte_encoding": BYTE_ENCODING,
+            },
+        )
+
     if args.cuda_smoke_test:
         args.k_shot = 1
         args.q_query = 1
@@ -1392,7 +1418,20 @@ def main():
         train_data, test_data, fingerprint, split_info = prepare_data(
             args, netmamba_root
         )
+        metadata = {key: value for key, value in split_info.items() if key != "split_manifest"}
+        metadata.update(
+            {
+                "data_pcap_dir": str(Path(args.data_pcap_dir).expanduser().resolve()),
+                "fingerprint": fingerprint,
+                "train_array_counts": {str(c): len(v) for c, v in train_data.items()},
+                "test_array_counts": {str(c): len(v) for c, v in test_data.items()},
+                "input_features": ["native_packet_bytes"],
+                "byte_encoding": BYTE_ENCODING,
+            }
+        )
+        update_experiment_data(args.output_dir, metadata)
         if args.prepare_only:
+            finish_experiment(args.output_dir, result_file=None, status="prepared")
             return
         labels, n_way = choose_classes(train_data, test_data, args)
         if args.disjoint:
@@ -1447,6 +1486,7 @@ def main():
         fingerprint,
         split_info,
     )
+    finish_experiment(args.output_dir)
 
 
 if __name__ == "__main__":

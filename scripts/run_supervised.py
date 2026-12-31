@@ -9,7 +9,6 @@ unless --data-pcap-dir is provided.
 from pathlib import Path
 import argparse
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -19,6 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.run_experiments import DATASETS, DATA_PATHS, pyenv_python
+from hypertor.core.experiment_artifacts import (
+    finish_experiment,
+    start_experiment,
+    update_experiment_data,
+    update_run_metadata,
+    write_commands_file,
+)
 
 METHODS = {"lexnet": "LEXNet", "netmamba": "NetMamba", "netmambaplus": "NetMambaPlus"}
 
@@ -86,6 +92,35 @@ def main():
     model_root = ROOT / "data/exps" / METHODS[a.method]
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT), str(model_root), str(model_root / "src"), os.environ.get("PYTHONPATH", "")]))
     labels = a.labels or ("0-7" if a.dataset in ("cicdarknet", "tcub") else "0-3,5-7")
+    write_commands_file(output)
+    if a.method != "lexnet":
+        start_experiment(
+            output,
+            method=METHODS[a.method],
+            dataset=a.dataset,
+            config=vars(a),
+            model_input=(
+                {
+                    "feature_names": ["native_packet_bytes"],
+                    "representation": "native_5_packet_prefix_bytes",
+                    "layout": "NCHW",
+                    "shape_per_flow": [1, 40, 40],
+                    "byte_length": 1600,
+                    "byte_backend": "darkflow",
+                }
+                if a.method == "netmamba"
+                else {
+                    "feature_names": [
+                        "native_packet_bytes",
+                        "signed_packet_size_sequence",
+                        "packet_inter_arrival_time_sequence",
+                    ],
+                    "representation": "fused3_multimodal_byte_size_iat",
+                    "byte_length": 1600,
+                    "sequence_length": a.seqlen,
+                }
+            ),
+        )
     common = ["--dataset", a.dataset, "--data-pcap-dir", a.data_pcap_dir,
               "--cache-dir", str(Path(a.cache_dir).resolve()), "--label-map", str(Path(a.label_map).resolve()) if a.label_map else "",
               "--split-seed", str(a.split_seed), "--data-seed", str(a.data_seed),
@@ -102,6 +137,13 @@ def main():
         if a.prepare_only:
             cmd.append("--prepare-only")
         subprocess.run(cmd, cwd=model_root, env=env, check=True)
+        if (output / "run_metadata.json").is_file():
+            update_run_metadata(
+                output,
+                driver="scripts/run_supervised.py",
+                driver_command=[sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                driver_config=vars(a),
+            )
         return
     # Verify the actual weights before costly extraction; ZIPs often contain LFS pointers.
     ck = Path(a.checkpoint or model_root / ("pre-train.pth" if a.method == "netmamba" else "fuse3_mamba_pretrain.pth")).resolve()
@@ -112,9 +154,7 @@ def main():
             if f.read(42).startswith(b"version https://git-lfs.github.com/spec/v1"):
                 p.error(f"Checkpoint is a Git LFS pointer: {ck}; run git lfs pull")
     import numpy as np
-    from hypertor.core.experiment_logging import configure_experiment_logging
     from hypertor.core.supervised_data import export_native_splits
-    configure_experiment_logging(output / "prepare.log", method=METHODS[a.method], dataset=a.dataset, config=vars(a))
     sys.path.insert(0, str(model_root))
     if a.method == "netmamba":
         import netmamba_byte_tor as adapter
@@ -143,8 +183,36 @@ def main():
         outer, test = data
         representation = "multimodal"
     prepared = output / "native_data"
-    export_native_splits(prepared, outer, test, selected, a.val_fraction, a.split_seed, representation)
+    native_manifest = export_native_splits(
+        prepared, outer, test, selected, a.val_fraction, a.split_seed, representation
+    )
+    update_experiment_data(
+        output,
+        {
+            "pcap_root": a.data_pcap_dir,
+            "cache_dir": str(Path(a.cache_dir).resolve()),
+            "native_data_dir": str(prepared.resolve()),
+            "representation": representation,
+            "cache_metadata": source_metadata,
+            "cache_fingerprint": fingerprint if a.method == "netmamba" else None,
+            "global_labels": sorted(int(c) for c in selected),
+            "split": {
+                "protocol": "full_supervised_validation_selected",
+                "train_fraction": a.train_fraction,
+                "validation_fraction": a.val_fraction,
+                "split_seed": a.split_seed,
+                "pools": {
+                    name: {
+                        "count": info["count"],
+                        "class_counts": info["class_counts"],
+                    }
+                    for name, info in native_manifest["pools"].items()
+                },
+            },
+        },
+    )
     if a.prepare_only:
+        finish_experiment(output, result_file=None, status="prepared")
         return
     model = "net_mamba_classifier" if a.method == "netmamba" else "fuse3_mamba_classifier"
     cmd = [a.model_python, str(model_root / "src/fine-tune.py"), "--data_path", str(prepared),
@@ -161,9 +229,17 @@ def main():
             cmd += ["--ldam", "--class_balance"]
     with ck.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(f.read()).hexdigest()
-    (output / "native_command.json").write_text(json.dumps({"command": cmd, "checkpoint_sha256": digest,
-            "global_labels": sorted(selected), "config": vars(a)}, indent=2))
+    update_run_metadata(
+        output,
+        subprocess_command=cmd,
+        checkpoint_path=str(ck),
+        checkpoint_sha256=digest,
+        global_labels=sorted(int(c) for c in selected),
+        training_interpreter=a.model_python,
+        model_root=str(model_root.resolve()),
+    )
     subprocess.run(cmd, cwd=model_root, env=env, check=True)
+    finish_experiment(output, result_file=None)
 
 
 if __name__ == "__main__":

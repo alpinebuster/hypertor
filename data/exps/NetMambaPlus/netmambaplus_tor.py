@@ -11,6 +11,11 @@ from torch import nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from hypertor.core.experiment_artifacts import (
+    finish_experiment,
+    start_experiment,
+    update_experiment_data,
+)
 from hypertor.core.metrics import class_balanced_accuracy
 from hypertor.core.episode_capacity import count_for_class
 from hypertor.core.episode_capacity import apply_adaptive_query
@@ -44,6 +49,28 @@ def sha(path):
         for x in iter(lambda: f.read(1 << 20), b""):
             h.update(x)
     return h.hexdigest()
+
+
+def compact_cache_metadata(metadata):
+    """Keep provenance/counts while excluding duplicated config and flow-ID manifests."""
+    keys = (
+        "schema", "dataset", "pool", "split_protocol", "train_fraction",
+        "split_seed", "minimum_test_flows", "k_shot", "q_query",
+        "adaptive_query", "split_manifest_sha256", "cache_key", "split_stats",
+        "train_flow_counts", "test_flow_counts", "eligible_flow_counts",
+        "duplicate_pcap_files", "seq_len", "size_key", "input_features",
+        "sequence_source_features", "byte_length", "byte_encoding",
+        "byte_debias", "byte_backend", "byte_source", "length_definition",
+        "sequence_source", "iat_unit", "raw_time_representation",
+        "clean_sequence_source", "iat_policy", "direction_definition",
+        "effective_capture_modes", "effective_parser_backends",
+        "effective_flow_modes", "fallback_pcaps", "byte_augmentation",
+        "aug_variants", "support_augmented_samples", "test_augmented_samples",
+        "augmentation_protocol", "include_udp", "pcap_flow_mode",
+        "pcap_backend", "idle_timeout", "active_timeout", "deduplicate",
+        "protocol_counts", "tcp_config",
+    )
+    return {key: metadata[key] for key in keys if key in metadata}
 
 
 def parse_labels(text):
@@ -963,6 +990,28 @@ def main():
         print("CPU reference smoke test passed (not official Mamba)")
         return
 
+    start_experiment(
+        a.output_dir,
+        method="NetMambaPlus",
+        dataset=a.dataset,
+        config=vars(a),
+        model_input={
+            "feature_names": [
+                "native_packet_bytes",
+                "signed_packet_size_sequence",
+                "packet_inter_arrival_time_sequence",
+            ],
+            "representation": "fused3_multimodal_byte_size_iat",
+            "byte_length": BYTE_LEN,
+            "byte_packet_count": BYTE_PACKET_NUM,
+            "header_bytes_per_packet": HEADER_BYTES,
+            "payload_bytes_per_packet": PAYLOAD_BYTES,
+            "byte_encoding": BYTE_ENCODING,
+            "sequence_length": a.seqlen,
+            "sequence_features": ["sizes", "intervals"],
+        },
+    )
+
     if not a.cache or not a.checkpoint:
         p.error("--cache and --checkpoint required")
 
@@ -1014,6 +1063,8 @@ def main():
         )
 
     model, groups = official_model(a, n, data["meta"]["size_key"], device)
+    validation_metadata = None
+    validation_flow_counts = None
     if a.val_episodes < 0:
         raise ValueError("--val-episodes must be nonnegative")
     if a.val_episodes:
@@ -1022,6 +1073,7 @@ def main():
                 "--validation-cache is required (or explicitly use --val-episodes 0)"
             )
         val = load_data(a.validation_cache, pool="train", expected_seqlen=a.seqlen)
+        validation_metadata = compact_cache_metadata(val["meta"])
         if val["meta"]["split_manifest_sha256"] != data["meta"][
             "split_manifest_sha256"
         ] or set(val["ids"]) & set(data["ids"]):
@@ -1042,7 +1094,8 @@ def main():
             _, vi = validation_indices(len(rows), c, a.capacity_val_fraction, a.split_seed if a.split_seed is not None else val["meta"]["split_seed"], required)
             chosen.extend(rows[vi])
         val = {k: v[chosen] if isinstance(v, np.ndarray) and v.ndim and len(v) == len(val["labels"]) else v for k, v in val.items()}
-        print("[ADAPTATION VALIDATION COUNTS]", {c: int(np.sum(val["labels"] == c)) for c in labels})
+        validation_flow_counts = {str(c): int(np.sum(val["labels"] == c)) for c in labels}
+        print("[ADAPTATION VALIDATION COUNTS]", validation_flow_counts)
         if any(
             np.sum(val["labels"] == c)
             < count_for_class(k_by_class, c) + count_for_class(q_by_class, c)
@@ -1092,7 +1145,35 @@ def main():
         a.ft_steps = best["steps"]
         model.load_state_dict(initial, strict=True)
 
+    cache_metadata = compact_cache_metadata(data["meta"])
+    update_experiment_data(
+        a.output_dir,
+        {
+            "cache_path": str(Path(a.cache).expanduser().resolve()),
+            "cache_sha256": sha(a.cache),
+            "validation_cache_path": (
+                str(Path(a.validation_cache).expanduser().resolve())
+                if a.validation_cache
+                else None
+            ),
+            "validation_cache_sha256": (
+                sha(a.validation_cache) if a.validation_cache else None
+            ),
+            "checkpoint_path": str(Path(a.checkpoint).expanduser().resolve()),
+            "checkpoint_sha256": sha(a.checkpoint),
+            "cache_metadata": cache_metadata,
+            "validation_cache_metadata": validation_metadata,
+            "validation_flow_counts": validation_flow_counts,
+            "test_flow_counts": {
+                str(c): int(np.sum(data["labels"] == c)) for c in labels
+            },
+            "labels": labels,
+            "n_way": n,
+            "episode_plan": getattr(a, "episode_plan", None),
+        },
+    )
     evaluate(data, a, model, groups, device)
+    finish_experiment(a.output_dir)
 
 
 if __name__ == "__main__":

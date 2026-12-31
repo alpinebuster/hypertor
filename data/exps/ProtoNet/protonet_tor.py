@@ -23,6 +23,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from hypertor.core import baseline_validation as validation
+from hypertor.core.experiment_artifacts import (
+    finish_experiment,
+    start_experiment,
+    update_experiment_data,
+)
 from hypertor.core.episode_capacity import apply_adaptive_query, query_metadata
 from hypertor.core.baseline_validation import add_validation_flags
 from hypertor.core.flow_episodes import sample_disjoint_flow_episode
@@ -1083,6 +1088,21 @@ def main():
     if not args.data_pcap_dir:
         raise ValueError("--data-pcap-dir is required")
 
+    start_experiment(
+        args.output_dir,
+        method="ProtoNet",
+        dataset=args.dataset,
+        config=vars(args),
+        model_input={
+            "feature_names": list(PROTONET_INPUT_FEATURE_NAMES),
+            "representation": "hypertor_packet_direction_size_and_relative_time",
+            "layout": "NCHW",
+            "channels": args.height,
+            "sequence_length": args.seq_len,
+            "packet_limit": args.packet_limit,
+            "normalization": dict(pc.NORMALIZATION),
+        },
+    )
     device = torch.device(args.device)
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -1157,6 +1177,35 @@ def main():
         validation.ValidationSelector(args, evaluate, val_ep, device)
         if val_ep is not None
         else None
+    )
+    update_experiment_data(
+        args.output_dir,
+        {
+            "pcap_root": str(Path(args.data_pcap_dir).expanduser().resolve()),
+            "cache_dir": str(Path(args.cache_dir).expanduser().resolve()),
+            "pcap_backend": args.pcap_backend,
+            "pcap_flow_mode": pc.FLOW_MODE,
+            "include_udp": bool(args.include_udp),
+            "idle_timeout": args.idle_timeout,
+            "active_timeout": getattr(args, "active_timeout", 120),
+            "deduplicate": bool(args.deduplicate),
+            "split": {
+                "protocol": "original_flow_train_test_and_episode_disjoint",
+                "train_fraction": args.train_fraction,
+                "validation_fraction": args.val_fraction,
+                "split_seed": args.split_seed,
+                "cache_key": split_cache_key,
+                "cache_path": split_cache_path,
+                "statistics": split_stats,
+                "train_labels": tr,
+                "test_labels": te,
+                "outer_train_flows": {str(c): len(np.unique(groups_train[c])) for c in tr},
+                "fit_flows": {str(c): len(np.unique(clean_groups[c])) for c in tr},
+                "fit_rows_including_views": {str(c): len(fit_groups[c]) for c in tr},
+                "validation_flows": {str(c): len(np.unique(val_groups[c])) for c in tr},
+                "test_flows": {str(c): len(np.unique(groups_test[c])) for c in te},
+            },
+        },
     )
     selection_config = validation.validation_config(args)
     print(
@@ -1314,6 +1363,7 @@ def main():
     (out / "results.json").write_text(
         json.dumps(result, indent=2, allow_nan=False) + "\n"
     )
+    finish_experiment(out)
     print(json.dumps(result, indent=2, allow_nan=False))
 
     fields = [

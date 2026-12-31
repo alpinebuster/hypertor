@@ -133,28 +133,35 @@ map each selected global class to contiguous episode-local labels with
 `enumerate()` (`0..6` for SafeSurf2025/SC, `0..7` for CICDarknet/TCUB). Global
 IDs remain in the raw/split caches and result metadata.
 
-## Automatic logs and command records
+## Automatic logs, commands, and metadata
 
-For each run, the launcher creates the output directory and writes:
+Every runnable experiment output directory keeps the same audit/replay files:
 
-- `run.log` — combined stdout/stderr, start/end timestamps, exit status, and
-  the exact shell-escaped command.
-- `command.sh` — replayable command with the working directory and relevant
-  environment variables (`CUDA_VISIBLE_DEVICES`, `PYTHONPATH`, dataset paths,
-  seeds, and model-specific settings).
-- Model-specific outputs such as `results.json`, checkpoints, and cache
-  metadata remain alongside these files.
+- `commands.sh` — executable replay script. It records the actual model command;
+  multi-stage runs such as NetMamba+ and native supervised runs retain their
+  preparation and training commands in execution order.
+- `run_metadata.json` — method/dataset, normalized arguments, command, Python
+  and host details, selected environment variables, timestamps, and final
+  result checksum/status.
+- `data_metadata.json` — model input schema, raw PCAP/cache paths, backend and
+  flow policy, split protocol, class/flow counts, and cache/checkpoint hashes
+  where applicable.
+- `manifest.json` — stable run configuration and model input/data identity.
+- `experiment.log` — timestamped Python stdout/stderr and logging output.
 
-At the batch level, logs are stored under `${RESULT_ROOT}/_logs/` by default:
+HyperTor also keeps its phase-specific `train.log`, `evaluate.log`, and
+combined `run.log`. Existing model outputs such as `results.json`, checkpoints,
+`episodes.csv`, and efficiency rows remain unchanged.
 
-- `<launcher>_<timestamp>.log` — complete launcher output, including failures.
-- `<launcher>_<timestamp>.command.sh` — the original launcher invocation and
-  its arguments/environment.
-
-Set `LOG_ROOT=/path/to/logs` to move batch-level logs elsewhere. Per-run
-`run.log` and `command.sh` remain in each run's output directory. The
-NetMamba+ preparation stage is separately recorded under
-`${RESULT_ROOT}/_logs/prepare/<dataset>/`.
+Direct comparison launchers write an executable
+`<launcher>_<timestamp>_<pid>.commands.sh` under `${BATCH_COMMAND_DIR:-./results/_logs}`.
+When orchestrated through `scripts/run_experiments.py`, the top-level runner
+also retains its human-readable `run_experiments_*.commands.txt` invocation
+record and per-dataset shell wrappers. A duplicate shell log is disabled by
+default; set `KEEP_BATCH_LOG=1` only when an orchestration-level log is
+explicitly required. NetMamba+ preparation commands are also retained in each
+final run's `commands.sh`; reusable cache work products remain under
+`${RESULT_ROOT}/_work/prepare/`.
 
 ## Method-specific input feature policy
 

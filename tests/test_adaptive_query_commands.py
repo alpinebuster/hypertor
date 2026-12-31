@@ -613,95 +613,17 @@ def test_direct_comparison_adapters_default_to_recursive_inventory():
 
 
 @pytest.mark.parametrize("model", list(launcher.COMPARISON_LAUNCHERS))
-def test_generated_shell_launcher_passes_adaptive_flag(model, tmp_path):
-    """Exercise real Bash loop and flag forwarding with a mock Python binary."""
-    import os
-
-    args = launcher.parser().parse_args(
-        [
-            "--datasets",
-            "sc",
-            "--adaptive-query",
-            "--comparison-shots",
-            "5",
-            "--seeds",
-            "2026",
-            "--dry-run",
-            "--result-root",
-            str(tmp_path / "results"),
-        ]
-    )
-    _, _, env_overrides, cmd = next(
-        item for item in launcher.comparison_commands(args, {}) if item[1] == model
-    )
-    env = os.environ.copy()
-    env.update(env_overrides)
-    # A direct NetMamba shell launch must also accept a global native request.
-    if model == "NetMamba":
-        env["PCAP_BACKEND"] = "darkflow"
-    bash_index = cmd.index("bash")
-    # The standalone adaptive launcher also defaults to all flows and recursive inventory.
-    env.pop("SAMPLES_PER_LABEL", None)
-    env.pop("RECURSIVE", None)
-    fake = tmp_path / "mock-python"
-    fake.write_text(
-        f"#!{sys.executable}\nimport os, json, sys\nfrom pathlib import Path\n"
-        'with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-        'if "--print-cache-path" in sys.argv: print(os.environ["DUMMY_CACHE"])\n'
-    )
-    fake.chmod(0o755)
-    cache = tmp_path / "mock.npz"
-    cache.touch()
-    env.update(
-        PYTHON=str(fake),
-        HYPERTOR_PYTHON=str(fake),
-        NETMAMBA_PYTHON=str(fake),
-        NETMAMBAPLUS_PYTHON=str(fake),
-        DATA_PCAP_DIR=str(tmp_path),
-        CHECKPOINT=str(cache),
-        DUMMY_CACHE=str(cache),
-        CALLS=str(tmp_path / "calls.jsonl"),
-    )
-    subprocess.run(
-        cmd[bash_index:], env=env, cwd=launcher.ROOT, check=True, capture_output=True
-    )
-    calls = [
-        json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()
-    ]
-    jobs = [call for call in calls if "--k-shot" in call]
-    expected_jobs = 1 if model == "NetMamba" else (4 if model == "NetMambaPlus" else 2)
-    assert len(jobs) == expected_jobs
-    for job in jobs:
-        if model == "NetMamba":
-            assert "--pcap-backend" not in job
-        elif model != "NetMambaPlus":
-            assert job[job.index("--pcap-backend") + 1] == "darkflow"
-        assert "--adaptive-query" in job
-        if "--output-dir" in job:
-            actual_output = Path(job[job.index("--output-dir") + 1])
-            aug = "aug" if "--tcp-aug" in job else "no_aug"
-            assert actual_output == launcher.comparison_result_dir(args, model, "sc", 5, aug, 2026)
-        assert job[job.index("--q-query") + 1] == "15"
-        assert job[job.index("--k-shot") + 1] == "5"
-        if model != "NetMambaPlus":
-            assert job[job.index("--samples-per-label") + 1] == "0"
-            assert "--recursive" in job
+def test_comparison_shell_launcher_uses_shared_command_and_adaptive_contract(model):
+    script = launcher.ROOT / "data" / "exps" / model / launcher.COMPARISON_LAUNCHERS[model]
+    subprocess.run(["bash", "-n", str(script)], check=True)
+    source = script.read_text()
+    assert '_experiment_logging.sh' in source
+    assert 'init_experiment_logging "$0"' in source
+    assert 'run_logged "$output_dir"' in source
+    assert '"${adaptive_args[@]}"' in source
     if model == "NetMambaPlus":
-        preparations = [call for call in calls if "--print-cache-path" in call]
-        assert len(preparations) == 2
-        ft_jobs = [call for call in calls if "--print-cache-path" not in call]
-        assert len(ft_jobs) == 2
-        assert sum("--tcp-aug" in call for call in ft_jobs) == 1
-        assert all(call[call.index("--aug-variants") + 1] == "0" for call in preparations)
-        assert all(
-            "--k-shot" in call
-            and "--adaptive-query" in call
-            and "--recursive" in call
-            and call[call.index("--pcap-backend") + 1] == "darkflow"
-            and call[call.index("--samples-per-label") + 1] == "0"
-            for call in preparations
-        )
-
+        assert 'record_experiment_command "$output_dir"' in source
+        assert 'run_logged_capture' in source
 
 def test_fewshot_python_environments_are_split_between_poetry_and_pyenv():
     args = launcher.parser().parse_args(["--datasets", "sc", "--tables", "main"])

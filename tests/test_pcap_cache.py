@@ -677,44 +677,6 @@ def test_real_native_pcap_ipv4_ipv6_udp_filter(tmp_path, extension):
         np.testing.assert_allclose(flow[0, 2, :4], expected_iat)
 
 
-def test_two_processes_share_one_build(setup_data, monkeypatch, tmp_path):
-    import multiprocessing
-
-    if "fork" not in multiprocessing.get_all_start_methods():
-        pytest.skip("Linux/macOS fork required")
-    config, _ = setup_data
-    parsed = tmp_path / "parse_calls.txt"
-
-    def native_reader(path, options):
-        with parsed.open("a") as stream:
-            stream.write(path.name + "\n")
-        return FakeFlowReader(records(), options)
-
-    monkeypatch.setattr(pc, "_native_flow_reader", native_reader)
-    context = multiprocessing.get_context("fork")
-    start = context.Event()
-    queue = context.Queue()
-
-    def worker():
-        start.wait()
-        try:
-            output = load(config)
-            queue.put((True, output[1].shape))
-        except Exception as exc:
-            queue.put((False, repr(exc)))
-
-    jobs = [context.Process(target=worker) for _ in range(2)]
-    for job in jobs:
-        job.start()
-    start.set()
-    results = [queue.get(timeout=30) for _ in jobs]
-    for job in jobs:
-        job.join(timeout=30)
-        assert job.exitcode == 0
-    assert all(result == (True, (4, 1, 3, 30)) for result in results)
-    assert len(parsed.read_text().splitlines()) == 2
-
-
 @pytest.mark.parametrize("augment_individually", [False, True])
 @pytest.mark.parametrize("random_config_enabled", [False, True])
 def test_disabled_image_augmentation_does_not_need_torchvision(

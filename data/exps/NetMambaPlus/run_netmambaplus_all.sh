@@ -158,28 +158,21 @@ for dataset in $DATASETS; do
     for shot in $SHOTS; do
         prep_work_dir="$RESULT_ROOT/_work/prepare/$dataset/${shot}shot"
         echo "[PREPARE] dataset=$dataset k=$shot q=$Q_QUERY adaptive=$ADAPTIVE_QUERY train_fraction=$TRAIN_FRACTION split_seed=$SPLIT_SEED pcap_backend=$PCAP_BACKEND flow_mode=darkflow byte_backend=darkflow cache_augmentation=disabled python=$HYPERTOR_PYTHON"
-        cache="$(run_logged_capture "$prep_work_dir" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
-            --netmambaplus-root "$NETMAMBAPLUS_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
-            --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
-            --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
-            --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
-            --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
-            --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
-            --min-flow-packets "$MIN_FLOW_PACKETS" --seqlen "$SEQLEN" --packet-limit "$PACKET_LIMIT" \
-            "${include_udp_args[@]}" \
-            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}" \
-            --print-cache-path "${prep_extra[@]}")"
-        validation_cache="$(run_logged_capture "${prep_work_dir}/validation" env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py" \
-            --netmambaplus-root "$NETMAMBAPLUS_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
-            --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache" \
-            --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS" \
-            --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED" \
-            --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}" \
-            --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED" \
-            --min-flow-packets "$MIN_FLOW_PACKETS" --seqlen "$SEQLEN" --packet-limit "$PACKET_LIMIT" \
-            "${include_udp_args[@]}" \
-            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}" \
-            --pool train --print-cache-path "${prep_extra[@]}")"
+        prep_command_base=(env "PYTHONPATH=$HYPERTOR_ROOT:${PYTHONPATH:-}" "$HYPERTOR_PYTHON" "$HERE/prepare_netmambaplus_tor.py"
+            --netmambaplus-root "$NETMAMBAPLUS_ROOT" --hypertor-root "$HYPERTOR_ROOT"
+            --dataset "$dataset" --data-pcap-dir "$data_pcap_dir" --cache-dir "$CACHE_ROOT/$dataset/cache"
+            --flow-mode "$FLOW_MODE" --size-key "$SIZE_KEY" --debias "$DEBIAS"
+            --train-fraction "$TRAIN_FRACTION" --split-seed "$SPLIT_SEED"
+            --k-shot "$shot" --q-query "$Q_QUERY" "${adaptive_args[@]}"
+            --samples-per-label "$SAMPLES_PER_LABEL" --pcap-sampling-seed "$PCAP_SAMPLING_SEED"
+            --min-flow-packets "$MIN_FLOW_PACKETS" --seqlen "$SEQLEN" --packet-limit "$PACKET_LIMIT"
+            "${include_udp_args[@]}"
+            --fingerprint "$FINGERPRINT" --aug-variants "$prep_aug_variants" --aug-seed "$AUG_SEED" "${prep_aug_args[@]}")
+        prep_command=("${prep_command_base[@]}" --print-cache-path "${prep_extra[@]}")
+        validation_prep_command=("${prep_command_base[@]}")
+        validation_prep_command+=(--pool train --print-cache-path "${prep_extra[@]}")
+        cache="$(run_logged_capture "$prep_work_dir" "${prep_command[@]}")"
+        validation_cache="$(run_logged_capture "${prep_work_dir}/validation" "${validation_prep_command[@]}")"
         [[ -f "$cache" && "$cache" == *.npz ]] || { echo "Preparation did not return a valid .npz cache: $cache" >&2; exit 1; }
         echo "[PREPARE READY] dataset=$dataset shot=$shot cache=$cache"
         for aug in $AUGS; do
@@ -187,6 +180,8 @@ for dataset in $DATASETS; do
             if [[ "$aug" == aug ]]; then ft_aug_args+=(--tcp-aug); fi
             for seed in $SEEDS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+                record_experiment_command "$output_dir" "prepare training cache (shared by dataset/shot)" "${prep_command[@]}"
+                record_experiment_command "$output_dir" "prepare validation cache (shared by dataset/shot)" "${validation_prep_command[@]}"
                 run_logged "$output_dir" env "PYTHONPATH=$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:${PYTHONPATH:-}" "$NETMAMBAPLUS_PYTHON" "$HERE/netmambaplus_tor.py" \
                     --netmambaplus-root "$NETMAMBAPLUS_ROOT" --dataset "$dataset" --cache "$cache" --validation-cache "$validation_cache" \
                     --labels "$class_labels" \

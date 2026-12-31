@@ -7,7 +7,7 @@ from scripts import run_experiments as launcher
 
 def test_background_launcher_reuses_nohup_log_without_second_tee(tmp_path, monkeypatch):
     log_path = tmp_path / "batch_20261228_174300.log"
-    command_path = tmp_path / "batch_20261228_174300.command.sh"
+    command_path = tmp_path / "batch_20261228_174300.commands.sh"
     monkeypatch.setenv("EXPERIMENT_BATCH_LOG_FROM_NOHUP", "1")
     monkeypatch.setenv("EXPERIMENT_BATCH_LOG", str(log_path))
     monkeypatch.setenv("EXPERIMENT_BATCH_COMMAND", str(command_path))
@@ -43,6 +43,8 @@ def test_train_and_eval_append_to_combined_run_log(tmp_path):
     assert "TRAIN START" in content and "EVALUATE START" in content
     assert content.splitlines().count("train-output") == 1
     assert content.splitlines().count("eval-output") == 1
+    canonical = (log_dir / "experiment.log").read_text()
+    assert canonical == content
 
 
 def test_shell_capture_writes_command_output_once_to_shared_log(tmp_path):
@@ -92,23 +94,26 @@ def test_shell_result_root_is_timestamped_only_once(tmp_path):
     assert result.stdout.splitlines() == [expected, expected]
 
 
-def test_run_logged_does_not_create_a_second_per_experiment_log(tmp_path):
+def test_run_logged_records_a_replayable_command_without_a_duplicate_log(tmp_path):
     import subprocess
 
     script = Path(__file__).resolve().parents[1] / "data/exps/_experiment_logging.sh"
-    duplicate_log = tmp_path / "duplicate.log"
+    output_dir = tmp_path / "run"
     completed = subprocess.run(
         [
             "bash",
             "-c",
-            f'source "{script}"; run_logged "{duplicate_log}" bash -c "echo python-owned-log"',
+            f'source "{script}"; run_logged "{output_dir}" bash -c "echo python-owned-log"',
         ],
         check=True,
         capture_output=True,
         text=True,
     )
     assert "python-owned-log" in completed.stdout
-    assert not duplicate_log.exists()
+    command_file = output_dir / "commands.sh"
+    assert command_file.exists()
+    assert "bash -c" in command_file.read_text()
+    assert not (output_dir / "run.log").exists()
 
 
 def test_python_experiment_logger_captures_both_streams(tmp_path):
@@ -146,5 +151,5 @@ def test_shell_launcher_does_not_create_batch_log_by_default(tmp_path):
     )
     assert "LOG=" in completed.stdout
     assert "disabled (Python experiment logs only)" in completed.stdout
-    assert list((tmp_path / "results/_logs").glob("*.command.sh"))
+    assert list((tmp_path / "results/_logs").glob("*.commands.sh"))
     assert not list((tmp_path / "results/_logs").glob("*.log"))
