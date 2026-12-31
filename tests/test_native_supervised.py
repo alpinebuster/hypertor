@@ -152,3 +152,92 @@ def test_supervised_missing_pcap_root_reports_expected_path(monkeypatch, tmp_pat
         run_supervised.main()
     assert exc.value.code == 2
     assert str(tmp_path / '_traces/_raw/darknet-dataset-2020/tor') in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('method', ['netmamba', 'netmambaplus'])
+def test_supervised_mamba_records_source_cache_metadata(monkeypatch, tmp_path, method):
+    import sys
+    import types
+    from pathlib import Path
+    from types import SimpleNamespace
+    from scripts import run_supervised
+    from hypertor.core import experiment_logging, supervised_data
+
+    root = tmp_path / 'project'
+    pcap_root = root / 'data/_traces/_raw/SC/TOR'
+    pcap_root.mkdir(parents=True)
+    (root / 'data/exps' / ('NetMamba' if method == 'netmamba' else 'NetMambaPlus')).mkdir(parents=True)
+    output = tmp_path / 'output'
+    monkeypatch.setattr(run_supervised, 'ROOT', root)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(sys, 'argv', [
+        'run_supervised.py', '--method', method, '--dataset', 'sc',
+        '--data-pcap-dir', str(pcap_root), '--output-dir', str(output),
+        '--prepare-only',
+    ])
+    monkeypatch.setattr(
+        supervised_data,
+        'export_native_splits',
+        lambda *args, **kwargs: {
+            'pools': {
+                name: {'count': 2, 'class_counts': {'0': 1, '5': 1}}
+                for name in ('train', 'valid', 'test')
+            }
+        },
+    )
+
+    train = {label: np.zeros((1, 1600), dtype=np.uint8) for label in (0, 5)}
+    test = {label: np.ones((1, 1600), dtype=np.uint8) for label in (0, 5)}
+    if method == 'netmamba':
+        adapter = types.ModuleType('netmamba_byte_tor')
+        adapter.parser = lambda: SimpleNamespace(parse_args=lambda _args: SimpleNamespace())
+        source_metadata = {
+            'split_manifest': {
+                'train': {'0': ['train-0'], '5': ['train-5']},
+                'test': {'0': ['test-0'], '5': ['test-5']},
+            },
+            'split_cache_path': '/cache/netmamba.npz',
+        }
+        adapter.prepare_data = lambda _opts: (train, test, 'netmamba-cache-key', source_metadata)
+        monkeypatch.setitem(sys.modules, 'netmamba_byte_tor', adapter)
+    else:
+        prep = types.ModuleType('prepare_netmambaplus_tor')
+        prep.parser = lambda: SimpleNamespace(parse_args=lambda _args: SimpleNamespace())
+        prep.prepare = lambda opts: f'/cache/{opts.pool}.npz'
+        adapter = types.ModuleType('netmambaplus_tor')
+        adapter.parse_labels = lambda _labels: [0, 5]
+        adapter.compact_cache_metadata = lambda meta: {
+            'cache_key': meta['cache_key'], 'pool': meta['pool']
+        }
+
+        def load_data(_path, pool, expected_seqlen):
+            assert expected_seqlen == 20
+            return {
+                'bytes': np.zeros((2, 1600), dtype=np.uint8),
+                'sizes': np.zeros((2, 20), dtype=np.float32),
+                'intervals': np.zeros((2, 20), dtype=np.float32),
+                'labels': np.asarray([0, 5], dtype=np.int64),
+                'ids': np.asarray([f'{pool}-0', f'{pool}-5']),
+                'meta': {'cache_key': f'plus-{pool}-key', 'pool': pool},
+            }
+
+        adapter.load_data = load_data
+        monkeypatch.setitem(sys.modules, 'prepare_netmambaplus_tor', prep)
+        monkeypatch.setitem(sys.modules, 'netmambaplus_tor', adapter)
+
+    try:
+        run_supervised.main()
+    finally:
+        experiment_logging._shutdown()
+
+    data_metadata = json.loads((output / 'data_metadata.json').read_text())['data']
+    if method == 'netmamba':
+        assert data_metadata['cache_fingerprint'] == 'netmamba-cache-key'
+        assert data_metadata['cache_metadata']['split_cache_path'] == '/cache/netmamba.npz'
+    else:
+        assert data_metadata['cache_fingerprint'] is None
+        assert data_metadata['cache_metadata']['train']['cache_key'] == 'plus-train-key'
+        assert data_metadata['cache_metadata']['test']['cache_key'] == 'plus-test-key'
+        assert data_metadata['cache_metadata']['train']['cache_path'] == str(Path('/cache/train.npz'))
+    run_metadata = json.loads((output / 'run_metadata.json').read_text())
+    assert run_metadata['status'] == 'prepared'

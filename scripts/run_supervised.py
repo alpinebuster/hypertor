@@ -156,16 +156,17 @@ def main():
     import numpy as np
     from hypertor.core.supervised_data import export_native_splits
     sys.path.insert(0, str(model_root))
+    fingerprint = None
     if a.method == "netmamba":
         import netmamba_byte_tor as adapter
         opts = adapter.parser().parse_args([*common, "--labels", labels, "--hypertor-root", str(ROOT), "--capacity-val-fraction", str(a.val_fraction)])
         opts.supervised = True
-        tr, te, _, meta = adapter.prepare_data(opts)
+        tr, te, fingerprint, source_metadata = adapter.prepare_data(opts)
         selected = sorted(tr)
         def pack(data, split):
             return {"bytes": np.concatenate([data[c] for c in selected]),
                     "labels": np.concatenate([np.full(len(data[c]), c, dtype=np.int64) for c in selected]),
-                    "ids": np.asarray([fid for c in selected for fid in meta["split_manifest"][split][str(c)]])}
+                    "ids": np.asarray([fid for c in selected for fid in source_metadata["split_manifest"][split][str(c)]])}
         outer, test = pack(tr, "train"), pack(te, "test")
         representation = "bytes"
     else:
@@ -175,9 +176,16 @@ def main():
         opts.supervised = True
         selected = adapter.parse_labels(labels)
         data = []
+        source_metadata = {}
         for pool in ("train", "test"):
             opts.pool = pool
-            parsed = adapter.load_data(prep.prepare(opts), pool=pool, expected_seqlen=a.seqlen)
+            cache_path = Path(prep.prepare(opts)).expanduser().resolve()
+            parsed = adapter.load_data(cache_path, pool=pool, expected_seqlen=a.seqlen)
+            pool_metadata = parsed["meta"]
+            source_metadata[pool] = {
+                **adapter.compact_cache_metadata(pool_metadata),
+                "cache_path": str(cache_path),
+            }
             mask = np.isin(parsed["labels"], selected)
             data.append({k: parsed[k][mask] for k in ("bytes", "sizes", "intervals", "labels", "ids")})
         outer, test = data
@@ -194,7 +202,7 @@ def main():
             "native_data_dir": str(prepared.resolve()),
             "representation": representation,
             "cache_metadata": source_metadata,
-            "cache_fingerprint": fingerprint if a.method == "netmamba" else None,
+            "cache_fingerprint": fingerprint,
             "global_labels": sorted(int(c) for c in selected),
             "split": {
                 "protocol": "full_supervised_validation_selected",
