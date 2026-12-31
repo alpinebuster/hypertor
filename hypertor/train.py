@@ -21,6 +21,7 @@ from hypertor import variable_proto_flags  # pylint:disable=unused-import
 from hypertor import aug_flags  # pylint:disable=unused-import
 
 from hypertor.core import common
+from hypertor.core.experiment_logging import log_result
 from hypertor.core import common_ht
 from hypertor.core import layerwise
 from hypertor.core import layerwise_defs  # pylint:disable=unused-import
@@ -965,24 +966,12 @@ def main(argv):
         )
         with open(cost_path, "w") as f:
             json.dump(training_cost, f, indent=4)
-    _local_values = locals()
-    _result_fields = {
-        key: _local_values.get(key)
-        for key in ("metrics", "results", "summary", "best_val_accuracy", "best_validation_accuracy", "global_step")
-        if key in _local_values
-    }
-    log_result({
-        "method": "HyperTor training",
-        "dataset": str(FLAGS.train_dataset),
-        "train_log_dir": str(FLAGS.train_log_dir),
-        "train_flow_counts": {
-            int(label): len(values) for label, values in _local_values.get("clean_fit", {}).items()
-        },
-        "validation_flow_counts": {
-            int(label): len(values) for label, values in _local_values.get("val", {}).items()
-        },
-        **_result_fields,
-    })
+        log_result({
+            "method": "HyperTor training",
+            "dataset": str(FLAGS.train_dataset),
+            "train_log_dir": str(FLAGS.train_log_dir),
+            "training_cost": training_cost,
+        })
 
 
 if __name__ == "__main__":
