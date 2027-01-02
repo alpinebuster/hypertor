@@ -593,7 +593,7 @@ class BaseCNNLayer(nn.Module):
 
         return built_weights
 
-    def apply(
+    def apply_with_weights(
         self,
         input_tensor: torch.Tensor,
         weight_blocks: Optional[list[torch.Tensor]],
@@ -603,6 +603,9 @@ class BaseCNNLayer(nn.Module):
         **kwargs,
     ):
         """Applies created layer to the input tensor.
+
+        Keep this distinct from nn.Module.apply(fn), which recursively
+        visits submodules for parameter initialization.
         The weights of the convolutional/FC layer are not created directly.
         Instead, they are either generated from `weight_blocks` or real parameters are created,
         the generated weights are superimposed,
@@ -611,13 +614,13 @@ class BaseCNNLayer(nn.Module):
         Attributes:
            Position parameters → *args → Keyword-only parameters → **kwargs
 
-        Child.apply(x)
+        Child.apply_with_weights(x)
         → self(x)
         → nn.Module.__call__(x)
         → Child.forward(x)
         """
         assert self.initialized, (
-            "Layer must be initialized with `self.create()` before apply"
+            "Layer must be initialized with `self.create()` before apply_with_weights"
         )
 
         # Make sure it does not accumulate across forwards
@@ -1697,7 +1700,7 @@ class LayerwiseModel(nn.Module):
             if self.model_config.use_variable_proto and hasattr(layer, "generator"):
                 for _, p in layer.generator.named_parameters():
                     p.requires_grad = do_gen_weights
-            inputs = layer.apply(
+            inputs = layer.apply_with_weights(
                 inputs,
                 weight_blocks=weight_blocks,
                 training=self.training,
@@ -1754,7 +1757,7 @@ class LayerwiseModel(nn.Module):
             layer = cast(BaseCNNLayer, layer)
 
             # cnn
-            inputs = layer.apply(
+            inputs = layer.apply_with_weights(
                 inputs,
                 weight_blocks=layer_blocks,
                 training=training,
@@ -1765,7 +1768,7 @@ class LayerwiseModel(nn.Module):
             # cnn_builder_heads
             head = None
             if self.model_config.train_heads and layer.head is not None:
-                head = layer.head.apply(
+                head = layer.head.apply_with_weights(
                     inputs,
                     weight_blocks=weight_blocks.head_weight_blocks[layer.name],
                     training=training,

@@ -107,13 +107,9 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
             if self.padding == "valid" and (
                 tensor.shape[-2] < kernel_h or tensor.shape[-1] < kernel_w
             ):
-                logging.info(
-                    f"{util.get_ddp_msg()}"
-                    f"{self.__class__.__name__} cannot apply Conv2d at layer {len(outputs) + 1}: "
-                    f"spatial size {(tensor.shape[-2], tensor.shape[-1])} "
-                    f"is smaller than kernel_size={conv.kernel_size}. "
-                    f"Check input_size, kernel_size, stride, or padding."
-                )
+                # The upstream SimpleConvFeatureExtractor stops once a VALID
+                # convolution no longer fits, retaining features from earlier
+                # layers. This is expected for small Omniglot feature maps.
                 break
 
             if self.padding == "same":

@@ -282,3 +282,35 @@ def test_darkflow_shared_factory_propagates_nonlinear_feature_setting():
     assert isinstance(model, DarkflowSharedMultilayerFeatureExtractor)
     assert model.nonlinear_feature is True
     assert model.output_dim == 8
+
+
+@pytest.mark.parametrize("input_size, expected_layers", [(1, 2), (3, 1), (7, 2)])
+def test_reference_simple_conv_retains_only_valid_feature_maps(input_size, expected_layers):
+    model = SimpleConvFeatureExtractor(
+        in_channels=1,
+        input_size=input_size,
+        feature_layers=2,
+        feature_dim=8,
+        kernel_size=3,
+        padding="valid",
+        name="small_omniglot_map",
+    )
+    x = torch.randn(4, 1, input_size, input_size)
+    visited = []
+    handles = [conv.register_forward_hook(lambda m, *_: visited.append(m)) for conv in model.convs]
+    try:
+        features = model(x)
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert len(visited) == expected_layers
+    assert features.shape == (4, expected_layers * 8)
+    # The upstream nonlinear_feature=False path averages the convolution
+    # outputs before ReLU, with no synthetic padding or replacement kernel.
+    tensor = x
+    expected = []
+    for conv in model.convs[:expected_layers]:
+        tensor = conv(tensor)
+        expected.append(tensor.mean(dim=(-2, -1)))
+        tensor = tensor.relu()
+    torch.testing.assert_close(features, torch.cat(expected, dim=-1))

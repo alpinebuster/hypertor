@@ -146,3 +146,80 @@ def test_reference_transformer_dropout_and_optimizer_defaults():
     assert optimizer_config.learning_rate == 1e-3
     assert optimizer_config.learning_momentum == 0.0
     assert optimizer_config.lr_decay_rate == 1.0
+
+
+def test_omniglot_reference_model_initializes_trains_and_restores(monkeypatch, tmp_path):
+    """Use the real 20-way 5-shot architecture, not a mocked nn.Module."""
+    from hypertor import train
+    from hypertor.core import common_ht, layerwise
+
+    monkeypatch.setattr(train, "FLAGS", SimpleNamespace(train_log_dir=str(tmp_path)))
+    torch.manual_seed(2022)
+    labels = torch.arange(20).repeat_interleave(5)
+    dataset = common_ht.DatasetSamples(
+        transformer_samples=torch.randn(100, 1, 28, 28),
+        transformer_labels=labels,
+        cnn_samples=torch.randn(100, 1, 28, 28),
+        cnn_labels=labels.clone(),
+    )
+    config = common_ht.LayerwiseModelConfig(
+        num_labels=20,
+        num_transformer_samples=100,
+        num_cnn_samples=100,
+        flows_shape=(28, 28),
+        cnn_model_name="maxpool-4-layer",
+        num_features=8,
+        default_num_channels=8,
+        embedding_dim=32,
+        num_layers=3,
+        heads=2,
+        stride=1,
+        shared_feature_extractor="4-layer",
+        shared_input_dim=1,
+        shared_features_dim=32,
+        shared_feature_extractor_padding="same",
+        weight_allocation=common_ht.WeightAllocation.OUTPUT_CHANNEL,
+        use_darkflow=False,
+        use_variable_proto=False,
+    )
+    state = train.create_layerwise_model(
+        TrainConfig(train_steps=2),
+        config,
+        dataset,
+        OptimizerConfig(learning_rate=0.02, lr_decay_steps=100000, lr_decay_rate=0.95),
+    )
+    model = state.model
+    # BaseCNNLayer must inherit the normal nn.Module.apply(callback) API.
+    assert type(model.layers[0]).apply is nn.Module.apply
+    visited = []
+    model.apply(visited.append)
+    assert model.layers[0] in visited
+    assert any(isinstance(module, nn.Linear) for module in visited)
+
+    def predict(net):
+        return net(dataset.transformer_samples, dataset.transformer_labels, dataset.cnn_samples)
+
+    model.train()
+    for _ in range(2):
+        state.optimizer.zero_grad()
+        predictions = predict(model)
+        assert predictions.shape == (100, 20)
+        loss = nn.functional.cross_entropy(predictions, dataset.cnn_labels)
+        assert torch.isfinite(loss)
+        loss.backward()
+        gradients = [p.grad for p in model.parameters() if p.grad is not None]
+        assert gradients and all(torch.isfinite(g).all() for g in gradients)
+        assert any(torch.count_nonzero(g) > 0 for g in gradients)
+        state.optimizer.step()
+        state.scheduler.step()
+
+    # The evaluation entry point materializes lazy layers, initializes them
+    # recursively, then restores the trained state_dict with strict=True.
+    model.eval()
+    restored = layerwise.build_model(config.cnn_model_name, config, dataset)
+    with torch.no_grad():
+        restored.setup(dataset.transformer_samples, dataset.transformer_labels)
+        restored.apply(init_glorot_uniform)
+        restored.load_state_dict(model.state_dict(), strict=True)
+        restored.eval()
+        torch.testing.assert_close(predict(restored), predict(model))
