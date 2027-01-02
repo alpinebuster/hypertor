@@ -17,6 +17,8 @@ from typing import Sequence
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from hypertor.core.run_directories import allocate_run_directory, claim_run_directory
 NUM_WAY = 20
 TRAIN_CLASSES = [0, 1149]
 VALIDATION_CLASSES = [1150, 1199]
@@ -226,6 +228,7 @@ def _build_commands(
         "--experiment_seed=2022",
         "--eval_seed=2022",
         f"--train_log_dir={run_dir}",
+        "--run_dir_exact=true",
     ]
     if args.mode == "full" or args.require_cuda:
         common_args.append("--require_cuda=true")
@@ -448,19 +451,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     settings = _resolve_run_settings(args)
     data_dir = _path(args.data_dir)
     result_root = _path(args.result_root)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = (
-        _path(args.run_dir)
+        claim_run_directory(_path(args.run_dir), marker=".omniglot-started")
         if args.run_dir
-        else result_root / f"{args.mode}_{args.shot}shot_{stamp}"
+        else allocate_run_directory(result_root, prefix=f"{args.mode}_{args.shot}shot_")
     )
-
-    if run_dir.exists() and (
-        not run_dir.is_dir() or any(run_dir.iterdir())
-    ):
-        raise FileExistsError(f"Refusing to overwrite non-empty run directory: {run_dir}")
     data_dir.mkdir(parents=True, exist_ok=True)
-    run_dir.mkdir(parents=True, exist_ok=True)
 
     train_command, eval_command, sample_counts = _build_commands(
         args, settings, run_dir, data_dir

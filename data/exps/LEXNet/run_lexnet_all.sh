@@ -144,6 +144,7 @@ for dataset in $DATASETS; do
 
       for shot in $SHOTS; do
         output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+        reserve_experiment_output "$output_dir"
         checkpoint="$output_dir/lexnet_source.pt"
         run_logged "$output_dir" "$PYTHON" "$HERE/lexnet_tor.py" \
           --lexnet-root "$LEXNET_ROOT" --hypertor-root "$HYPERTOR_ROOT" \
@@ -162,7 +163,7 @@ for dataset in $DATASETS; do
           --ft-steps 20 --eval-episodes 1024 --warmup 50 \
           --seed "$seed" --eval-seed 2027 --device cuda:0 \
           --source-checkpoint "$checkpoint" \
-          --output-dir "$output_dir" \
+          --output-dir "$output_dir" --output-dir-exact \
           "${include_udp_args[@]}" "${extra[@]}" "${adaptive_args[@]}" "$@"
       done
     done

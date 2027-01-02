@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.run_experiments import DATASETS, DATA_PATHS, pyenv_python
+from hypertor.core.run_directories import claim_run_directory, resolve_output_dir
 from hypertor.core.experiment_artifacts import (
     finish_experiment,
     start_experiment,
@@ -48,7 +49,8 @@ def main():
     p.add_argument("--data-pcap-dir",
                    help="Override the dataset-specific PCAP directory under DATA_ROOT/_traces/_raw")
     p.add_argument("--cache-dir", default=str(ROOT / "data"))
-    p.add_argument("--output-dir", required=True)
+    p.add_argument("--output-dir", required=True, help="Result root; each invocation creates runs/<run-id>")
+    p.add_argument("--output-dir-exact", action="store_true", help="Use a fresh exact directory")
     p.add_argument("--model-python", help="Override the training interpreter; defaults to the named netmamba/netmambaplus pyenv virtualenv, or the current interpreter for LEXNet")
     p.add_argument("--checkpoint")
     p.add_argument("--label-map", default=str(ROOT / "label_map.json"))
@@ -87,8 +89,10 @@ def main():
     if (not a.prepare_only or a.method == "lexnet") and shutil.which(a.model_python) is None:
         p.error(f"Training interpreter not found or not executable: {a.model_python}; "
                 "configure the named pyenv environment or pass --model-python")
-    output = Path(a.output_dir).resolve()
-    output.mkdir(parents=True, exist_ok=True)
+    output = resolve_output_dir(a.output_dir, exact=a.output_dir_exact)
+    claim_run_directory(output, marker=".supervised-started")
+    a.output_dir = str(output)
+    print(f"[RUN DIRECTORY] {output}", flush=True)
     model_root = ROOT / "data/exps" / METHODS[a.method]
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT), str(model_root), str(model_root / "src"), os.environ.get("PYTHONPATH", "")]))
     labels = a.labels or ("0-7" if a.dataset in ("cicdarknet", "tcub") else "0-3,5-7")
@@ -133,7 +137,7 @@ def main():
                "--val-fraction", str(a.val_fraction), "--seqlen", str(a.seqlen),
                "--seed", str(a.seed), "--source-epochs", str(a.epochs or 1000),
                "--source-batch-size", str(a.batch_size or 1024), "--batch-log-every", "0",
-               "--device", a.device, "--output-dir", str(output)]
+               "--device", a.device, "--output-dir", str(output), "--output-dir-exact"]
         if a.prepare_only:
             cmd.append("--prepare-only")
         subprocess.run(cmd, cwd=model_root, env=env, check=True)

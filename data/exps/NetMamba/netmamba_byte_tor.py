@@ -29,6 +29,7 @@ from torch import nn
 import torch.nn.functional as F
 
 
+from hypertor.core.run_directories import resolve_output_dir
 from hypertor.core.experiment_artifacts import (
     finish_experiment,
     start_experiment,
@@ -1182,6 +1183,7 @@ def reference_test(args):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--output-dir-exact", action="store_true", help="Use a fresh exact run directory (launcher use)")
     default_root = Path(__file__).resolve().parent
     p.add_argument("--netmamba-root", default=str(default_root))
     p.add_argument(
@@ -1372,6 +1374,7 @@ def main():
         args.checkpoint = str(netmamba_root / "pre-train.pth")
 
     if not args.cuda_smoke_test:
+        args.output_dir = str(resolve_output_dir(args.output_dir, exact=args.output_dir_exact))
         start_experiment(
             args.output_dir,
             method="NetMamba",

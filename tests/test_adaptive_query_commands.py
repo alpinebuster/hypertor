@@ -305,14 +305,15 @@ def test_direct_method_runs_only_selected_baseline(tmp_path, monkeypatch, method
     model = launcher.method_name(method)
     env = kwargs["env"]
     assert command[:2] == ["bash", str(launcher.ROOT / "data/exps" / model / launcher.COMPARISON_LAUNCHERS[model])]
-    assert env["RESULT_ROOT"] == str(output / "comparisons" / model)
+    (run_dir,) = (output / "runs").iterdir()
+    assert env["RESULT_ROOT"] == str(run_dir / "comparisons" / model)
     assert env["EXPERIMENT_RESULT_ROOT_EXACT"] == "1"
     assert env["VAL_FRACTION"] == "0.2"
     assert env["SHOTS"] == "5" and env["DATASETS"] == "sc" and env["SEEDS"] == "2026"
     assert env["AUGS"] == "no_aug"
     key = "NETMAMBAPLUS_PYTHON" if model == "NetMambaPlus" else "PYTHON"
     assert env[key] == "/model/env/bin/python"
-    assert (output / "main.tex").is_file() and (output / "results.csv").is_file()
+    assert (run_dir / "main.tex").is_file() and (run_dir / "results.csv").is_file()
 
 
 def test_dry_run_single_method_preserves_overrides_and_exact_collection(tmp_path):
@@ -326,7 +327,8 @@ def test_dry_run_single_method_preserves_overrides_and_exact_collection(tmp_path
     (group,) = root.glob("sc/baselines/*.sh")
     (case,) = _planned_args(group)
     assert case.method == "NetMambaPlus" and case.tables == ["main"]
-    assert case.output_dir == output and case.model_python == "/env/custom/bin/python"
+    assert case.output_dir.parent == output / "runs" and case.model_python == "/env/custom/bin/python"
+    assert case.output_dir_exact
     assert case.data_pcap_dir == tmp_path / "pcaps"
     assert case.comparison_shots == [10] and case.main_augs == ["aug"]
     (matrix_path,) = (output / "_logs").glob("*.experiment_matrix.json")
@@ -334,7 +336,7 @@ def test_dry_run_single_method_preserves_overrides_and_exact_collection(tmp_path
     assert record["model"] == "NetMambaPlus" and record["command_file"] == str(group)
     assert not (output / "comparisons").exists()
     subprocess.run(["bash", str(root / "collect.sh")], check=True, capture_output=True)
-    assert (output / "main.tex").is_file()
+    assert (case.output_dir / "main.tex").is_file()
 
 
 

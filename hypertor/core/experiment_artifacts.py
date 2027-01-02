@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from hypertor.core.experiment_logging import configure_experiment_logging
+from hypertor.core.run_directories import claim_run_directory
 
 
 SCHEMA_VERSION = 1
@@ -225,8 +226,8 @@ def start_experiment(
     cwd: str | Path | None = None,
 ) -> Path:
     """Create the standard command, manifest, metadata and Python log files."""
-    out = Path(output_dir).expanduser().resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    out = claim_run_directory(output_dir, marker=".experiment-started",
+                              allowed=("commands.sh", ".supervised-started"))
     working_directory = Path(cwd or Path.cwd()).expanduser().resolve()
     invocation = list(command or _current_command())
     env = dict(_environment() if environment is None else environment)
@@ -238,6 +239,7 @@ def start_experiment(
         "schema": "hypertor.run-metadata",
         "schema_version": SCHEMA_VERSION,
         "status": "started",
+        "run_directory": str(out),
         "started_at": _now(),
         "method": method,
         "dataset": dataset,

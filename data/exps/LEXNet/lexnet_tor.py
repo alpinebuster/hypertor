@@ -36,6 +36,7 @@ from hypertor.core.episode_capacity import (
 from hypertor.core.baseline_validation import validation_indices
 from hypertor.aug.tcp import tor
 from hypertor.core import pcap_cache as pc
+from hypertor.core.run_directories import resolve_output_dir
 from hypertor.core.experiment_artifacts import (
     finish_experiment,
     start_experiment,
@@ -1520,6 +1521,7 @@ def summarize(rows, stats, args, n, train_labels, test_labels, split_stats, devi
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--output-dir-exact", action="store_true", help="Use a fresh exact run directory (launcher use)")
     p.add_argument("--pcap-backend", choices=("darkflow",), default="darkflow")
     p.add_argument(
         "--dataset", choices=["cicdarknet", "tcub", "safesurf2025", "sc"], default="sc"
@@ -1831,6 +1833,7 @@ def main():
         return smoke(args, args.reference_smoke_test)
     if not all((args.data_pcap_dir, args.cache_dir, args.output_dir)):
         raise ValueError("Specify --data-pcap-dir --cache-dir --output-dir")
+    args.output_dir = str(resolve_output_dir(args.output_dir, exact=args.output_dir_exact))
     start_experiment(
         args.output_dir,
         method="LEXNet",

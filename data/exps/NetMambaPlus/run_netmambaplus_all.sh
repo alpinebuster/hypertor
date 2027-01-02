@@ -180,6 +180,7 @@ for dataset in $DATASETS; do
             if [[ "$aug" == aug ]]; then ft_aug_args+=(--tcp-aug); fi
             for seed in $SEEDS; do
                 output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+                reserve_experiment_output "$output_dir"
                 record_experiment_command "$output_dir" "prepare training cache (shared by dataset/shot)" "${prep_command[@]}"
                 record_experiment_command "$output_dir" "prepare validation cache (shared by dataset/shot)" "${validation_prep_command[@]}"
                 run_logged "$output_dir" env "PYTHONPATH=$NETMAMBAPLUS_ROOT:$NETMAMBAPLUS_ROOT/src:${PYTHONPATH:-}" "$NETMAMBAPLUS_PYTHON" "$HERE/netmambaplus_tor.py" \
@@ -189,7 +190,7 @@ for dataset in $DATASETS; do
                     --checkpoint "$CHECKPOINT" --k-shot "$shot" --q-query "$Q_QUERY" \
                     --seqlen "$SEQLEN" --ft-steps 20 --ft-lr 0.0005 --ft-batch-size 16 --layer-decay 0.75 \
                     --eval-episodes 1024 --warmup 50 --seed "$seed" --eval-seed 2027 --device cuda:0 \
-                    --output-dir "$output_dir" \
+                    --output-dir "$output_dir" --output-dir-exact \
                     "${adaptive_args[@]}" "${ft_aug_args[@]}" "$@"
             done
         done

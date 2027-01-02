@@ -1,5 +1,6 @@
 """The non-episodic baseline path uses exactly the clean original-flow pools."""
 import json
+from pathlib import Path
 import numpy as np
 import pytest
 import torch
@@ -115,7 +116,10 @@ def test_supervised_resolves_dataset_without_explicit_pcap_dir(monkeypatch, tmp_
     assert len(commands) == 1
     cmd = commands[0]
     assert cmd[cmd.index('--data-pcap-dir') + 1] == str(expected.resolve())
-    command_file = tmp_path / 'output' / 'commands.sh'
+    run_dir = Path(cmd[cmd.index('--output-dir') + 1])
+    assert run_dir.parent == tmp_path / 'output' / 'runs'
+    assert '--output-dir-exact' in cmd
+    command_file = run_dir / 'commands.sh'
     assert command_file.is_file()
     assert 'run_supervised.py' in command_file.read_text()
 
@@ -230,6 +234,7 @@ def test_supervised_mamba_records_source_cache_metadata(monkeypatch, tmp_path, m
     finally:
         experiment_logging._shutdown()
 
+    (output,) = (output / 'runs').iterdir()
     data_metadata = json.loads((output / 'data_metadata.json').read_text())['data']
     if method == 'netmamba':
         assert data_metadata['cache_fingerprint'] == 'netmamba-cache-key'

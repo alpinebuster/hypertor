@@ -8,6 +8,8 @@ import json
 import dataclasses
 import random
 import hashlib
+import sys
+from pathlib import Path
 
 import numpy as np
 from absl import app, flags, logging
@@ -21,7 +23,11 @@ from hypertor import variable_proto_flags  # pylint:disable=unused-import
 from hypertor import aug_flags  # pylint:disable=unused-import
 
 from hypertor.core import common
-from hypertor.core.experiment_logging import log_result
+from hypertor.core.experiment_logging import log_result, configure_experiment_logging
+from hypertor.core.experiment_artifacts import write_commands_file
+from hypertor.core.run_directories import (
+    allocate_run_directory, claim_run_directory, lock_training_directory, resolve_output_dir,
+)
 from hypertor.core import common_ht
 from hypertor.core.initialization import init_glorot_uniform
 from hypertor.core import layerwise
@@ -675,8 +681,12 @@ def train(
             required = (support + n - 1) // n + (
                 model_config.num_cnn_samples + n - 1
             ) // n
+        signature_flags = FLAGS.flag_values_dict()
+        # Output routing and explicit resume are not model/data changes.
+        for key in ("run_dir_exact", "resume"):
+            signature_flags.pop(key, None)
         signature = hashlib.sha256(
-            json.dumps(FLAGS.flag_values_dict(), sort_keys=True, default=str).encode()
+            json.dumps(signature_flags, sort_keys=True, default=str).encode()
         )
         if episode_plan is not None:
             signature.update(json.dumps(episode_plan, sort_keys=True).encode())
@@ -965,6 +975,48 @@ def train(
     return time.perf_counter() - training_started
 
 
+def _prepare_training_run():
+    """Rank zero reserves the output, then shares it with every DDP rank."""
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    shared = [None]
+    if rank == 0:
+        try:
+            root = Path(FLAGS.train_log_dir).expanduser().resolve()
+            if FLAGS.resume:
+                if not root.is_dir() or not util.latest_checkpoint(str(root)):
+                    raise FileNotFoundError(f"--resume needs an existing training run with a checkpoint: {root}")
+                out = root
+                lock_training_directory(out)
+                if (out / "training_cost.json").exists():
+                    raise FileExistsError(f"Training already completed in {out}; start a new run instead")
+                attempt = allocate_run_directory(out / "resume_runs")
+                managed = False
+            else:
+                out = resolve_output_dir(root, exact=FLAGS.run_dir_exact)
+                lock_training_directory(out)
+                managed = FLAGS.run_dir_exact and (out / "manifest.json").is_file() and (out / "commands.sh").is_file()
+                claim_run_directory(out, marker=".train-started", allowed=(
+                    ".train.lock", ".omniglot-started", "commands.sh", "manifest.json",
+                    "run_metadata.json", "data_metadata.json", "experiment.log", "run.log", "train.log",
+                ) if managed else (".train.lock",))
+                attempt = out
+            FLAGS.train_log_dir = str(out)
+            if not managed:
+                write_commands_file(attempt, [sys.executable, "-m", "hypertor.train", *sys.argv[1:]])
+                configure_experiment_logging(attempt / "experiment.log", method="HyperTor training",
+                                             dataset=str(FLAGS.train_dataset), config=FLAGS.flag_values_dict())
+            shared[0] = (str(out), None)
+        except Exception as error:
+            shared[0] = (None, str(error))
+    if dist.is_initialized():
+        dist.broadcast_object_list(shared, src=0)
+    path, error = shared[0]
+    if error:
+        raise RuntimeError(error)
+    FLAGS.train_log_dir = path
+    logging.info("[RUN DIRECTORY] %s", path)
+
+
 def main(argv):
     # The command-line parameters have been parsed by absl.
     if len(argv) > 1:
@@ -976,6 +1028,7 @@ def main(argv):
         random.seed(FLAGS.experiment_seed)
         np.random.seed(FLAGS.experiment_seed)
         torch.manual_seed(FLAGS.experiment_seed)
+    _prepare_training_run()
     if not FLAGS.use_ddp or dist.get_rank() == 0:
         logging.info(f"FLAGS: {FLAGS.flag_values_dict()}")
 

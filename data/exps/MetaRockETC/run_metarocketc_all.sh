@@ -157,6 +157,7 @@ for dataset in $DATASETS; do
 
       for seed in $SEEDS; do
         output_dir="$RESULT_ROOT/$dataset/${shot}shot/$aug/$split_tag/seed$seed"
+        reserve_experiment_output "$output_dir"
         run_logged "$output_dir" "$PYTHON" "$SCRIPT" \
           --dataset "$dataset" \
           --train-labels "$class_labels" --test-labels "$class_labels" \
@@ -192,7 +193,7 @@ for dataset in $DATASETS; do
           --eval-seed 2027 \
           --numba-threads "$NUMBA_THREADS" \
           --device cuda:0 \
-          --output-dir "$output_dir" \
+          --output-dir "$output_dir" --output-dir-exact \
           "${include_udp_args[@]}" "${extra[@]}" "${adaptive_args[@]}" "$@"
       done
     done

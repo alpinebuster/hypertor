@@ -354,8 +354,12 @@ RESTORE_SHARED_FEATURES_FROM = flags.DEFINE_string(
 flags.DEFINE_string(
     "train_log_dir",
     "/tmp/experiment",
-    "Path for saving checkpoints and summaries to.",
+    "Training result root (new runs/<id> by default); evaluation reads an actual run directory.",
 )
+flags.DEFINE_bool("run_dir_exact", False,
+                  "Use an exact fresh training directory / canonical eval directory (launcher use).")
+flags.DEFINE_bool("resume", False,
+                  "Explicitly continue an existing training run from its latest checkpoint.")
 flags.DEFINE_string(
     "gpus",
     "all",

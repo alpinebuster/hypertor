@@ -11,6 +11,7 @@ from torch import nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from hypertor.core.run_directories import resolve_output_dir
 from hypertor.core.experiment_artifacts import (
     finish_experiment,
     start_experiment,
@@ -826,6 +827,7 @@ def main():
     )
     p.add_argument("--checkpoint")
     p.add_argument("--output-dir", default="./results/netmambaplus")
+    p.add_argument("--output-dir-exact", action="store_true", help="Use a fresh exact run directory (launcher use)")
     p.add_argument("--labels")
     p.add_argument("--n-way", type=int)
     p.add_argument("--k-shot", type=int, default=10)
@@ -990,6 +992,7 @@ def main():
         print("CPU reference smoke test passed (not official Mamba)")
         return
 
+    a.output_dir = str(resolve_output_dir(a.output_dir, exact=a.output_dir_exact))
     start_experiment(
         a.output_dir,
         method="NetMambaPlus",

@@ -23,6 +23,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from hypertor.core import baseline_validation as validation
+from hypertor.core.run_directories import resolve_output_dir
 from hypertor.core.experiment_artifacts import (
     finish_experiment,
     start_experiment,
@@ -823,6 +824,7 @@ def parser():
     p.add_argument("--label-map", default="")
     p.add_argument("--cache-dir", default="./cache")
     p.add_argument("--output-dir", default="./protonet_results")
+    p.add_argument("--output-dir-exact", action="store_true", help="Use a fresh exact run directory (launcher use)")
     p.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--skip-unknown-labels", action="store_true")
     p.add_argument("--deduplicate", action=argparse.BooleanOptionalAction, default=True)
@@ -1088,6 +1090,7 @@ def main():
     if not args.data_pcap_dir:
         raise ValueError("--data-pcap-dir is required")
 
+    args.output_dir = str(resolve_output_dir(args.output_dir, exact=args.output_dir_exact))
     start_experiment(
         args.output_dir,
         method="ProtoNet",

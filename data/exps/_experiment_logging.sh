@@ -62,13 +62,19 @@ _experiment_log_finish() {
 # not create a second nested run directory in that case.
 ensure_timestamped_result_root() {
   local root="${RESULT_ROOT:-./results}"
-  if [[ "${EXPERIMENT_RESULT_ROOT_EXACT:-0}" == "1" || "$root" == */runs/* ]]; then
+  if [[ "${EXPERIMENT_RESULT_ROOT_EXACT:-0}" == "1" || "$root" == "${_EXPERIMENT_RESERVED_ROOT:-}" ]]; then
     RESULT_ROOT="$root"
     export RESULT_ROOT
     return 0
   fi
-  local run_id="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_$$}"
+  local run_id="${RUN_ID:-$(date +%Y%m%d_%H%M%S_%N)_$$}"
+  if [[ "$run_id" == */* || "$run_id" == . || "$run_id" == .. ]]; then
+    echo "Invalid RUN_ID: $run_id" >&2; return 2
+  fi
   RESULT_ROOT="${root%/}/runs/$run_id"
+  mkdir -p -- "$(dirname -- "$RESULT_ROOT")" || return
+  mkdir -- "$RESULT_ROOT" || { echo "Run already exists: $RESULT_ROOT" >&2; return 1; }
+  _EXPERIMENT_RESERVED_ROOT="$RESULT_ROOT"
   export RESULT_ROOT
 }
 
@@ -77,10 +83,10 @@ init_experiment_logging() {
     shift || true
     local command_dir="${BATCH_COMMAND_DIR:-./results/_logs}"
     local stamp
-    stamp="$(date +%Y%m%d_%H%M%S)"
+    stamp="$(date +%Y%m%d_%H%M%S_%N)_$$"
     mkdir -p "$command_dir"
 
-    BATCH_COMMAND="${command_dir}/$(basename "${launcher%.*}")_${stamp}_$$.commands.sh"
+    BATCH_COMMAND="${command_dir}/$(basename "${launcher%.*}")_${stamp}.commands.sh"
     BATCH_LOG=""
     if [[ "${KEEP_BATCH_LOG:-0}" == "1" ]]; then
         BATCH_LOG="${command_dir}/$(basename "${launcher%.*}")_${stamp}.log"
@@ -106,6 +112,15 @@ init_experiment_logging() {
 ' "$*"
 }
 
+# Reserve the leaf before writing any commands, even in a shared batch root.
+reserve_experiment_output() {
+    local output_dir="$1"
+    if [[ "$output_dir" == "${_EXPERIMENT_RESERVED_OUTPUT:-}" ]]; then return 0; fi
+    mkdir -p -- "$(dirname -- "$output_dir")" || return
+    mkdir -- "$output_dir" || { echo "Run already exists: $output_dir" >&2; return 1; }
+    _EXPERIMENT_RESERVED_OUTPUT="$output_dir"
+}
+
 record_experiment_command() {
     if (($# < 3)); then
         echo "record_experiment_command requires an output directory, a label and a command" >&2
@@ -114,7 +129,7 @@ record_experiment_command() {
     local output_dir="$1"
     local label="$2"
     shift 2
-    mkdir -p "$output_dir"
+    reserve_experiment_output "$output_dir" || return
     local command_file="$output_dir/commands.sh"
     if [[ ! -f "$command_file" ]]; then
         {
@@ -138,9 +153,12 @@ run_logged() {
     # One replayable command file is retained beside every experiment result.
     local output_dir="$1"
     shift
-    record_experiment_command "$output_dir" "experiment command" "$@"
+    record_experiment_command "$output_dir" "experiment command" "$@" || return
     printf '[RUN] %s\n' "$*"
     "$@"
+    local status=$?
+    _EXPERIMENT_RESERVED_OUTPUT=""
+    return "$status"
 }
 
 # Like run_logged, but returns stdout to the caller (used by the NetMamba+

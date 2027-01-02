@@ -6,6 +6,8 @@ import os
 import json
 import random
 import time
+import sys
+from pathlib import Path
 from typing import Optional, Callable
 
 from absl import app, flags, logging
@@ -18,6 +20,9 @@ from hypertor import variable_proto_flags  # pylint:disable=unused-import
 from hypertor import aug_flags  # pylint:disable=unused-import
 from hypertor import train
 
+from hypertor.core.run_directories import allocate_run_directory, claim_run_directory
+from hypertor.core.experiment_artifacts import write_commands_file
+from hypertor.core.experiment_logging import configure_experiment_logging
 from hypertor.core import common_ht
 from hypertor.core import evaluation_lib as eval_lib
 from hypertor.core.initialization import init_glorot_uniform
@@ -101,6 +106,7 @@ def run_evaluation(
     model_config: common_ht.LayerwiseModelConfig,
     eval_config: eval_lib.EvaluationConfig,
     episode_plan=None,
+    output_dir=None,
 ):
     """Runs model evaluation loop over a set of datasets.
 
@@ -117,7 +123,7 @@ def run_evaluation(
         detect ckpt-2000 → evaluate
         detect ckpt-3000 → evaluate
     """
-    ss_dir = os.path.join(FLAGS.train_log_dir, SUMMARY_SUBFOLDER)
+    ss_dir = str(output_dir or os.path.join(FLAGS.train_log_dir, SUMMARY_SUBFOLDER))
     os.makedirs(ss_dir, exist_ok=True)
     summary_writer = util.MultiFileWriter(ss_dir)
 
@@ -378,7 +384,7 @@ def run_evaluation(
         global_step += 1
 
 
-def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
+def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig, output_dir=None):
     """Evaluates a pretrained 'layerwise' model.
 
     1) The meta training process continuously saves checkpoints
@@ -489,6 +495,7 @@ def evaluate_pretrained(model_config: common_ht.LayerwiseModelConfig):
         eval_config=eval_config,
         dataset_info=dataset_info,
         episode_plan=episode_plan,
+        output_dir=output_dir,
     )
 
 
@@ -522,7 +529,19 @@ def main(argv):
             "Adaptive Q requires equal requested Train and Test query sizes"
         )
     FLAGS.samples_cnn = FLAGS.eval_batch_size
-    evaluate_pretrained(train.make_layerwise_model_config())
+    root = Path(FLAGS.train_log_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Specify the actual training run directory: {root}")
+    if FLAGS.run_dir_exact:
+        output_dir = claim_run_directory(root / SUMMARY_SUBFOLDER, marker=".eval-started")
+    else:
+        output_dir = allocate_run_directory(root / "evaluations")
+    if not (FLAGS.run_dir_exact and (root / "manifest.json").is_file() and (root / "commands.sh").is_file()):
+        write_commands_file(output_dir, [sys.executable, "-m", "hypertor.evaluate", *sys.argv[1:]])
+        configure_experiment_logging(output_dir / "experiment.log", method="HyperTor evaluation",
+                                     dataset=str(FLAGS.eval_datasets), config=FLAGS.flag_values_dict())
+    logging.info("[EVALUATION DIRECTORY] %s", output_dir)
+    evaluate_pretrained(train.make_layerwise_model_config(), output_dir=output_dir)
 
 
 if __name__ == "__main__":

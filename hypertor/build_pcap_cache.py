@@ -11,16 +11,19 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
 from absl import app, flags
 
 from hypertor import common_flags, train as train_lib
-from hypertor import augmentation_flags, pcap_flags, variable_proto_flags  # noqa: F401
+from hypertor import aug_flags, pcap_flags, variable_proto_flags  # noqa: F401
 from hypertor.core import pcap_cache as pc
 from hypertor.core.baseline_validation import validation_indices
 from hypertor.core.experiment_logging import configure_experiment_logging, log_dataset_splits
+from hypertor.core.run_directories import allocate_run_directory
+from hypertor.core.experiment_artifacts import write_commands_file
 
 FLAGS = flags.FLAGS
 
@@ -90,11 +93,10 @@ def main(_argv):
         )
 
     model_config = train_lib.make_layerwise_model_config()
-    log_path = (
-        Path(FLAGS.data_numpy_dir)
-        / "logs"
-        / f"build_pcap_cache_{train_config.dataset_name}.log"
-    )
+    log_dir = allocate_run_directory(Path(FLAGS.data_numpy_dir) / "logs" /
+                                     f"build_pcap_cache_{train_config.dataset_name}" / "runs")
+    write_commands_file(log_dir, [sys.executable, "-m", "hypertor.build_pcap_cache", *sys.argv[1:]])
+    log_path = log_dir / "experiment.log"
     configure_experiment_logging(
         log_path,
         method="HyperTor PCAP cache builder",

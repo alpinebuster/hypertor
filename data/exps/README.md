@@ -268,10 +268,27 @@ printed command manifest under `_logs/` indexes:
 Each generated invocation is also independently copyable. All commands share
 one result namespace; per-case reports are isolated in `partial/` and the
 final collector writes the aggregate `results.csv` and selected TeX tables.
-The `--output-dir` option refers to the exact directory; `--result-root`
-retains the older timestamped `runs/<run-id>` convention. Baseline outputs
-are not overwritten if they already contain files; use a new output directory
-or select only missing shot/augmentation/seed combinations after a failure.
+Both `--output-dir` and `--result-root` are base directories for new
+invocations. Each run uses `runs/<YYYYMMDD_HHMMSS_microseconds_PID>`.
+Generated dry-run case scripts explicitly pass `--output-dir-exact` to share
+the planned batch namespace. Only use this option for the same batch; an
+existing baseline case is rejected, while completed HyperTor cases are reused.
+To collect a particular batch, pass `--collect-only --output-dir <actual-run-dir>`
+or `--collect-only --result-root <base> --run-id <id>`. Subsequent collections
+are saved under `reports/<id>` rather than overwriting earlier CSV/TeX tables.
+
+`run_supervised.py` and the six traffic adapters likewise allocate independent
+`runs/<id>` directories by default. Shell launchers reserve each case before
+writing its command file. An explicit `--output-dir-exact` is accepted only for
+a fresh case (or the command-only directory prepared by its launcher).
+The cache directory is never timestamped: DarkFlow extraction caches remain
+shared. For direct `hypertor.train`, `--train_log_dir` is a base directory;
+use `--resume=true --train_log_dir=<actual-run-dir>` with the original training
+configuration to resume an interrupted run. Completed runs are not resumed.
+For direct `hypertor.evaluate`, provide the actual training directory; each
+independent evaluation writes into `evaluations/<id>`. Managed train/eval
+commands use `--run_dir_exact=true` and retain the canonical `eval/results.json`.
+Do not replay an exact case into an old run; start a new batch instead.
 Run the generated scripts in the same configured environment as dry-run,
 particularly when setting external checkpoint paths or launcher-specific
 hyperparameters through environment variables. The scripts do not implicitly

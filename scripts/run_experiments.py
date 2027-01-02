@@ -26,6 +26,8 @@ from datetime import datetime
 LOG = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from hypertor.core.run_directories import allocate_run_directory, new_run_id
 DATASETS = ("cicdarknet", "tcub", "safesurf2025", "sc")
 TABLES = (
     "main",
@@ -120,7 +122,7 @@ def start_batch_logging(args):
     inherited_log = os.environ.get("EXPERIMENT_BATCH_LOG")
     inherited_command = os.environ.get("EXPERIMENT_BATCH_COMMAND")
     reuse_nohup = os.environ.get("EXPERIMENT_BATCH_LOG_FROM_NOHUP") == "1"
-    stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+    stamp = new_run_id()
     suffix = 0
     while True:
         tail = f"_{suffix}" if suffix else ""
@@ -643,7 +645,7 @@ _SELECTION_OPTIONS = {
     "--dry-run": 0, "--dryrun": 0, "--collect-only": 0,
     "--datasets": "+", "--dataset": "+", "--tables": "+", "--table": "+",
     "--method": 1, "--case": 1, "--gpus": "+", "--gpu": 1, "--python": 1,
-    "--result-root": 1, "--output-dir": 1, "--run-id": 1,
+    "--result-root": 1, "--output-dir": 1, "--run-id": 1, "--output-dir-exact": 0,
     "--report-root": 1, "--log-root": 1,
 }
 
@@ -659,7 +661,7 @@ def planned_invocation(args, argv, *, datasets, tables, method, gpu, report_root
                         "--main-augs": "+", "--aug": "+"})
     flags = _strip_options(argv, options)
     flags += ["--method", method, "--datasets", *datasets, "--tables", *tables,
-              "--output-dir", str(args.result_root), "--report-root", str(report_root),
+              "--output-dir", str(args.result_root), "--output-dir-exact", "--report-root", str(report_root),
               "--log-root", str(args.log_root), "--gpu", str(gpu), "--python", args.python]
     if method in COMPARISON_LAUNCHERS and not collect:
         flags += ["--model-python", model_python(args, method)]
@@ -1776,7 +1778,7 @@ def job(args, cfg, run, version):
         / run.dataset
         / f"{run.k}shot_T{run.t}_{run.aug}_{run.vp}_U{run.u}_{tag}"
     )
-    flags += [f"--train_log_dir={out}"]
+    flags += [f"--train_log_dir={out}", "--run_dir_exact=true"]
     python = args.python or sys.executable
     train = [python, "-m", "hypertor.train", *flags]
     evaluate = [
@@ -1985,6 +1987,16 @@ def execute_comparisons(args, commands):
 def collect(args, cells, jobs):
     report_root = args.report_root or args.result_root
     report_root.mkdir(parents=True, exist_ok=True)
+    # First collection retains the canonical report paths. Subsequent or
+    # simultaneous collections get separate snapshots, never rewrite tables.
+    try:
+        if (report_root / "results.csv").exists() or any(report_root.glob("*.tex")):
+            raise FileExistsError(report_root)
+        with (report_root / ".reports-started").open("x", encoding="utf-8") as marker:
+            marker.write(new_run_id() + "\n")
+    except FileExistsError:
+        report_root = allocate_run_directory(report_root / "reports")
+    args.report_root = report_root
     rows, values = [], {}
     for key, runs in cells.items():
         results = []
@@ -2253,7 +2265,8 @@ def parser():
     output = p.add_mutually_exclusive_group()
     output.add_argument("--result-root", type=Path, default=ROOT / "results/ablation",
                         help="Base directory; creates runs/<run-id> for new invocations")
-    output.add_argument("--output-dir", type=Path, help="Exact shared run directory, without another timestamp")
+    output.add_argument("--output-dir", type=Path, help="Result root; creates runs/<run-id> by default")
+    p.add_argument("--output-dir-exact", action="store_true", help="Share an exact planned batch directory; existing case results are protected")
     p.add_argument(
         "--run-id",
         help="Select a timestamped run under RESULT_ROOT/runs for --collect-only.",
@@ -2466,6 +2479,8 @@ def main():
         p.error("Datasets and tables must not contain duplicates")
     if args.output_dir and args.run_id:
         p.error("--output-dir and --run-id are mutually exclusive")
+    if args.output_dir_exact and not args.output_dir:
+        p.error("--output-dir-exact requires --output-dir")
     shared_seq_len_was_set = any(
         token in ("--seq-len", "--seqlen")
         or token.startswith("--seq-len=")
@@ -2538,17 +2553,19 @@ def main():
         setattr(args, name, getattr(args, name).expanduser().resolve())
     args.base_result_root = args.result_root
 
-    # New batch invocations are timestamped. An explicit output directory
-    # allows independently launched cases and collection to share a namespace.
+    # An ordinary invocation always gets a new batch namespace. Only planned
+    # case scripts or collection opt into an existing exact path.
     if args.output_dir is not None:
-        args.result_root = args.output_dir.expanduser().resolve()
-        args.base_result_root = args.result_root
+        args.base_result_root = args.output_dir.expanduser().resolve()
+        args.result_root = args.base_result_root
+    if args.output_dir is not None and (args.output_dir_exact or args.collect_only):
         args.run_id = args.result_root.name
     elif not args.collect_only:
         if args.run_id:
             p.error("--run-id is only valid with --collect-only")
-        args.run_id = time.strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}"
-        args.result_root = args.result_root / "runs" / args.run_id
+        args.result_root = (args.base_result_root / "runs" / new_run_id() if args.dry_run
+                            else allocate_run_directory(args.base_result_root / "runs"))
+        args.run_id = args.result_root.name
     else:
         if args.run_id:
             args.result_root = args.result_root / "runs" / args.run_id
@@ -2586,6 +2603,8 @@ def main():
 
     if args.report_root is not None:
         args.report_root = args.report_root.expanduser().resolve()
+        if not (args.output_dir_exact or args.collect_only):
+            args.report_root = args.report_root / "runs" / args.run_id
     args.log_root = (
         args.log_root.expanduser().resolve()
         if args.log_root
