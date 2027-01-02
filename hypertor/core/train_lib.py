@@ -4,8 +4,6 @@ import json
 import random
 from pathlib import Path
 
-from typing import Optional
-
 from absl import logging
 import numpy as np
 import torch
@@ -273,6 +271,7 @@ def _load_omniglot_cache(data_config: DatasetConfig) -> dict[int, np.ndarray]:
     )
     return _load_omniglot_from_torchvision(root)
 
+
 def _resize(samples: torch.Tensor, flows_shape: tuple[int, int]) -> torch.Tensor:
     """Resize batched samples without confusing short flows with channels-last.
 
@@ -312,6 +311,7 @@ def _normalize_dataset_samples(
         # Matches the official HyperTransformer TF pipeline: image / 128 - 1.
         return samples.float().div(128.0).sub(1.0)
     return samples
+
 
 def _make_dataset_helper_unbalanced(
     numpy_arr: dict[int, np.ndarray],

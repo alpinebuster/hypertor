@@ -30,7 +30,7 @@ References:
 
 ## Omniglot reference validation (PyTorch)
 
-Reference: [Google Research HyperTransformer](https://github.com/google-research/google-research/tree/master/hypertransformer) and its [original Omniglot 1-shot recipe](https://github.com/google-research/google-research/blob/master/hypertransformer/tf/scripts/omniglot_1shot_v1.sh).
+Reference: [Google Research HyperTransformer](https://github.com/google-research/google-research/tree/master/hypertransformer) and its [original Omniglot 1-shot recipe](https://github.com/google-research/google-research/blob/master/hypertransformer/tf/scripts/omniglot_1shot_v1.sh) and [5-shot wrapper](https://github.com/google-research/google-research/blob/master/hypertransformer/tf/scripts/omniglot_5shot_v1.sh).
 
 The PyTorch port also supports the original HyperTransformer Omniglot image task.
 The loader accepts the upstream `omniglot.npy` cache (`[1623, 20, H, W]`) or
@@ -49,19 +49,23 @@ then evaluation split in sorted character order. This deterministic fallback
 is suitable for checking the PyTorch model/data path, but its class IDs are not
 guaranteed to match the TFDS-generated upstream cache byte-for-byte.
 
+The Python launcher defaults to the upstream **5-shot, 20-way** protocol (`samples_transformer=100`, `samples_cnn=100`) and the full 4,000,000-step training schedule. Use `--shot 1` to select the upstream 1-shot setting.
+
+Run the full 5-shot experiment (default):
+
+```bash
+python scripts/run_omniglot.py
+```
+
 Run a short end-to-end smoke test (2 training steps + episodic evaluation):
 
 ```bash
-HYPERTOR_PYTHON=/path/to/hypertor/bin/python bash scripts/run_omniglot.sh smoke
+python scripts/run_omniglot.py smoke
 ```
 
-Run the upstream-length 4,000,000-step recipe:
+To run with a specific virtual environment, either activate it before invoking the launcher or set `HYPERTOR_PYTHON=/path/to/hypertor/bin/python`. The launcher also accepts `--shot 1` and `--shot 5` (default: 5).
 
-```bash
-HYPERTOR_PYTHON=/path/to/hypertor/bin/python bash scripts/run_omniglot.sh full
-```
-
-The launcher checks `torch`, `torchvision`, and `tensorboard` before starting,
+The Python launcher checks `torch`, `torchvision`, and `tensorboard` before starting,
 then writes `commands.sh`, `manifest.json`, `run_metadata.json`,
 `data_metadata.json`, and `experiment.log` into a timestamped run directory.
 It uses the vanilla HyperTransformer path (no DarkFlow, variable prototypes,

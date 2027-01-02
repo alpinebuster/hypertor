@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hypertor.core import native_bytes
 from hypertor.core import pcap_cache as pc
 from darkflow_fakes import FakeFlowReader, FakeFrameReader, PacketRecord, make_native_batches
 
@@ -50,7 +51,7 @@ def build(tmp_path, monkeypatch, options=None):
         ),
     )
     monkeypatch.setattr(
-        pc,
+        native_bytes,
         "decode_frame_byte_view",
         lambda ordinal, timestamp_ns, linktype, wirelen, frame: BytePacket(
             int.from_bytes(frame[:8], "little"), timestamp_ns, len(frame)

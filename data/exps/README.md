@@ -121,9 +121,10 @@ for both Support and Query passes, including evaluation. There is no separate
 Support-conditioned BatchNorm path.
 
 The traffic experiment launcher defaults to `--optimizer=sgd` with zero
-momentum and continuous exponential learning-rate decay, matching the original
-HyperTransformer optimizer. `--optimizer=adamw` remains available as an
-explicit alternative. The default shared flow feature extractor is
+momentum and the original exponential-decay scheduler (default decay rate
+`1.0`). `--optimizer=adamw` remains available as an explicit alternative. The
+Omniglot reference run separately uses the upstream `0.02` learning rate,
+`100000` decay steps, and `0.95` decay rate. The default shared flow feature extractor is
 `3-layer` without extra BatchNorm; `2-layer-bn` and `3-layer-bn` remain
 available for explicit ablations.
 

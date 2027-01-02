@@ -207,7 +207,7 @@ def test_traffic_numpy_cache_requires_darkflow_pcap_source(tmp_path):
         use_label_subset=[0, 1],
     )
 
-    with pytest.raises(ValueError, match="DarkFlow.*Legacy \.npy flow"):
+    with pytest.raises(ValueError, match=r"DarkFlow.*Legacy \.npy flow"):
         train_lib.make_numpy_array(
             data_config, batch_size=2, flows_shape=(3, 8)
         )

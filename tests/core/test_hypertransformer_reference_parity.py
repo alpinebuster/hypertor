@@ -18,8 +18,10 @@ def test_dense_layers_use_tensorflow_glorot_uniform_defaults():
     assert torch.count_nonzero(layer.bias) == 0
 
 
-def test_training_factory_applies_glorot_after_lazy_model_setup(monkeypatch):
+def test_training_factory_applies_glorot_after_lazy_model_setup(monkeypatch, tmp_path):
     from hypertor import train
+
+    monkeypatch.setattr(train, "FLAGS", SimpleNamespace(train_log_dir=str(tmp_path)))
 
     class LazyModel(nn.Module):
         def __init__(self):
