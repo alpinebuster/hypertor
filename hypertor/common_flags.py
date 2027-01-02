@@ -17,27 +17,26 @@ flags.DEFINE_integer(
 flags.DEFINE_integer(
     "samples_per_label", 0, "Maximum flows per class; 0 keeps all eligible flows."
 )
-# NOTE: [1e-4, 3e-5]
-flags.DEFINE_float("learning_rate", 5e-4, "Learning rate.")
+flags.DEFINE_float("learning_rate", 1e-3, "Learning rate.")
 flags.DEFINE_float("learning_rate_decay_steps", 10000, "Learning rate decay steps.")
-flags.DEFINE_float("learning_rate_decay_rate", 0.95, "Learning rate decay rate.")
-flags.DEFINE_float("learning_momentum", 0.9, "Learning momentum (used by SGD).")
+flags.DEFINE_float("learning_rate_decay_rate", 1.0, "Learning rate decay rate.")
+flags.DEFINE_float("learning_momentum", 0.0, "Learning momentum (used by SGD).")
 flags.DEFINE_enum(
     "optimizer",
-    "adamw",
+    "sgd",
     ["adamw", "sgd"],
-    "Optimizer: adamw keeps the project default; sgd enables the reference HyperTransformer recipe.",
+    "Optimizer: SGD matches the original HyperTransformer; AdamW is an explicit alternative.",
 )
 flags.DEFINE_integer("train_steps", 10000, "Number of training steps.")
 flags.DEFINE_string(
     "data_pcap_dir",
     "",
-    "Directory containing raw PCAP files.",
+    "Raw PCAP directory required for traffic datasets; DarkFlow performs flow extraction and caching.",
 )
 flags.DEFINE_string(
     "data_numpy_dir",
     "",
-    "Location of the NumPy dataset cache (can be useful for small datasets).",
+    "Cache root for DarkFlow PCAP flow/view caches or the Omniglot NumPy image cache.",
 )
 flags.DEFINE_integer("num_labels", 7, "Number of labels to pick for each task.")
 KERNEL_SIZE = flags.DEFINE_integer("kernel_size", 3, "Kernel size for the conv layers.")
@@ -58,7 +57,7 @@ flags.DEFINE_integer(
     "Square image resolution used by image datasets such as Omniglot.",
 )
 flags.DEFINE_integer(
-    "steps_between_saves", 1000, "Number of steps between model saves."
+    "steps_between_saves", 50000, "Number of steps between model saves."
 )
 flags.DEFINE_integer(
     "newold_flows",
@@ -80,18 +79,17 @@ NUMBER_OF_TRAINED_CNN_LAYERS = flags.DEFINE_integer(
     "given by Transformer. If negative, this represents the number of last"
     "layers instead of the first.",
 )
-flags.DEFINE_float("dropout_rate", 0.1, "Transformer dropout rate.")
+flags.DEFINE_float("dropout_rate", 0.0, "Transformer dropout rate.")
 flags.DEFINE_float("cnn_dropout_rate", 0.0, "CNN dropout rate.")
-flags.DEFINE_bool(
-    "support_conditioned_bn",
-    True,
-    "Use current episode Support statistics for generated CNN and "
-    "shared-feature-extractor BatchNorm in both training and evaluation.",
-)
 flags.DEFINE_float("label_smoothing", 0.0, "Cross-entropy label smoothing.")
 
-flags.DEFINE_float("smooth_probability", 0.5, "Probability of smoothing an sample.")
+flags.DEFINE_float("smooth_probability", 0.0, "Probability of smoothing a sample.")
 flags.DEFINE_float("negate_probability", 0.0, "Probability of negating an sample.")
+flags.DEFINE_bool(
+    "random_rotate_by_90",
+    False,
+    "Randomly rotate image samples by 0, 90, 180, or 270 degrees (Omniglot only).",
+)
 
 
 flags.DEFINE_enum(
@@ -215,6 +213,11 @@ flags.DEFINE_float(
 flags.DEFINE_float(
     "test_negate_probability", -1, "Probability of negating a test sample."
 )
+flags.DEFINE_bool(
+    "test_random_rotate_by_90",
+    False,
+    "Randomly rotate test image samples by 0, 90, 180, or 270 degrees (Omniglot only).",
+)
 
 flags.DEFINE_bool(
     "test_per_label_augmentation",
@@ -277,7 +280,7 @@ flags.DEFINE_bool(
 )
 flags.DEFINE_enum(
     "shared_feature_extractor_padding",
-    "same",
+    "valid",
     ["valid", "same"],
     "Convolutional layer padding to use in the shared feature extractor.",
 )

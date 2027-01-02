@@ -8,7 +8,9 @@ FLAGS = flags.FLAGS
 
 if "data_pcap_dir" not in FLAGS:
     flags.DEFINE_string(
-        "data_pcap_dir", "", "Raw PCAP directory; empty keeps legacy .npy loading."
+        "data_pcap_dir",
+        "",
+        "Raw PCAP directory required for traffic datasets; extraction and cache use DarkFlow.",
     )
 flags.DEFINE_bool(
     "pcap_recursive",

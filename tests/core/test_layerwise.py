@@ -260,6 +260,38 @@ def test_conv_kernel_slices_are_reassembled_in_original_hwio_order(allocation):
     torch.testing.assert_close(kernel, expected.contiguous())
 
 
+def test_conv_layer_has_no_bias_when_bias_generation_is_disabled():
+    config = common_ht.LayerwiseModelConfig(
+        num_labels=2,
+        generate_bias=False,
+        generate_bn=False,
+        use_variable_proto=False,
+    )
+    layer = layerwise.ConvLayer(
+        name="no_conv_bias",
+        model_config=config,
+        output_dim=2,
+        kernel_size=1,
+        stride=1,
+        act_fn=lambda value: value,
+    )
+    inputs = torch.ones(2, 1, 2, 2)
+    layer._setup(inputs)
+    layer.bn = torch.nn.Identity()
+
+    assert not hasattr(layer, "default_bias")
+    assert "bias" not in layer.var_weights
+    output = layer.forward(
+        inputs,
+        selected_weights={
+            "kernel": torch.ones(2, 1, 1, 1),
+            # A supplied bias must be ignored when use_bias=False.
+            "bias": torch.ones(2),
+        },
+    )
+    torch.testing.assert_close(output, torch.ones_like(output))
+
+
 def test_variable_proto_kernel_slices_are_reassembled_in_output_filter_order():
     config = common_ht.LayerwiseModelConfig(
         num_labels=3,

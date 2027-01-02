@@ -37,7 +37,6 @@ import numpy as np
 
 
 from hypertor.sequence_time import chronological_sequence, packet_iat_us
-from hypertor.core.native_bytes import decode_frame_byte_view
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "hypertor-pcap"
@@ -968,6 +967,10 @@ def _replay_darkflow_selected(
     Its FrameReader returns the original frame bytes; the lightweight native
     byte parser reproduces the upstream NetMamba/NetMamba+ IP/Raw layout.
     """
+    # The byte-view adapter is only used by byte-sequence baselines. Keep it
+    # out of HyperTor's normal flow-cache import/load path.
+    from hypertor.core.native_bytes import decode_frame_byte_view
+
     _validate_pcap_options(options)
     byte_packet_limit = int(byte_packet_limit)
     if byte_packet_limit < 1 or byte_packet_limit > max(int(options.packet_limit), 5):

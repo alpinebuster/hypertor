@@ -55,6 +55,8 @@ COMMON_ARGS=(
   "--samples_cnn=60"
   "--balanced_batches=true"
   "--per_label_augmentation=true"
+  "--random_rotate_by_90=true"
+  "--test_random_rotate_by_90=false"
   "--shuffle_labels_seed=2022"
   "--smooth_probability=0.0"
   "--negate_probability=0.0"
@@ -90,7 +92,6 @@ COMMON_ARGS=(
   "--dropout_rate=0.0"
   "--use_darkflow=false"
   "--use_variable_proto=false"
-  "--support_conditioned_bn=false"
   "--pcap_train_fraction=0.0"
   "--pcap_adaptive_query=false"
   "--gpus=visible"
@@ -145,6 +146,8 @@ config = {
     "experiment_seed": 2022,
     "eval_seed": 2022,
     "shuffle_labels_seed": 2022,
+    "random_rotate_by_90": True,
+    "test_random_rotate_by_90": False,
     "n_way": 20,
     "support_per_class": 1,
     "query_per_class_train": 3,

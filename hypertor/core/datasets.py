@@ -34,19 +34,20 @@ SupervisedSample = Tuple[
 class RandomizedAugmentationConfig:
     """Specification of random augmentations applied to the samples."""
 
-    smooth_probability: float = 0.3
+    smooth_probability: float = 0.0
     negate_probability: float = 0.0
+    rotate_by_90: bool = False
 
 
 @dataclasses.dataclass
 class _RandomValue:
-    value: Optional[float] = None
+    value: Optional[float | int | bool] = None
 
     def assign_bool(self, prob: float):
         self.value = random.random() < prob
 
-    def assign_uniform(self, scale: float):
-        self.value = random.uniform(-scale, scale)
+    def assign_int(self, low: int, high: int):
+        self.value = random.randrange(low, high)
 
 
 @dataclasses.dataclass
@@ -70,8 +71,7 @@ class AugmentationConfig:
 
     smooth: _RandomValue = dataclasses.field(default_factory=_RandomValue)
     negate: _RandomValue = dataclasses.field(default_factory=_RandomValue)
-
-    size: _RandomValue = dataclasses.field(default_factory=_RandomValue)
+    rotate_by_90: _RandomValue = dataclasses.field(default_factory=_RandomValue)
 
     children: list["AugmentationConfig"] = dataclasses.field(default_factory=list)
 
@@ -83,10 +83,8 @@ class AugmentationConfig:
             attr = getattr(self, name)
             if attr.value is None:
                 attr.value = False  # Default bool: False
-        for name in ["size"]:
-            attr = getattr(self, name)
-            if attr.value is None:
-                attr.value = 0.0  # Default float: 0.0
+        if self.rotate_by_90.value is None:
+            self.rotate_by_90.value = 0  # No rotation until randomized.
 
     def randomize(self):
         if self.children:
@@ -101,8 +99,10 @@ class AugmentationConfig:
 
         self.smooth.assign_bool(cfg.smooth_probability)
         self.negate.assign_bool(cfg.negate_probability)
-
-        self.size.assign_uniform(1.0)
+        if cfg.rotate_by_90:
+            self.rotate_by_90.assign_int(0, 4)
+        else:
+            self.rotate_by_90.value = 0
 
     def _build_transform(self) -> Callable[[torch.Tensor], torch.Tensor]:
         cfg = self.random_config
@@ -111,7 +111,8 @@ class AugmentationConfig:
 
         smooth = cfg.smooth_probability > 0.0 and self.smooth.value
         negate = cfg.negate_probability > 0.0 and self.negate.value
-        if not (smooth or negate):
+        rotation = int(self.rotate_by_90.value or 0) if cfg.rotate_by_90 else 0
+        if not (smooth or negate or rotation):
             return torch.nn.Identity()
 
         transforms: list[Callable[[torch.Tensor], torch.Tensor]] = []
@@ -119,6 +120,10 @@ class AugmentationConfig:
             transforms.append(T.GaussianBlur(kernel_size=3))
         if negate:
             transforms.append(T.RandomInvert(p=1.0))
+        if rotation:
+            transforms.append(
+                lambda image, k=rotation: torch.rot90(image, k=k, dims=(-2, -1))
+            )
 
         return T.Compose(transforms)
 

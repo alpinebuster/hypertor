@@ -1640,7 +1640,6 @@ def base_flags(args, config, run):
         boolean("pcap_adaptive_query", args.adaptive_query),
         f"--pcap_val_every={args.val_every}",
         f"--pcap_val_episodes={args.val_episodes}",
-        boolean("support_conditioned_bn", args.support_conditioned_bn),
         f"--pcap_split_seed={args.split_seed}",
         "--shuffle_labels_seed=0",
         f"--experiment_seed={run.seed}",
@@ -1648,6 +1647,12 @@ def base_flags(args, config, run):
         f"--train_steps={args.train_steps}",
         f"--steps_between_saves={args.save_every}",
         f"--learning_rate={args.lr}",
+        f"--optimizer={args.optimizer}",
+        f"--learning_momentum={args.learning_momentum}",
+        f"--learning_rate_decay_steps={args.lr_decay_steps}",
+        f"--learning_rate_decay_rate={args.lr_decay_rate}",
+        "--dropout_rate=0.0",
+        "--cnn_dropout_rate=0.0",
         f"--push_start={args.push_start}",
         f"--push_freq={args.push_freq}",
         f"--push_warmup_steps={args.push_warmup}",
@@ -1664,7 +1669,7 @@ def base_flags(args, config, run):
         "--embedding_dim=32",
         "--num_layers=3",
         "--heads=2",
-        "--shared_feature_extractor=3-layer-bn",
+        f"--shared_feature_extractor={args.shared_feature_extractor}",
         "--shared_features_dim=32",
         "--shared_feature_extractor_padding=same",
         "--layerwise_generator=joint",
@@ -2344,7 +2349,25 @@ def parser():
     p.add_argument("--full-u", type=int, choices=US, default=3)
     p.add_argument("--train-steps", type=int, default=60000)
     p.add_argument("--save-every", type=int, default=1000)
-    p.add_argument("--lr", type=float, default=5e-4)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument(
+        "--optimizer",
+        choices=("sgd", "adamw"),
+        default="sgd",
+        help="SGD matches the original HyperTransformer; AdamW is an explicit alternative.",
+    )
+    p.add_argument("--learning-momentum", type=float, default=0.0)
+    p.add_argument("--lr-decay-steps", type=int, default=10000)
+    p.add_argument("--lr-decay-rate", type=float, default=1.0)
+    p.add_argument(
+        "--shared-feature-extractor",
+        choices=("none", "2-layer", "3-layer", "4-layer", "2-layer-bn", "3-layer-bn"),
+        default="3-layer",
+        help=(
+            "Shared flow feature extractor. The default omits extra BatchNorm; "
+            "*-bn variants remain available as explicit ablations."
+        ),
+    )
     p.add_argument("--push-start", type=int, default=10000)
     p.add_argument("--push-freq", type=int, default=1000)
     p.add_argument("--push-warmup", type=int, default=3000)
@@ -2405,9 +2428,6 @@ def parser():
     p.add_argument("--val-episodes", type=int, default=64)
     p.add_argument("--val-patience", type=int, default=20,
                    help="Consecutive non-improving validation checks for episodic baselines with early stopping.")
-    p.add_argument(
-        "--support-conditioned-bn", action=argparse.BooleanOptionalAction, default=True
-    )
     p.add_argument("--split-seed", type=int, default=2026)
     p.add_argument("--sampling-seed", type=int, default=2026)
     p.add_argument("--seeds", "--seed", nargs="+", type=int, default=list(range(2026, 2031)))

@@ -17,32 +17,6 @@ from hypertor.core import util
 FLAGS = flags.FLAGS
 
 
-def _apply_support_conditioned_batch_norm(
-    bn: nn.Module, tensor: torch.Tensor, enabled: bool
-) -> torch.Tensor:
-    """Normalize a support episode with its own statistics in train and eval.
-
-    Shared feature extractors are applied to the Support set when a task's
-    generated CNN weights are constructed. Using BatchNorm running statistics
-    here makes evaluation depend on the meta-training classes, even though
-    few-shot evaluation is meant to adapt to the current task's Support set.
-    Passing no running buffers makes the same episode statistics be used in
-    both ``model.train()`` and ``model.eval()`` without updating global state.
-    """
-    if enabled and isinstance(bn, (nn.BatchNorm1d, nn.BatchNorm2d)):
-        return F.batch_norm(
-            tensor,
-            running_mean=None,
-            running_var=None,
-            weight=bn.weight,
-            bias=bn.bias,
-            training=True,
-            momentum=0.0,
-            eps=bn.eps,
-        )
-    return bn(tensor)
-
-
 class FeatureExtractor(nn.Module):
     """
     feature_extractor -> SimpleConvFeatureExtractor       -> Activation Feature Extractor (LogitsLayer)
@@ -104,12 +78,13 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
             # The first `feature_layers - 1` convolutional layers use a stride of 2 to progressively reduce the spatial dimensions,
             # while the final layer uses a stride of `1` to extract features without additional downsampling.
             stride = def_stride if idx < feature_layers - 1 else 1
-            layer_kernel_size = def_kernel_size if idx < feature_layers - 1 else 1
             self.convs.append(
                 nn.Conv2d(
                     in_channels=in_channels if idx == 0 else feature_dim,
                     out_channels=feature_dim,
-                    kernel_size=(layer_kernel_size, layer_kernel_size),
+                    # The upstream SimpleConvFeatureExtractor keeps the same
+                    # kernel size at every layer; only the final stride is 1.
+                    kernel_size=(def_kernel_size, def_kernel_size),
                     stride=(stride, stride),
                     padding=0,  # Default to `valid` mode
                     bias=True,
@@ -127,9 +102,7 @@ class SimpleConvFeatureExtractor(FeatureExtractor):
 
         for conv in self.convs:
             conv = cast(nn.Conv2d, conv)
-            # Each convolution can have a different kernel size (the final
-            # feature layer is 1x1). Use that layer's own geometry rather than
-            # the constructor's last assigned kernel size.
+            # Use each layer's own convolution geometry.
             kernel_h, kernel_w = conv.kernel_size
             if self.padding == "valid" and (
                 tensor.shape[-2] < kernel_h or tensor.shape[-1] < kernel_w
@@ -200,7 +173,6 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
         kernel_size: int = 3,
         padding: str = "valid",
         use_bn: bool = False,
-        support_conditioned_bn: bool = False,
     ):
         super().__init__(name=name)
 
@@ -213,7 +185,6 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
         self.output_dim = feature_dim
         self.kernel_size = kernel_size
         self.use_bn = use_bn
-        self.support_conditioned_bn = support_conditioned_bn
 
         self.convs = nn.ModuleList()
         self.bns = nn.ModuleList()
@@ -224,7 +195,13 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
             stride = 2 if idx < feature_layers - 1 else 1
             # BatchNorm relies on "channel consistency across samples", and LayerNorm depends on "overall stability of a single sample".
             if use_bn:
-                self.bns.append(nn.BatchNorm2d(num_features=feature_dim))
+                # tf.layers.BatchNormalization defaults: epsilon=1e-3,
+                # momentum=0.99. PyTorch momentum is the update fraction.
+                self.bns.append(
+                    nn.BatchNorm2d(
+                        num_features=feature_dim, eps=1e-3, momentum=0.01
+                    )
+                )
             else:
                 self.bns.append(nn.Identity())
 
@@ -271,12 +248,10 @@ class SharedMultilayerFeatureExtractor(FeatureExtractor):
                 bias=conv.bias,
                 stride=conv.stride,
             )
-            tensor = _apply_support_conditioned_batch_norm(
-                bn, tensor, self.support_conditioned_bn
-            )
-            # The original shared CNN feature extractor applies a nonlinearity
-            # after each Conv/BatchNorm block.
+            # Upstream Conv2D has activation=tf.nn.relu; BatchNorm is applied
+            # to that activated tensor.
             tensor = F.relu(tensor)
+            tensor = bn(tensor)
         return self.gap(tensor).flatten(1)
 
 
@@ -348,7 +323,6 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         use_bn: bool = False,
         time_pool: str = "mean",  # "mean" or "max"
         flow_pool: str = "mean",  # "mean" or "max"
-        support_conditioned_bn: bool = False,
     ):
         super().__init__(name=name)
 
@@ -367,7 +341,6 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         self.padding = padding
         self.time_pool = time_pool
         self.flow_pool = flow_pool
-        self.support_conditioned_bn = support_conditioned_bn
 
         """
         ### Example: 
@@ -389,7 +362,11 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
         for idx in range(feature_layers):
             # BatchNorm relies on "channel consistency across samples", and LayerNorm depends on "overall stability of a single sample".
             if use_bn:
-                self.bns.append(nn.BatchNorm1d(num_features=feature_dim))
+                self.bns.append(
+                    nn.BatchNorm1d(
+                        num_features=feature_dim, eps=1e-3, momentum=0.01
+                    )
+                )
             else:
                 self.bns.append(nn.Identity())
 
@@ -435,9 +412,7 @@ class DarkflowSharedMultilayerFeatureExtractor(FeatureExtractor):
             # Each layer: (B*F, C, T) → (B*F, K, T_i)
             tensor = conv(tensor)
             # (B*F, K, T_i) -> BN over dimension K (or [B*F, T_i])
-            tensor = _apply_support_conditioned_batch_norm(
-                bn, tensor, self.support_conditioned_bn
-            )
+            tensor = bn(tensor)
 
             # feature before / after nonlinearity
             feature = tensor
@@ -531,7 +506,6 @@ def fe_multi_layer(config: LayerwiseModelConfig, num_layers=2, use_bn=False):
             nonlinear_feature=config.nonlinear_feature,
             padding=config.shared_feature_extractor_padding,
             use_bn=use_bn,
-            support_conditioned_bn=config.support_conditioned_bn,
         )
     else:
         return SharedMultilayerFeatureExtractor(
@@ -541,7 +515,6 @@ def fe_multi_layer(config: LayerwiseModelConfig, num_layers=2, use_bn=False):
             name="shared_features",
             padding=config.shared_feature_extractor_padding,
             use_bn=use_bn,
-            support_conditioned_bn=config.support_conditioned_bn,
         )
 
 

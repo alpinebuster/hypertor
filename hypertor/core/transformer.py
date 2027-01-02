@@ -74,7 +74,7 @@ class TransformerParams:
     value_dim: Optional[int] = None
     mha_output_dim: Optional[int] = None
     heads: int = 1
-    dropout_rate: float = 0.1
+    dropout_rate: float = 0.0
     activation_fn: ActivationFn = F.relu
     attention_activation_fn: ActivationFn = lambda x: torch.softmax(x, dim=-1)
 

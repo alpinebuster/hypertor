@@ -23,6 +23,7 @@ from hypertor import aug_flags  # pylint:disable=unused-import
 from hypertor.core import common
 from hypertor.core.experiment_logging import log_result
 from hypertor.core import common_ht
+from hypertor.core.initialization import init_glorot_uniform
 from hypertor.core import layerwise
 from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import train_lib
@@ -181,7 +182,6 @@ def make_layerwise_model_config():
         shared_input_dim=1 if is_omniglot else FLAGS.shared_input_dim,
         shared_features_dim=FLAGS.shared_features_dim,
         separate_bn_vars=FLAGS.separate_evaluation_bn_vars,
-        support_conditioned_bn=False if is_omniglot else FLAGS.support_conditioned_bn,
         shared_feature_extractor_padding=FLAGS.shared_feature_extractor_padding,
         label_smoothing=FLAGS.label_smoothing,
         generator=FLAGS.layerwise_generator,
@@ -237,12 +237,29 @@ def _pcap_options_for_dataset(dataset_name: str) -> dict:
     return {} if dataset_name.lower() == "omniglot" else pcap_flags.options()
 
 
+def _validate_dataset_source(dataset_name: str, rotate_by_90: bool = False) -> str:
+    """Require DarkFlow for traffic data and keep image-only transforms scoped."""
+    is_omniglot = dataset_name.lower() == "omniglot"
+    if is_omniglot and FLAGS.pcap_train_fraction:
+        raise ValueError("--pcap_train_fraction is only valid for PCAP traffic datasets")
+    if not is_omniglot and not FLAGS.data_pcap_dir:
+        raise ValueError(
+            f"Traffic dataset {dataset_name!r} requires --data_pcap_dir. "
+            "Traffic samples are extracted and cached exclusively through DarkFlow; "
+            "legacy pre-extracted .npy flow caches are no longer supported."
+        )
+    if rotate_by_90 and not is_omniglot:
+        raise ValueError("--random_rotate_by_90 is an Omniglot image augmentation only")
+    return "" if is_omniglot else FLAGS.data_pcap_dir
+
+
 def make_dataset_config(dataset_spec=""):
     if not dataset_spec:
         dataset_spec = FLAGS.train_dataset
     dataset, label_set = util.parse_dataset_spec(dataset_spec)
     if label_set is None:
         label_set = list(range(FLAGS.use_labels))
+    pcap_path = _validate_dataset_source(dataset, FLAGS.random_rotate_by_90)
     return common_ht.DatasetConfig(
         dataset_name=dataset,
         use_label_subset=label_set,
@@ -250,9 +267,10 @@ def make_dataset_config(dataset_spec=""):
         tcp_aug_config=tor.make_tcp_augmentation_config(),
         smooth_probability=FLAGS.smooth_probability,
         negate_probability=FLAGS.negate_probability,
+        rotate_by_90=FLAGS.random_rotate_by_90,
         per_label_augmentation=FLAGS.per_label_augmentation,
         cache_path=FLAGS.data_numpy_dir,
-        pcap_path=FLAGS.data_pcap_dir,
+        pcap_path=pcap_path,
         balanced_batches=FLAGS.balanced_batches,
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         augment_individually=FLAGS.augment_samples_individually,
@@ -280,6 +298,7 @@ def make_test_dataset_config(dataset_spec=""):
     dataset, label_set = util.parse_dataset_spec(dataset_spec)
     if label_set is None:
         raise ValueError("Test dataset should specify a set of labels.")
+    pcap_path = _validate_dataset_source(dataset, FLAGS.test_random_rotate_by_90)
     return common_ht.DatasetConfig(
         dataset_name=dataset,
         use_label_subset=label_set,
@@ -291,13 +310,18 @@ def make_test_dataset_config(dataset_spec=""):
         negate_probability=0.0
         if FLAGS.pcap_train_fraction
         else _default(FLAGS.test_negate_probability, FLAGS.negate_probability),
+        rotate_by_90=(
+            False
+            if FLAGS.pcap_train_fraction
+            else FLAGS.test_random_rotate_by_90
+        ),
         per_label_augmentation=False
         if FLAGS.pcap_train_fraction
         else FLAGS.test_per_label_augmentation,
         balanced_batches=FLAGS.balanced_batches,
         shuffle_labels_seed=FLAGS.shuffle_labels_seed,
         cache_path=FLAGS.data_numpy_dir,
-        pcap_path=FLAGS.data_pcap_dir,
+        pcap_path=pcap_path,
         num_unlabeled_per_class=(
             FLAGS.unlabeled_samples_per_class if FLAGS.use_unlabeled else 0
         ),
@@ -337,6 +361,10 @@ def create_layerwise_model(
             enable_fe_dropout=True,
             only_shared_feature=False,
         )
+    # TensorFlow tf.layers.Dense/Conv2D use GlorotUniform kernels and zero
+    # biases. Apply that initializer after setup(), which materializes the
+    # model's lazily-created PyTorch modules.
+    model.apply(init_glorot_uniform)
     optimizer, scheduler = util.make_optimizer(train_config, optim_config, model)
 
     return common.TrainState(
@@ -374,6 +402,7 @@ def create_shared_feature_model(
             enable_fe_dropout=True,
             only_shared_feature=True,
         )
+    model.apply(init_glorot_uniform)
     optimizer, scheduler = util.make_optimizer(train_config, optim_config, model)
 
     return common.TrainState(
@@ -649,10 +678,6 @@ def train(
         signature = hashlib.sha256(
             json.dumps(FLAGS.flag_values_dict(), sort_keys=True, default=str).encode()
         )
-        if model_config.support_conditioned_bn:
-            # Invalidate pre-patch checkpoints whose shared-feature-extractor
-            # BatchNorm still used global running statistics at evaluation.
-            signature.update(b"shared-fe-support-conditioned-bn-v1")
         if episode_plan is not None:
             signature.update(json.dumps(episode_plan, sort_keys=True).encode())
         for label in dataset_config.use_label_subset or list(numpy_arr):

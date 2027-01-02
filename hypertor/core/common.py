@@ -38,7 +38,7 @@ class TrainConfig:
     """Training configuration."""
 
     train_steps: int = 10000
-    steps_between_saves: int = 1000
+    steps_between_saves: int = 50000
     small_summaries_every: int = 100
     large_summaries_every: int = 500
     monitor_test: bool = True
@@ -222,12 +222,12 @@ class OptimizerConfig:
     """Optimizer configuration."""
 
     learning_rate: float = 1e-3
-    learning_momentum: float = 0.9
+    learning_momentum: float = 0.0
     lr_decay_steps: int = 10000
     lr_decay_rate: float = 1.0
 
     push_warmup_steps: int = 7000
-    optimizer: str = "adamw"
+    optimizer: str = "sgd"
 
 
 @dataclasses.dataclass

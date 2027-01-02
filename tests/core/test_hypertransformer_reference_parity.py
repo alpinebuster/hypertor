@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -12,6 +13,41 @@ from hypertor.core.util import make_optimizer
 def test_dense_layers_use_tensorflow_glorot_uniform_defaults():
     layer = nn.Linear(7, 5)
     init_glorot_uniform(layer)
+    bound = math.sqrt(6.0 / (7 + 5))
+    assert float(layer.weight.detach().abs().max()) <= bound + 1e-6
+    assert torch.count_nonzero(layer.bias) == 0
+
+
+def test_training_factory_applies_glorot_after_lazy_model_setup(monkeypatch):
+    from hypertor import train
+
+    class LazyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = nn.Linear(7, 5)
+            with torch.no_grad():
+                self.projection.weight.fill_(99.0)
+                self.projection.bias.fill_(99.0)
+
+        def setup(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(
+        train.layerwise, "build_model", lambda *_args, **_kwargs: LazyModel()
+    )
+    dataset = SimpleNamespace(
+        transformer_samples=torch.zeros(2, 1, 1, 1),
+        transformer_labels=torch.zeros(2, dtype=torch.long),
+        transformer_masks=None,
+    )
+    state = train.create_layerwise_model(
+        TrainConfig(train_steps=1),
+        SimpleNamespace(cnn_model_name="fake"),
+        dataset,
+        OptimizerConfig(),
+    )
+
+    layer = state.model.projection
     bound = math.sqrt(6.0 / (7 + 5))
     assert float(layer.weight.detach().abs().max()) <= bound + 1e-6
     assert torch.count_nonzero(layer.bias) == 0
@@ -36,17 +72,25 @@ def test_transformer_dropout_follows_module_training_mode():
     torch.testing.assert_close(deterministic_a, deterministic_b)
 
 
-def test_hypertor_optimizer_uses_adamw_with_warmup_cosine_decay():
+def test_hypertor_default_optimizer_matches_reference_sgd_exponential_decay():
     model = nn.Linear(2, 1)
     optimizer, scheduler = make_optimizer(
         TrainConfig(train_steps=6),
-        OptimizerConfig(learning_rate=0.1, push_warmup_steps=2),
+        OptimizerConfig(
+            optimizer="sgd",
+            learning_rate=0.1,
+            learning_momentum=0.0,
+            lr_decay_steps=4,
+            lr_decay_rate=0.5,
+        ),
         model,
     )
-    assert isinstance(optimizer, torch.optim.AdamW)
-    for expected in (0.05, 0.1, 0.08535533905932738, 0.05, 0.01464466094067263, 0.0):
+    assert isinstance(optimizer, torch.optim.SGD)
+    assert optimizer.param_groups[0]["momentum"] == 0.0
+    for step in range(1, 7):
         optimizer.step()
         scheduler.step()
+        expected = 0.1 * (0.5 ** (step / 4))
         assert math.isclose(optimizer.param_groups[0]["lr"], expected, abs_tol=1e-8)
 
 
@@ -94,7 +138,9 @@ def test_reference_batch_norm_uses_current_batch_statistics_in_eval():
 
 
 def test_reference_transformer_dropout_and_optimizer_defaults():
-    assert TransformerParams(query_key_dim=8, internal_dim=16, num_layers=1).dropout_rate == 0.1
+    assert TransformerParams(query_key_dim=8, internal_dim=16, num_layers=1).dropout_rate == 0.0
     optimizer_config = OptimizerConfig()
+    assert optimizer_config.optimizer == "sgd"
     assert optimizer_config.learning_rate == 1e-3
+    assert optimizer_config.learning_momentum == 0.0
     assert optimizer_config.lr_decay_rate == 1.0

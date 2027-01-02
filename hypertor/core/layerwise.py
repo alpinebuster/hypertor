@@ -487,7 +487,7 @@ class BaseCNNLayer(nn.Module):
     def forward(
         self,
         inputs: torch.Tensor,
-        selected_weights: dict[str, Optional[torch.Tensor]] = {},
+        selected_weights: Optional[dict[str, Optional[torch.Tensor]]] = None,
         training: bool = True,
         evaluation: bool = False,
         separate_bn_variables: bool = False,
@@ -643,19 +643,6 @@ class BaseCNNLayer(nn.Module):
         )
 
 
-def _support_batch_norm(x, moments, weight, bias, eps):
-    """Normalize using only current Support activations (no query statistics)."""
-    dtype = x.dtype
-    work = x.float() if dtype in (torch.float16, torch.bfloat16) else x
-    mean, var = moments
-    out = (work - mean) * torch.rsqrt(var + eps)
-    if weight is not None:
-        out = out * weight.view(1, -1, 1, 1)
-    if bias is not None:
-        out = out + bias.view(1, -1, 1, 1)
-    return out.to(dtype)
-
-
 class ConvLayer(BaseCNNLayer):
     """Conv Layer of the CNN."""
 
@@ -780,15 +767,19 @@ class ConvLayer(BaseCNNLayer):
         self.default_kernel = nn.Parameter(
             torch.empty(out_ch, in_ch, self.kernel_size, self.kernel_size)
         )
-        # fan_in: Maintain the variance stability of the activation value in the forward propagation
-        # fan_out: Maintain the variance stability of the gradient in the backpropagation
-        nn.init.kaiming_normal_(self.default_kernel, mode="fan_in", nonlinearity="relu")
-        self.default_bias = nn.Parameter(torch.zeros(out_ch))
+        # tf.layers.Conv2D defaults to GlorotUniform. A bias exists only when
+        # use_bias/generate_bias is enabled in the reference implementation.
+        nn.init.xavier_uniform_(self.default_kernel)
+        if self.generate_bias:
+            self.default_bias = nn.Parameter(torch.zeros(out_ch))
         if self.add_trainable_weights:
             self.var_weights["kernel"] = nn.Parameter(
                 torch.zeros_like(self.default_kernel)
             )
-            self.var_weights["bias"] = nn.Parameter(torch.zeros_like(self.default_bias))
+            if self.generate_bias:
+                self.var_weights["bias"] = nn.Parameter(
+                    torch.zeros_like(self.default_bias)
+                )
 
         self.bn = HyperTransformerBatchNorm2d(out_ch)
         if self.model_config.separate_bn_vars:
@@ -831,6 +822,7 @@ class ConvLayer(BaseCNNLayer):
         # Layers should be created in `__call__` to properly build weights from
         # Transformer outputs for both training and evaluation.
         # Use the weights in `selected_weights` (priority: `selected_weights` -> `self.kernel`)
+        selected_weights = {} if selected_weights is None else selected_weights
         kernel = None
         bias = None
         if selected_weights is not None:
@@ -841,20 +833,20 @@ class ConvLayer(BaseCNNLayer):
             if hasattr(self, "default_kernel"):
                 kernel = self.default_kernel
             else:
-                kernel = nn.Parameter(
-                    torch.empty(
-                        self.output_dim,
-                        inputs.shape[1],
-                        self.kernel_size,
-                        self.kernel_size,
-                    )
+                raise RuntimeError(
+                    "ConvLayer must be set up before forward() so its default "
+                    "kernel is registered and trainable."
                 )
-                nn.init.kaiming_normal_(kernel, mode="fan_in", nonlinearity="relu")
-        if bias is None:
-            if hasattr(self, "default_bias"):
-                bias = self.default_bias
-            else:
-                bias = nn.Parameter(torch.zeros(inputs.shape[1]))
+        if not self.generate_bias:
+            # Match tf.layers.Conv2D(use_bias=False): do not introduce a
+            # trainable fallback bias when the model config disables it.
+            bias = None
+        elif bias is None:
+            bias = getattr(self, "default_bias", None)
+            if bias is None:
+                raise RuntimeError(
+                    "ConvLayer with generate_bias=True must be set up before forward()."
+                )
         # These are transient references, not additional registered Parameters.
         object.__setattr__(self, "kernel", kernel)
         object.__setattr__(self, "bias", bias)
@@ -878,14 +870,10 @@ class ConvLayer(BaseCNNLayer):
         if self.maxpool_size is not None and self.maxpool is not None:
             x = self.maxpool(x)
 
-        """
-        # Match the official HyperTransformer ConvLayer exactly:
-        # its TensorFlow implementation calls BatchNormalization(training=True)
-        # even when applying the generated CNN for evaluation. Thus ordinary
-        # BN uses current-batch moments in both train and eval. The optional
-        # support_conditioned_bn path instead uses the episode's Support
-        # moments; generated affine BN also uses current-batch moments.
-        """
+        # Match the official HyperTransformer ConvLayer exactly: its
+        # TensorFlow implementation calls BatchNormalization(training=True)
+        # even when applying the generated CNN for evaluation. Thus the
+        # generated CNN always uses the current input batch's moments.
         # This is aiming to make pytest happy, we already initialized it in `_setup` func
         # So this DDP safe
         gamma = selected_weights.get("gamma") if self.generate_bn else None
@@ -902,16 +890,7 @@ class ConvLayer(BaseCNNLayer):
             else:
                 bn_layer = HyperTransformerBatchNorm2d(self.output_dim, affine=not self.generate_bn)
 
-        if self.model_config.support_conditioned_bn:
-            if not evaluation:
-                work = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
-                var, mean = torch.var_mean(work, dim=(0, 2, 3), correction=0, keepdim=True)
-                self._support_moments = (mean, var)
-            elif not hasattr(self, "_support_moments"):
-                raise RuntimeError("Generate CNN weights from Support before evaluating Query")
-            weight, bias = (gamma, beta) if self.generate_bn else (bn_layer.weight, bn_layer.bias)
-            x = _support_batch_norm(x, self._support_moments, weight, bias, bn_layer.eps)
-        elif not self.generate_bn:
+        if not self.generate_bn:
             # HyperTransformerBatchNorm2d reproduces the upstream
             # `self.bn(output, training=True)` behavior in both modes.
             x = bn_layer(x)
@@ -1533,14 +1512,12 @@ class LayerwiseModel(nn.Module):
                 ↓
           Transformers (LayerNorm on hidden features)
                 ↓
-          CNN conv + activation + max-pool + BatchNorm
-              (the reference default; current-batch moments in train and eval)
+       CNN conv + activation + max-pool + BatchNorm
+              (current-batch moments in train and eval, as in the reference)
                 ↓
           Logits `dropout` (meta-train: off, evaluate new task: on)
 
        This matches the official HyperTransformer `training=True` BN call.
-       `support_conditioned_bn` is an explicit alternative that uses the
-       current episode's Support moments in both train and eval.
     """
 
     def __init__(

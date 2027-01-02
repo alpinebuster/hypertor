@@ -179,6 +179,40 @@ def test_augmentation(config: dict):
     assert out.dtype == images.dtype
 
 
+def test_random_rotate_by_90_matches_omniglot_reference(monkeypatch):
+    monkeypatch.setattr(datasets.random, "randrange", lambda low, high: 1)
+    images = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
+    aug_config = datasets.AugmentationConfig(
+        random_config=datasets.RandomizedAugmentationConfig(
+            smooth_probability=0.0,
+            negate_probability=0.0,
+            rotate_by_90=True,
+        )
+    )
+
+    aug_config.randomize()
+    output = aug_config.process(images)
+
+    torch.testing.assert_close(
+        output, torch.rot90(images, k=1, dims=(-2, -1))
+    )
+
+
+def test_traffic_numpy_cache_requires_darkflow_pcap_source(tmp_path):
+    legacy_cache = tmp_path / "cicdarknet_2026.npy"
+    np.save(legacy_cache, np.zeros((2, 1, 3, 8), dtype=np.float32))
+    data_config = common_ht.DatasetConfig(
+        dataset_name="cicdarknet",
+        cache_path=str(tmp_path),
+        use_label_subset=[0, 1],
+    )
+
+    with pytest.raises(ValueError, match="DarkFlow.*Legacy \.npy flow"):
+        train_lib.make_numpy_array(
+            data_config, batch_size=2, flows_shape=(3, 8)
+        )
+
+
 def test_adaptive_pcap_maps_use_disjoint_balanced_batches_without_global_flag():
     np.random.seed(7)
     num_flows = 16

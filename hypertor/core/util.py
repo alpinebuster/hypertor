@@ -727,7 +727,7 @@ def make_optimizer(
     if optim_config.optimizer != "adamw":
         raise ValueError(f"Unknown optimizer: {optim_config.optimizer!r}")
 
-    # Preserve the existing HyperTor default optimizer and schedule exactly.
+    # Keep AdamW available as an explicit non-reference alternative.
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=optim_config.learning_rate,

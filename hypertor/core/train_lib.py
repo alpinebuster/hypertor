@@ -1,7 +1,6 @@
 """Training library and binary."""
 
 import json
-import os
 import random
 from pathlib import Path
 
@@ -23,6 +22,7 @@ def _make_augmentation_config(data_config: DatasetConfig, num_labels: int):
     random_config = datasets.RandomizedAugmentationConfig(
         smooth_probability=data_config.smooth_probability,
         negate_probability=data_config.negate_probability,
+        rotate_by_90=data_config.rotate_by_90,
     )
     if data_config.per_label_augmentation:
         return datasets.AugmentationConfig(
@@ -33,128 +33,6 @@ def _make_augmentation_config(data_config: DatasetConfig, num_labels: int):
         )
     else:
         return datasets.AugmentationConfig(random_config=random_config)
-
-
-def _get_cached_npy_filename_prefix(data_config: DatasetConfig) -> tuple[str, str, str]:
-    assert data_config.tcp_aug_config is not None
-    sim_flags = {
-        "nagle": data_config.tcp_aug_config.simulate_nagle,
-        "shift": data_config.tcp_aug_config.simulate_packet_shift,
-        "loss": data_config.tcp_aug_config.simulate_packet_loss,
-        # "dup": data_config.tcp_aug_config.simulate_packet_duplication,
-    }
-    enabled = [name for name, flag in sim_flags.items() if flag]
-
-    if len(enabled) == 0:
-        sim_name = "none"
-    elif len(enabled) == 1:
-        sim_name = enabled[0]
-    else:
-        sim_name = "all"
-
-    prefix_ds_name = ""
-    if data_config.dataset_name == "cicdarknet":
-        prefix_ds_name = "cic"
-    elif data_config.dataset_name == "tcub":
-        prefix_ds_name = "tcub"
-    elif data_config.dataset_name == "safesurf2025":
-        prefix_ds_name = "safesurf"
-    elif data_config.dataset_name == "sc":
-        prefix_ds_name = "sc"
-    else:
-        raise RuntimeError("Wrong dataset")
-    prefix = (
-        f"{prefix_ds_name}_flows{data_config.tcp_aug_config.num_newold_flows}"
-        f"_sim{sim_name}"
-        f"_len{data_config.tcp_aug_config.target_seq_len}"
-    )
-    simnone_prefix = (
-        f"{prefix_ds_name}_flows{data_config.tcp_aug_config.num_newold_flows}"
-        f"_simnone_len{data_config.tcp_aug_config.target_seq_len}"
-    )
-    return simnone_prefix, prefix, sim_name
-
-
-def merge_npy_files(data_config: DatasetConfig):
-    """
-    Merge a clean legacy cache with at most one TCP-augmented seed view.
-
-    Legacy 5-D arrays lack source-Flow provenance, so combining multiple seed
-    files would over-weight repeated views of the same captured Flow.
-    """
-    assert data_config.tcp_aug_config is not None
-
-    simnone_prefix, prefix, sim_name = _get_cached_npy_filename_prefix(data_config)
-
-    if os.path.exists(data_config.cache_path):
-        if sim_name == "none":
-            return
-
-        """ Episode augmentation configuration
-        #
-        # For each episode: all (7) classes use the same augmentations for support and query.
-        #
-        # Example:
-        #    Episode 1: Support → weak augmentation,   Query → strong augmentation
-        #    Episode 2: Support → strong augmentation, Query → weak augmentation
-        #    Episode 3: Support → augmentation_1,      Query → augmentation_2
-        #    ...
-        #
-        """
-        arrays = []
-        simnone_file_path = os.path.join(
-            data_config.cache_path,
-            # `seed` only used in simulation, so we fix it to 2026 here!
-            f"{simnone_prefix}_seed2026_5d.npy",
-        )
-        logging.info(f"{util.get_ddp_msg()}Loading {simnone_file_path}")
-        if os.path.exists(simnone_file_path):
-            simnone_arr: np.ndarray = np.load(simnone_file_path)
-            if simnone_arr.ndim != 5:
-                raise ValueError(f"Expected 5D array, got shape {simnone_arr.shape}")
-            arrays.append(simnone_arr)
-
-        simulation_seeds = data_config.tcp_aug_config.simulation_seeds
-        # Legacy 5-D files do not carry source-Flow IDs. Merging multiple seeds
-        # would therefore treat several views of the same captured Flow as
-        # independent examples and multiply its sampling weight. Use one
-        # deterministic available seed file; the direct-PCAP cache stores full
-        # provenance and is preferred for multi-view experiments.
-        chosen_seed_path = None
-        for seed in range(simulation_seeds[0], simulation_seeds[1] + 1):
-            candidate = os.path.join(
-                data_config.cache_path,
-                f"{prefix}_seed{seed}_5d.npy",
-            )
-            if os.path.exists(candidate):
-                chosen_seed_path = candidate
-                break
-            logging.info(f"{util.get_ddp_msg()}[WARNING] Missing {candidate}")
-
-        if chosen_seed_path is not None:
-            logging.info(
-                f"{util.get_ddp_msg()}Loading one provenance-free augmentation view "
-                f"from {chosen_seed_path}"
-            )
-            arr: np.ndarray = np.load(chosen_seed_path)
-            if arr.ndim != 5:
-                raise ValueError(f"Expected 5D array, got shape {arr.shape}")
-            limit = data_config.tcp_aug_config.simulation_samples_perclass
-            if limit is not None and limit > 0:
-                arr = arr[:, :limit, :, :, :]
-            arrays.append(arr)
-        else:
-            logging.warning(
-                "%sNo legacy TCP augmentation seed file found; using clean cache only.",
-                util.get_ddp_msg(),
-            )
-
-        if len(arrays) == 0:
-            raise RuntimeError("No matching npy files found.")
-        merged = np.concatenate(arrays, axis=1)
-        save_path = os.path.join(data_config.cache_path, f"_merged_{prefix}_5d.npy")
-        np.save(save_path, merged)
-        logging.info(f"{util.get_ddp_msg()}[MERGED] Saved → {save_path}")
 
 
 OMNIGLOT_NUM_CLASSES = 1623
@@ -394,53 +272,6 @@ def _load_omniglot_cache(data_config: DatasetConfig) -> dict[int, np.ndarray]:
         cache_file,
     )
     return _load_omniglot_from_torchvision(root)
-
-def _load_cache(
-    data_config: DatasetConfig, flows_shape: tuple[int, int]
-) -> Optional[dict[int, np.ndarray]]:
-    """Loads cached dataset from a saved NumPy array."""
-    logging.info(
-        f'{util.get_ddp_msg()}Looking for cache in "{data_config.cache_path}..."'
-    )
-    if data_config.dataset_name.lower() == "omniglot":
-        if data_config.pcap_path:
-            raise ValueError("Omniglot uses image files/NumPy cache, not --data_pcap_dir")
-        return _load_omniglot_cache(data_config)
-    _, prefix, sim_name = _get_cached_npy_filename_prefix(data_config)
-
-    if sim_name == "none":
-        _npy_path = os.path.join(data_config.cache_path, f"{prefix}_seed2026_5d.npy")
-        logging.info(
-            f"{util.get_ddp_msg()}"
-            f"Loading not simulated data with seed 2026 {_npy_path}..."
-        )
-    else:
-        _npy_path = os.path.join(data_config.cache_path, f"{prefix}_merged_5d.npy")
-        if not os.path.exists(_npy_path):
-            merge_npy_files(data_config)
-
-        logging.info(f"{util.get_ddp_msg()}Loading merged {_npy_path}...")
-    arr: np.ndarray = np.load(_npy_path)
-    num_classes = arr.shape[0]
-    assert data_config.tcp_aug_config is not None
-
-    if flows_shape[0] is not None and flows_shape[0] > 0:
-        data: dict[int, np.ndarray] = {
-            label: arr[label][:, :, : flows_shape[0], :] for label in range(num_classes)
-        }
-    else:
-        data = {label: arr[label] for label in range(num_classes)}
-
-    if data is None:
-        logging.info(
-            f"{util.get_ddp_msg()}"
-            f"No cache files for {data_config.dataset_name} found. Falling back "
-            "to torch dataset."
-        )
-        return None
-    else:
-        return data
-
 
 def _resize(samples: torch.Tensor, flows_shape: tuple[int, int]) -> torch.Tensor:
     """Resize batched samples without confusing short flows with channels-last.
@@ -739,24 +570,21 @@ def make_numpy_array(
          int -> all_classes
          np.ndarray -> [all_samples, C, H, W]
     """
-    output = None
-
-    if (
-        data_config.dataset_name.lower() == "omniglot"
-        and getattr(data_config, "pcap_path", "")
-    ):
-        raise ValueError("Omniglot uses image files/NumPy cache, not --data_pcap_dir")
-
-    if getattr(data_config, "pcap_path", ""):
+    if data_config.dataset_name.lower() == "omniglot":
+        if getattr(data_config, "pcap_path", ""):
+            raise ValueError("Omniglot uses image files/NumPy cache, not --data_pcap_dir")
+        output = _load_omniglot_cache(data_config)
+    else:
+        if not getattr(data_config, "pcap_path", ""):
+            raise ValueError(
+                f"Traffic dataset {data_config.dataset_name!r} requires a raw "
+                "PCAP directory. Set --data_pcap_dir; DarkFlow is the only "
+                "supported flow extractor/cache backend. Legacy .npy flow "
+                "caches are intentionally not loaded."
+            )
         from hypertor.core.pcap_cache import load_pcap_dataset
 
         output = load_pcap_dataset(data_config, flows_shape)
-    elif output is None:
-        output = _load_cache(data_config, flows_shape)
-
-    assert output is not None, (
-        f"Dataset {data_config.dataset_name} not found and no cache available."
-    )
     if data_config.dataset_name.lower() == "omniglot":
         sample_counts = {int(len(rows)) for rows in output.values()}
         if sample_counts != {OMNIGLOT_SAMPLES_PER_CLASS}:

@@ -113,16 +113,23 @@ shift, or loss operation. Nagle's packet coalescence/segmentation changes the
 observed packet count and packet lengths; the separate retransmission-style
 duplication operator remains disabled in this experiment matrix.
 
-## HyperTor BatchNorm
+## HyperTransformer-compatible model defaults
 
-The `3-layer-bn` shared feature extractor is evaluated on each episode's
-Support set. With `support_conditioned_bn=true` (the experiment default), its
-BatchNorm layers now use the current Support batch statistics in both
-`train()` and `eval()` modes, rather than using running statistics accumulated
-from meta-training classes at validation/Test time. This keeps shared-feature
-normalization task-conditioned, consistent with the generated CNN's existing
-Support-conditioned BatchNorm. Re-train after this patch; old checkpoints are
-intentionally rejected by the PCAP run signature.
+The generated CNN keeps the upstream HyperTransformer BatchNorm behavior:
+`BatchNormalization(training=True)` uses the current CNN input batch moments
+for both Support and Query passes, including evaluation. There is no separate
+Support-conditioned BatchNorm path.
+
+The traffic experiment launcher defaults to `--optimizer=sgd` with zero
+momentum and continuous exponential learning-rate decay, matching the original
+HyperTransformer optimizer. `--optimizer=adamw` remains available as an
+explicit alternative. The default shared flow feature extractor is
+`3-layer` without extra BatchNorm; `2-layer-bn` and `3-layer-bn` remain
+available for explicit ablations.
+
+Traffic data must be supplied as raw PCAP through `--data_pcap_dir` and is
+extracted/cached through DarkFlow. Legacy pre-extracted `.npy` traffic caches
+are no longer accepted. Omniglot retains its separate image/NumPy loader.
 
 ## Global and model-local class IDs
 

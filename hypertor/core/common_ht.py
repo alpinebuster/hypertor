@@ -47,8 +47,9 @@ class DatasetConfig:
     num_unlabeled_per_episode: int = 0
 
     # Data augmentation
-    smooth_probability: float = 0.5
+    smooth_probability: float = 0.0
     negate_probability: float = 0.0
+    rotate_by_90: bool = False
 
     augment_individually: bool = False
     pcap_options: dict = dataclasses.field(default_factory=dict)
@@ -92,7 +93,7 @@ class ModelConfig:
     num_cnn_samples: int = 128
 
     # CNN parameters
-    cnn_dropout_rate: float = 0.1
+    cnn_dropout_rate: float = 0.0
     cnn_model_name: str = "3-layer"
     use_decoder: bool = False
     add_trainable_weights: bool = False
@@ -189,7 +190,7 @@ class LayerwiseModelConfig(ModelConfig):
     heads: int = 1
     kernel_size: int = 3
     stride: int = 2
-    dropout_rate: float = 0.1
+    dropout_rate: float = 0.0
     weight_allocation: WeightAllocation = WeightAllocation.SPATIAL
     generate_bn: bool = False
     generate_bias: bool = False
@@ -206,9 +207,6 @@ class LayerwiseModelConfig(ModelConfig):
     # between the CNN generating the weights and CNN computing the final
     # predictions.
     separate_bn_vars: bool = False
-    # Use each episode's Support statistics for generated CNN and shared-FE
-    # BatchNorm in both train and eval modes; no cross-task running statistics.
-    support_conditioned_bn: bool = False
     train_heads: bool = False
     max_prob_remove_unlabeled: float = 0
     max_prob_remove_labeled: float = 0

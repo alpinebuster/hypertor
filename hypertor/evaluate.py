@@ -20,6 +20,7 @@ from hypertor import train
 
 from hypertor.core import common_ht
 from hypertor.core import evaluation_lib as eval_lib
+from hypertor.core.initialization import init_glorot_uniform
 from hypertor.core import layerwise
 from hypertor.core import layerwise_defs  # pylint:disable=unused-import
 from hypertor.core import util
@@ -249,6 +250,7 @@ def run_evaluation(
                 enable_fe_dropout=True,
                 only_shared_feature=False,
             )
+        model.apply(init_glorot_uniform)
         assert model is not None, (
             "Must initialize the layerwise model before evaluation!"
         )
