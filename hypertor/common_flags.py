@@ -21,7 +21,13 @@ flags.DEFINE_integer(
 flags.DEFINE_float("learning_rate", 5e-4, "Learning rate.")
 flags.DEFINE_float("learning_rate_decay_steps", 10000, "Learning rate decay steps.")
 flags.DEFINE_float("learning_rate_decay_rate", 0.95, "Learning rate decay rate.")
-flags.DEFINE_float("learning_momentum", 0.9, "Learning momentum.")
+flags.DEFINE_float("learning_momentum", 0.9, "Learning momentum (used by SGD).")
+flags.DEFINE_enum(
+    "optimizer",
+    "adamw",
+    ["adamw", "sgd"],
+    "Optimizer: adamw keeps the project default; sgd enables the reference HyperTransformer recipe.",
+)
 flags.DEFINE_integer("train_steps", 10000, "Number of training steps.")
 flags.DEFINE_string(
     "data_pcap_dir",
@@ -44,7 +50,12 @@ flags.DEFINE_integer(
 flags.DEFINE_list(
     "flows_shape",
     ["3", "32"],
-    "HyperTor input size (h, w); h is signed log-length, signed log-relative-time, signed log-IAT.",
+    "HyperTor traffic input size (h, w); h is the three signed flow features.",
+)
+flags.DEFINE_integer(
+    "image_size",
+    28,
+    "Square image resolution used by image datasets such as Omniglot.",
 )
 flags.DEFINE_integer(
     "steps_between_saves", 1000, "Number of steps between model saves."

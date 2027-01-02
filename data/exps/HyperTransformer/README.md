@@ -27,3 +27,43 @@ References:
 - https://proceedings.mlr.press/v162/zhmoginov22a/zhmoginov22a.pdf (Section 5.1)
 - https://github.com/google-research/google-research/blob/master/hypertransformer/tf/core/transformer.py
 - https://github.com/google-research/google-research/blob/master/hypertransformer/tf/core/layerwise.py
+
+## Omniglot reference validation (PyTorch)
+
+Reference: [Google Research HyperTransformer](https://github.com/google-research/google-research/tree/master/hypertransformer) and its [original Omniglot 1-shot recipe](https://github.com/google-research/google-research/blob/master/hypertransformer/tf/scripts/omniglot_1shot_v1.sh).
+
+The PyTorch port also supports the original HyperTransformer Omniglot image task.
+The loader accepts the upstream `omniglot.npy` cache (`[1623, 20, H, W]`) or
+will download the official background/evaluation images through torchvision and
+write that cache under `--data_numpy_dir`.
+
+The numeric class split follows the upstream HyperTransformer script:
+
+- Train: classes `0-1149`
+- Validation: classes `1150-1199`
+- Test: classes `1200-1622`
+
+For an exact label ordering, provide the original upstream `omniglot.npy`
+cache. If no cache is present, the fallback combines torchvision's background
+then evaluation split in sorted character order. This deterministic fallback
+is suitable for checking the PyTorch model/data path, but its class IDs are not
+guaranteed to match the TFDS-generated upstream cache byte-for-byte.
+
+Run a short end-to-end smoke test (2 training steps + episodic evaluation):
+
+```bash
+HYPERTOR_PYTHON=/path/to/hypertor/bin/python bash scripts/run_omniglot.sh smoke
+```
+
+Run the upstream-length 4,000,000-step recipe:
+
+```bash
+HYPERTOR_PYTHON=/path/to/hypertor/bin/python bash scripts/run_omniglot.sh full
+```
+
+The launcher checks `torch`, `torchvision`, and `tensorboard` before starting,
+then writes `commands.sh`, `manifest.json`, `run_metadata.json`,
+`data_metadata.json`, and `experiment.log` into a timestamped run directory.
+It uses the vanilla HyperTransformer path (no DarkFlow, variable prototypes,
+or support-conditioned BatchNorm) and the reference SGD/exponential-decay
+optimizer. The project-wide AdamW default remains unchanged for traffic runs.

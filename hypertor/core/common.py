@@ -227,6 +227,7 @@ class OptimizerConfig:
     lr_decay_rate: float = 1.0
 
     push_warmup_steps: int = 7000
+    optimizer: str = "adamw"
 
 
 @dataclasses.dataclass

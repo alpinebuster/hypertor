@@ -35,3 +35,5 @@ cli.txt
 cli-*.txt
 *result*.csv
 *.zip.*
+
+data/omniglot/

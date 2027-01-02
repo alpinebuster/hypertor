@@ -67,11 +67,20 @@ def make_variable_proto_config():
     )
 
 
+def _is_omniglot_dataset(dataset_spec=None):
+    dataset_spec = dataset_spec or FLAGS.train_dataset
+    dataset_name, _ = util.parse_dataset_spec(str(dataset_spec))
+    return dataset_name.lower() == "omniglot"
+
+
 def make_train_config():
+    # Omniglot follows the upstream train/evaluate split: evaluation is run
+    # separately after training, rather than probing held-out classes per step.
+    monitor_test = not bool(FLAGS.pcap_train_fraction) and not _is_omniglot_dataset()
     return common.TrainConfig(
         train_steps=FLAGS.train_steps,
         steps_between_saves=FLAGS.steps_between_saves,
-        monitor_test=not bool(FLAGS.pcap_train_fraction),
+        monitor_test=monitor_test,
         validation_every=FLAGS.pcap_val_every
         if FLAGS.pcap_train_fraction and FLAGS.pcap_val_fraction
         else 0,
@@ -82,6 +91,7 @@ def make_train_config():
 
 def make_optimizer_config():
     return common.OptimizerConfig(
+        optimizer=FLAGS.optimizer,
         learning_rate=FLAGS.learning_rate,
         learning_momentum=FLAGS.learning_momentum,
         lr_decay_steps=FLAGS.learning_rate_decay_steps,
@@ -91,17 +101,22 @@ def make_optimizer_config():
 
 
 def _common_model_config():
-    """Returns common ModelConfig parameters with HyperTor's fixed feature view."""
-    flows_shape = util.normalize_absl_list(FLAGS.flows_shape)
-    flows_shape = (flows_shape[0], resolve_sequence_length(
-        FLAGS.seqlen, FLAGS.flows_shape, FLAGS.tcpsim_target_seq_len
-    ))
-    if flows_shape[0] != len(HYPERTOR_FEATURE_NAMES):
-        raise ValueError(
-            "HyperTor must use exactly these three input features: "
-            f"{', '.join(HYPERTOR_FEATURE_NAMES)}. "
-            "Set --flows_shape=3,T; the other raw fields are reserved for baselines."
-        )
+    """Returns the spatial input shape for traffic or image datasets."""
+    if _is_omniglot_dataset():
+        if int(FLAGS.image_size) < 16:
+            raise ValueError("--image_size must be at least 16 for the 4-layer Omniglot CNN")
+        flows_shape = (int(FLAGS.image_size), int(FLAGS.image_size))
+    else:
+        flows_shape = util.normalize_absl_list(FLAGS.flows_shape)
+        flows_shape = (flows_shape[0], resolve_sequence_length(
+            FLAGS.seqlen, FLAGS.flows_shape, FLAGS.tcpsim_target_seq_len
+        ))
+        if flows_shape[0] != len(HYPERTOR_FEATURE_NAMES):
+            raise ValueError(
+                "HyperTor traffic input must use exactly these three features: "
+                f"{', '.join(HYPERTOR_FEATURE_NAMES)}. "
+                "Set --flows_shape=3,T; image datasets use --image_size instead."
+            )
     return {
         "num_transformer_samples": FLAGS.samples_transformer,
         "num_cnn_samples": FLAGS.samples_cnn,
@@ -138,6 +153,14 @@ def make_layerwise_model_config():
             f'Unknown `lw_weight_allocation` flag value "{FLAGS.lw_weight_allocation}"'
         )
 
+    is_omniglot = _is_omniglot_dataset()
+    if is_omniglot:
+        logging.info(
+            "[OMNIGLOT MODEL] Using grayscale images, the 2-D shared feature "
+            "extractor, reference BatchNorm semantics, and the vanilla "
+            "HyperTransformer head (no DarkFlow or variable prototypes)."
+        )
+
     return common_ht.LayerwiseModelConfig(
         feature_layers=2,
         query_key_dim_frac=FLAGS.lw_key_query_dim,
@@ -155,10 +178,10 @@ def make_layerwise_model_config():
         generate_bias=FLAGS.lw_generate_bias,
         generate_last_layer_bias=FLAGS.lw_generate_last_layer_bias,
         shared_feature_extractor=FLAGS.shared_feature_extractor,
-        shared_input_dim=FLAGS.shared_input_dim,
+        shared_input_dim=1 if is_omniglot else FLAGS.shared_input_dim,
         shared_features_dim=FLAGS.shared_features_dim,
         separate_bn_vars=FLAGS.separate_evaluation_bn_vars,
-        support_conditioned_bn=FLAGS.support_conditioned_bn,
+        support_conditioned_bn=False if is_omniglot else FLAGS.support_conditioned_bn,
         shared_feature_extractor_padding=FLAGS.shared_feature_extractor_padding,
         label_smoothing=FLAGS.label_smoothing,
         generator=FLAGS.layerwise_generator,
@@ -176,8 +199,8 @@ def make_layerwise_model_config():
             common_flags.PRETRAIN_SHARED_FEATURE.value
             or common_flags.SHARED_HEAD_WEIGHT.value > 0
         ),
-        use_darkflow=FLAGS.use_darkflow,
-        use_variable_proto=FLAGS.use_variable_proto,
+        use_darkflow=False if is_omniglot else FLAGS.use_darkflow,
+        use_variable_proto=False if is_omniglot else FLAGS.use_variable_proto,
         prototype_activation_func=FLAGS.prototype_activation_func,
         use_prior_proto=FLAGS.use_prior_proto,
         use_l_mask=FLAGS.use_l_mask,
@@ -210,6 +233,10 @@ def _pcap_min_test_flows():
     return required_test_flows(k, q, FLAGS.pcap_adaptive_query)
 
 
+def _pcap_options_for_dataset(dataset_name: str) -> dict:
+    return {} if dataset_name.lower() == "omniglot" else pcap_flags.options()
+
+
 def make_dataset_config(dataset_spec=""):
     if not dataset_spec:
         dataset_spec = FLAGS.train_dataset
@@ -236,7 +263,7 @@ def make_dataset_config(dataset_spec=""):
             FLAGS.unlabeled_samples_per_episode if FLAGS.use_unlabeled else 0
         ),
         num_samples_per_label=FLAGS.samples_per_label,
-        pcap_options=pcap_flags.options(),
+        pcap_options=_pcap_options_for_dataset(dataset),
         pcap_train_fraction=FLAGS.pcap_train_fraction,
         pcap_split_seed=FLAGS.pcap_split_seed,
         pcap_min_test_flows=_pcap_min_test_flows(),
@@ -278,7 +305,7 @@ def make_test_dataset_config(dataset_spec=""):
             FLAGS.unlabeled_samples_per_episode if FLAGS.use_unlabeled else 0
         ),
         num_samples_per_label=FLAGS.samples_per_label,
-        pcap_options=pcap_flags.options(),
+        pcap_options=_pcap_options_for_dataset(dataset),
         pcap_train_fraction=FLAGS.pcap_train_fraction,
         pcap_split_seed=FLAGS.pcap_split_seed,
         pcap_min_test_flows=_pcap_min_test_flows(),
@@ -477,8 +504,11 @@ def train(
             "simulate_packet_duplication",
         )
     )
+    if _is_omniglot_dataset() and tcp_augmentation_enabled:
+        raise ValueError("TCP flow simulation flags cannot be used with Omniglot images")
     if (
-        tcp_augmentation_enabled
+        dataset_config.pcap_path
+        and tcp_augmentation_enabled
         and FLAGS.simulation_views_per_flow > 1
         and not dataset_config.pcap_train_fraction
     ):
@@ -488,8 +518,12 @@ def train(
             "together. Set --simulation_views_per_flow=1 for legacy caches."
         )
 
-    if FLAGS.pcap_adaptive_query and not dataset_config.pcap_train_fraction:
-        raise ValueError("Adaptive K/Q requires a positive --pcap_train_fraction")
+    if (
+        dataset_config.pcap_path
+        and FLAGS.pcap_adaptive_query
+        and not dataset_config.pcap_train_fraction
+    ):
+        raise ValueError("Adaptive PCAP K/Q requires a positive --pcap_train_fraction")
     if dataset_config.pcap_path:
         if dataset_config.num_samples_per_label == 0:
             logging.info(

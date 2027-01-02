@@ -1,7 +1,9 @@
 """Training library and binary."""
 
+import json
 import os
 import random
+from pathlib import Path
 
 from typing import Optional
 
@@ -155,6 +157,244 @@ def merge_npy_files(data_config: DatasetConfig):
         logging.info(f"{util.get_ddp_msg()}[MERGED] Saved → {save_path}")
 
 
+OMNIGLOT_NUM_CLASSES = 1623
+OMNIGLOT_SAMPLES_PER_CLASS = 20
+
+
+def _omniglot_cache_root(cache_path: str) -> tuple[Path, Path]:
+    """Resolve the directory and canonical NumPy cache path."""
+    if cache_path:
+        supplied = Path(cache_path).expanduser()
+        if supplied.suffix.lower() == ".npy":
+            return supplied.parent, supplied
+        return supplied, supplied / "omniglot.npy"
+    root = Path("data/omniglot").resolve()
+    return root, root / "omniglot.npy"
+
+
+def _omniglot_array_to_dict(array: np.ndarray) -> dict[int, np.ndarray]:
+    """Convert the upstream [class, example, H, W, (C)] cache to class arrays."""
+    data = np.asarray(array)
+    if data.dtype == object:
+        data = np.stack([np.asarray(item) for item in data], axis=0)
+    if data.ndim == 5:
+        if data.shape[-1] == 1:
+            data = data[..., 0]
+        elif data.shape[2] == 1:
+            data = data[:, :, 0]
+        else:
+            raise ValueError(
+                "Omniglot cache must be grayscale [classes, samples, H, W] "
+                f"or [classes, samples, H, W, 1], got {data.shape}"
+            )
+    if data.ndim != 4:
+        raise ValueError(
+            "Omniglot cache must have shape [classes, samples, H, W], "
+            f"got {data.shape}"
+        )
+    if data.shape[0] < 2 or data.shape[1] < 2 or min(data.shape[-2:]) < 16:
+        raise ValueError(f"Invalid Omniglot cache shape: {data.shape}")
+
+    # Match the Google Research cache loader: boolean images are expanded to
+    # 0/255 uint8 pixels before the shared /128 - 1 normalization below.
+    if data.dtype == np.bool_:
+        data = data.astype(np.uint8) * 255
+    elif np.issubdtype(data.dtype, np.floating):
+        if data.size and float(np.nanmin(data)) < 0.0:
+            # Accept already normalized [-1, 1] caches by converting back to
+            # the raw pixel scale; the common input path normalizes exactly once.
+            data = np.rint((np.clip(data, -1.0, 1.0) + 1.0) * 128.0)
+        elif data.size and float(np.nanmax(data)) <= 1.0:
+            data = np.rint(np.clip(data, 0.0, 1.0) * 255.0)
+        data = np.nan_to_num(data, nan=0.0, posinf=255.0, neginf=0.0)
+        data = np.clip(data, 0, 255).astype(np.uint8)
+    else:
+        if data.size and np.issubdtype(data.dtype, np.integer):
+            minimum, maximum = int(data.min()), int(data.max())
+            if minimum < 0 and maximum <= 1:
+                data = np.rint((np.clip(data, -1, 1) + 1) * 128)
+            elif minimum >= 0 and maximum <= 1:
+                data = data.astype(np.uint8) * 255
+        data = np.clip(data, 0, 255).astype(np.uint8, copy=False)
+
+    return {label: data[label] for label in range(data.shape[0])}
+
+
+def _load_omniglot_from_torchvision(root: Path) -> dict[int, np.ndarray]:
+    """Download the two official Omniglot splits and combine their classes."""
+    from torchvision.datasets import Omniglot
+
+    array: np.ndarray | None = None
+    class_offset = 0
+    sources = []
+    for background in (True, False):
+        split_name = "background" if background else "evaluation"
+        dataset = Omniglot(
+            root=str(root),
+            background=background,
+            download=True,
+        )
+        grouped: dict[int, list[np.ndarray]] = {}
+        completed: set[int] = set()
+        seen_labels: set[int] = set()
+        for image, target in dataset:
+            label = int(target)
+            pixels = np.asarray(image.convert("L"), dtype=np.uint8)
+            if pixels.ndim != 2:
+                raise ValueError(
+                    f"Omniglot images must be grayscale HW arrays, got {pixels.shape}"
+                )
+            if array is None:
+                array = np.empty(
+                    (OMNIGLOT_NUM_CLASSES, OMNIGLOT_SAMPLES_PER_CLASS, *pixels.shape),
+                    dtype=np.uint8,
+                )
+            elif tuple(pixels.shape) != tuple(array.shape[-2:]):
+                raise ValueError(
+                    f"Omniglot image size changed between samples: {pixels.shape} "
+                    f"vs {array.shape[-2:]}"
+                )
+            if label in completed:
+                raise ValueError(
+                    f"Omniglot {split_name} class {label} has more than "
+                    f"{OMNIGLOT_SAMPLES_PER_CLASS} images"
+                )
+            if class_offset + label >= OMNIGLOT_NUM_CLASSES:
+                raise ValueError(
+                    f"Omniglot {split_name} class ID {label} exceeds the "
+                    f"expected {OMNIGLOT_NUM_CLASSES}-class dataset"
+                )
+            seen_labels.add(label)
+            samples = grouped.setdefault(label, [])
+            samples.append(pixels)
+            if len(samples) == OMNIGLOT_SAMPLES_PER_CLASS:
+                assert array is not None
+                array[class_offset + label] = np.stack(samples, axis=0)
+                completed.add(label)
+                del grouped[label]
+
+        class_count = len(seen_labels)
+        if seen_labels != set(range(class_count)):
+            raise ValueError(
+                f"Omniglot {split_name} labels are not contiguous from zero: "
+                f"{sorted(seen_labels)[:8]}..."
+            )
+        if grouped or completed != seen_labels:
+            incomplete = {
+                label: len(samples) for label, samples in grouped.items()
+            }
+            raise ValueError(
+                f"Omniglot {split_name} has incomplete classes: {incomplete}"
+            )
+        class_offset += class_count
+        sources.append({"split": split_name, "classes": class_count})
+
+    if class_offset != OMNIGLOT_NUM_CLASSES or array is None:
+        raise ValueError(
+            f"Expected {OMNIGLOT_NUM_CLASSES} Omniglot classes, got {class_offset}"
+        )
+    root.mkdir(parents=True, exist_ok=True)
+    cache_file = root / "omniglot.npy"
+    np.save(cache_file, array, allow_pickle=False)
+    metadata = {
+        "dataset": "omniglot",
+        "source": "torchvision.datasets.Omniglot",
+        "class_order": "background_then_evaluation; torchvision character order within each split",
+        "classes": int(array.shape[0]),
+        "samples_per_class": int(array.shape[1]),
+        "image_shape": list(array.shape[2:]),
+        "dtype": str(array.dtype),
+        "source_splits": sources,
+        "cache_file": str(cache_file),
+    }
+    split_metadata = {
+        "train": [0, 1149],
+        "validation": [1150, 1199],
+        "test": [1200, 1622],
+    }
+    if OMNIGLOT_NUM_CLASSES == 1623:
+        metadata["label_splits"] = split_metadata
+    else:
+        metadata["expected_label_splits"] = split_metadata
+    (root / "omniglot_metadata.json").write_text(
+        json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    logging.info(
+        "[OMNIGLOT CACHE] downloaded and cached %d classes x %d images, "
+        "shape=%s at %s",
+        array.shape[0],
+        array.shape[1],
+        array.shape[2:],
+        cache_file,
+    )
+    return _omniglot_array_to_dict(array)
+
+
+def _load_omniglot_cache(data_config: DatasetConfig) -> dict[int, np.ndarray]:
+    """Load an upstream-compatible Omniglot NumPy cache or download it."""
+    root, cache_file = _omniglot_cache_root(data_config.cache_path)
+    if cache_file.is_file():
+        logging.info("[OMNIGLOT CACHE] loading %s", cache_file)
+        arrays = _omniglot_array_to_dict(np.load(cache_file, allow_pickle=False))
+        metadata_path = root / "omniglot_metadata.json"
+        if not metadata_path.is_file():
+            sample_shapes = [
+                list(shape)
+                for shape in sorted(
+                    {tuple(np.asarray(rows).shape[1:]) for rows in arrays.values()}
+                )
+            ]
+            metadata = {
+                "dataset": "omniglot",
+                "source": "provided_numpy_cache",
+                "class_order": "provided cache; assumed to use the upstream HyperTransformer label order",
+                "classes": len(arrays),
+                "samples_per_class": sorted({len(rows) for rows in arrays.values()}),
+                "image_shapes": sample_shapes,
+                "dtype": str(next(iter(arrays.values())).dtype),
+                "cache_file": str(cache_file),
+                "expected_label_splits": {
+                    "train": [0, 1149],
+                    "validation": [1150, 1199],
+                    "test": [1200, 1622],
+                },
+            }
+            if len(arrays) == OMNIGLOT_NUM_CLASSES:
+                metadata["label_splits"] = metadata.pop("expected_label_splits")
+            root.mkdir(parents=True, exist_ok=True)
+            metadata_path.write_text(
+                json.dumps(metadata, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        return arrays
+
+    # Also accept the folder-of-NPY cache layout used by the original TF code.
+    legacy_folder = root / "omniglot"
+    if legacy_folder.is_dir():
+        output: dict[int, np.ndarray] = {}
+        for path in sorted(legacy_folder.iterdir()):
+            if path.suffix.lower() != ".npy":
+                continue
+            records = np.load(path, allow_pickle=True)
+            for record in records:
+                output[len(output)] = _omniglot_array_to_dict(
+                    np.asarray(record)[None, ...]
+                )[0]
+        if output:
+            logging.info(
+                "[OMNIGLOT CACHE] loaded %d classes from %s",
+                len(output),
+                legacy_folder,
+            )
+            return output
+
+    logging.info(
+        "[OMNIGLOT CACHE] %s not found; downloading official background and "
+        "evaluation images with torchvision",
+        cache_file,
+    )
+    return _load_omniglot_from_torchvision(root)
+
 def _load_cache(
     data_config: DatasetConfig, flows_shape: tuple[int, int]
 ) -> Optional[dict[int, np.ndarray]]:
@@ -162,6 +402,10 @@ def _load_cache(
     logging.info(
         f'{util.get_ddp_msg()}Looking for cache in "{data_config.cache_path}..."'
     )
+    if data_config.dataset_name.lower() == "omniglot":
+        if data_config.pcap_path:
+            raise ValueError("Omniglot uses image files/NumPy cache, not --data_pcap_dir")
+        return _load_omniglot_cache(data_config)
     _, prefix, sim_name = _get_cached_npy_filename_prefix(data_config)
 
     if sim_name == "none":
@@ -229,6 +473,15 @@ def _resize(samples: torch.Tensor, flows_shape: tuple[int, int]) -> torch.Tensor
     )
 
 
+def _normalize_dataset_samples(
+    samples: torch.Tensor, data_config: DatasetConfig
+) -> torch.Tensor:
+    """Apply dataset-specific input scaling after resizing."""
+    if data_config.dataset_name.lower() == "omniglot":
+        # Matches the official HyperTransformer TF pipeline: image / 128 - 1.
+        return samples.float().div(128.0).sub(1.0)
+    return samples
+
 def _make_dataset_helper_unbalanced(
     numpy_arr: dict[int, np.ndarray],
     batch_size: int,
@@ -256,6 +509,7 @@ def _make_dataset_helper_unbalanced(
 
     if flows_shape is not None and tuple(samples.shape[-2:]) != tuple(flows_shape):
         samples = _resize(samples, flows_shape)
+    samples = _normalize_dataset_samples(samples, data_config)
 
     sample: datasets.SupervisedSample = (samples, labels, classes)
     return sample
@@ -290,6 +544,7 @@ def _make_dataset_helper_balanced(
     for samples, labels, classes in samples_labels:
         if flows_shape is not None and tuple(samples.shape[-2:]) != tuple(flows_shape):
             samples = _resize(samples, flows_shape)
+        samples = _normalize_dataset_samples(samples, data_config)
 
         output.append((samples, labels, classes))
 
@@ -486,6 +741,12 @@ def make_numpy_array(
     """
     output = None
 
+    if (
+        data_config.dataset_name.lower() == "omniglot"
+        and getattr(data_config, "pcap_path", "")
+    ):
+        raise ValueError("Omniglot uses image files/NumPy cache, not --data_pcap_dir")
+
     if getattr(data_config, "pcap_path", ""):
         from hypertor.core.pcap_cache import load_pcap_dataset
 
@@ -496,6 +757,30 @@ def make_numpy_array(
     assert output is not None, (
         f"Dataset {data_config.dataset_name} not found and no cache available."
     )
+    if data_config.dataset_name.lower() == "omniglot":
+        sample_counts = {int(len(rows)) for rows in output.values()}
+        if sample_counts != {OMNIGLOT_SAMPLES_PER_CLASS}:
+            raise ValueError(
+                "Omniglot expects exactly "
+                f"{OMNIGLOT_SAMPLES_PER_CLASS} images per class, "
+                f"got {sorted(sample_counts)}"
+            )
+        required = data_config.use_label_subset
+        if required and not callable(required):
+            missing = [int(label) for label in required if int(label) not in output]
+            if missing:
+                raise ValueError(
+                    f"Omniglot cache has {len(output)} classes but the requested "
+                    f"label range includes missing class IDs: {missing[:8]}"
+                )
+        logging.info(
+            "[OMNIGLOT DATA] classes=%d samples_per_class=%s image_shape=%s "
+            "cache_root=%s",
+            len(output),
+            sorted({int(len(rows)) for rows in output.values()}),
+            sorted({tuple(np.asarray(rows).shape[1:]) for rows in output.values()}),
+            data_config.cache_path or "data/omniglot",
+        )
     if not data_config.pcap_path and data_config.shuffle_labels_seed > 0:
         keys = list(output.keys())
         orig_keys = keys[:]

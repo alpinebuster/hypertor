@@ -705,6 +705,29 @@ def make_optimizer(
     optim_config: "common.OptimizerConfig",
     model: nn.Module,
 ) -> tuple[Optimizer, LRScheduler]:
+    if optim_config.optimizer == "sgd":
+        optimizer = torch.optim.SGD(
+            model.parameters(),
+            lr=optim_config.learning_rate,
+            momentum=optim_config.learning_momentum,
+        )
+        decay_steps = max(1, int(optim_config.lr_decay_steps))
+        decay_rate = float(optim_config.lr_decay_rate)
+        if decay_rate <= 0.0:
+            raise ValueError("SGD learning-rate decay rate must be positive")
+
+        # TensorFlow's original HyperTransformer uses continuous exponential
+        # decay: lr(step) = initial_lr * decay_rate ** (step / decay_steps).
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lambda step: decay_rate ** (step / decay_steps),
+        )
+        return optimizer, scheduler
+
+    if optim_config.optimizer != "adamw":
+        raise ValueError(f"Unknown optimizer: {optim_config.optimizer!r}")
+
+    # Preserve the existing HyperTor default optimizer and schedule exactly.
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=optim_config.learning_rate,

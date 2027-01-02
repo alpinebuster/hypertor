@@ -49,6 +49,11 @@ DS_PRESETS = {
         "val": "tcub",
         "test": "tcub",
     },
+    "omniglot": {
+        "train": "omniglot:0-1149",
+        "val": "omniglot:1150-1199",
+        "test": "omniglot:1200-1622",
+    },
 }
 SECONDS_SLEEP = 10
 SUMMARY_SUBFOLDER = "eval"
@@ -76,6 +81,7 @@ def make_data_configs():
     def _builder(name):
         builders = {
             "train": train.make_dataset_config,
+            "val": train.make_test_dataset_config,
             "test": train.make_test_dataset_config,
         }
         return builders[name]
@@ -505,7 +511,11 @@ def main(argv):
         )
     util.print_gpu_detailed_info()
 
-    if FLAGS.pcap_adaptive_query and FLAGS.samples_cnn != FLAGS.eval_batch_size:
+    if (
+        FLAGS.data_pcap_dir
+        and FLAGS.pcap_adaptive_query
+        and FLAGS.samples_cnn != FLAGS.eval_batch_size
+    ):
         raise ValueError(
             "Adaptive Q requires equal requested Train and Test query sizes"
         )
